@@ -1,0 +1,6 @@
+{
+  "repository": "https://github.com/anomalyco/rune",
+  "branch": "dev",
+  "rev": "540093331ba330cd57fd031376f57a01512df418",
+  "rust_version": "1.99.1"
+}

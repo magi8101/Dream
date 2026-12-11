@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local agent / planning scratch files (never commit)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.claude/
+.superpowers/
