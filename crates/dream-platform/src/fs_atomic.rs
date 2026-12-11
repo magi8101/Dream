@@ -1,0 +1,257 @@
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::{self, File, OpenOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Errors returned by [`atomic_write_bytes`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SaveError {
+    /// Target file is marked read-only; refusing to silently overwrite permissions.
+    ReadOnlyTarget(PathBuf),
+    /// Target path has no valid parent directory.
+    InvalidTarget(PathBuf),
+    /// Underlying I/O error.
+    Io(io::Error),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadOnlyTarget(p) => write!(f, "target file is read-only: {}", p.display()),
+            Self::InvalidTarget(p) => write!(f, "invalid target path: {}", p.display()),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for SaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<io::Error> for SaveError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `data` to `target` using a sibling temp file, `sync_all`,
+/// permission preservation, atomic rename, and parent-directory `fsync` (Unix).
+///
+/// - Refuses read-only targets with [`SaveError::ReadOnlyTarget`].
+/// - Follows existing symlinks so the symlink target is updated rather than
+///   replacing the symlink itself.
+/// - Prioritizes crash-atomicity over preserving hard links on all OSes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<(), SaveError> {
+    let resolved = resolve_symlink_if_present(target)?;
+    let parent = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| SaveError::InvalidTarget(resolved.clone()))?;
+
+    let existing_meta = match fs::metadata(&resolved) {
+        Ok(meta) => {
+            if meta.permissions().readonly() {
+                return Err(SaveError::ReadOnlyTarget(resolved));
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(SaveError::Io(e)),
+    };
+
+    let pid = std::process::id();
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dream");
+    let tmp_path = parent.join(format!(".{file_name}.dream-tmp-{pid}-{seq}"));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp.write_all(data)?;
+        tmp.sync_all()?;
+
+        #[cfg(unix)]
+        if let Some(meta) = &existing_meta {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+        }
+
+        drop(tmp);
+        fs::rename(&tmp_path, &resolved)?;
+
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SaveError::Io(err));
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_symlink_if_present(target: &Path) -> io::Result<PathBuf> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(target),
+        Ok(_) => Ok(target.to_path_buf()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(target.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens `path` for shared read-only positional access.
+///
+/// Uses plain `std::fs::File::open` (without overriding `share_mode`), which
+/// preserves Rust's default `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`
+/// on Windows so external tools (`git checkout`, formatters) never hit sharing
+/// violations while a file is open for paging.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_shared_read(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Reads up to `buf.len()` bytes starting at `offset` without mutating the file
+/// cursor. Returns the number of bytes read (`< buf.len()` only on EOF).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_at_exact_or_eof(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let pos = offset.saturating_add(total as u64);
+        let n = read_at_once(file, pos, &mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn read_at_once(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), windows))]
+fn read_at_once(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+/// Minimal filesystem abstraction so `dream-kernel` and `dream-buffer` can run
+/// on both native OSes and `wasm32-unknown-unknown`.
+pub trait PlatformFs {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+    fn write(&mut self, path: &Path, data: &[u8]) -> io::Result<()>;
+    fn exists(&self, path: &Path) -> bool;
+    fn remove_file(&mut self, path: &Path) -> io::Result<()>;
+}
+
+/// Native OS filesystem backend backed by `std::fs` and [`atomic_write_bytes`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NativeFs;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlatformFs for NativeFs {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn write(&mut self, path: &Path, data: &[u8]) -> io::Result<()> {
+        atomic_write_bytes(path, data).map_err(|e| match e {
+            SaveError::ReadOnlyTarget(p) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("read-only target: {}", p.display()),
+            ),
+            SaveError::InvalidTarget(p) => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid target: {}", p.display()),
+            ),
+            SaveError::Io(io_err) => io_err,
+        })
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+}
+
+/// In-memory [`PlatformFs`] backend for `wasm32-unknown-unknown` and deterministic tests.
+#[derive(Debug, Default, Clone)]
+pub struct MemoryFs {
+    files: HashMap<PathBuf, Vec<u8>>,
+}
+
+impl MemoryFs {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PlatformFs for MemoryFs {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.files.get(path).cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("not found: {}", path.display()),
+            )
+        })
+    }
+
+    fn write(&mut self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.files.insert(path.to_path_buf(), data.to_vec());
+        Ok(())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        self.files.remove(path).map(|_| ()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("not found: {}", path.display()),
+            )
+        })
+    }
+}

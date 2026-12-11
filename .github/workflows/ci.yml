@@ -32,7 +32,7 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Check wasm32-unknown-unknown for core crates
-        run: cargo check --target wasm32-unknown-unknown -p dream-platform
+        run: cargo check --target wasm32-unknown-unknown -p dream-platform -p dream-buffer
 
   deny:
     name: License & Dependency Policy

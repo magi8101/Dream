@@ -1,37 +1,50 @@
 # Dream
 
-**Dream** is a cross-platform IDE written in pure Rust (`#![forbid(unsafe_code)]`) that reimagines QEmacs's editing model as a minimal **Editor Microkernel** and generic shell, with optional default components built on [Rune](https://github.com/anomalyco/rune).
+[![CI](https://github.com/magi8101/Dream/actions/workflows/ci.yml/badge.svg)](https://github.com/magi8101/Dream/actions/workflows/ci.yml)
 
-## Architecture
+**Dream** is an embeddable, pure-Rust (`#![forbid(unsafe_code)]`) editor core and microkernel that reimagines QEmacs's raw-byte editing model for modern cross-platform applications.
 
-- **Pure-Rust Microkernel (`dream-platform`, `dream-buffer`, `dream-kernel`)**
-  - Zero GUI/Rune dependencies, zero `unsafe` code, zero `mmap`, zero C/C++ build dependencies.
-  - Raw-byte, encoding-aware buffer engine with lossless line-level patching, CRLF/LF/Mixed preservation, O(1) copy-on-write snapshots, unified undo/redo DAG, crash recovery journal, and generational handle APIs.
-  - Embeddable as a headless native library (Rust, C-ABI, Python/PyO3, or `wasm32`).
-- **Generic Shell (`dream-ui`) & Optional Default Components (`comp-*`)**
-  - Thin, feature-agnostic Rune shell (`Dock`, `TabStrip`, `CommandPalette`, `Menubar`, multi-window tear-out) with optional default components (`comp-code`, `comp-workspace`, `comp-lsp`, `comp-terminal`, `comp-qemacs`, `comp-media`, `comp-psychoscript`, `comp-mcp`, `comp-vscode-compat`) selected via Cargo features.
-  - Developers can build independent components on top of `dream-kernel` using Dream's Component API with live hot reload.
+> **Stability:** Pre-`0.1` — APIs are actively evolving and breaking changes are expected until `v0.1.0`.
 
-## Target Platforms
+## Why In-Process?
 
-- Linux (Wayland & X11)
-- macOS (Apple Silicon & Intel, Native Metal)
-- Windows 10/11 (x86_64 & ARM64, Direct3D 12 + WARP)
-- `wasm32-unknown-unknown` for `dream-kernel` (`core` feature)
+Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06/27/xi-retrospective.html), Dream is intentionally designed as an **in-process library** rather than an async IPC daemon. The core runs synchronously on the host's main thread, while background workers (file watchers, search, LSP, etc.) deliver updates through an explicit thread-safe inbox. Zero serialization overhead or synchronization drift between the buffer core and the UI.
+
+## Project Status
+
+| Crate / Milestone | Scope | Status |
+|---|---|---|
+| `dream-platform` | Cross-OS paths/URIs (`\\?\` stripping), atomic writes, shared positional reads, `TrustToken` process launcher, `wasm32` `PlatformFs` | **Done** |
+| `dream-buffer` | Encoding auto-detection, lossless line-level patching (`LF`/`CRLF`/`Mixed`), UTF-8/UTF-16 line index, tracked marks, O(1) snapshot creation (`Arc<[u8]>` clone, copy-on-write on next edit), unified undo/redo DAG, crash recovery journal, `proptest` & `criterion` benches | **Done** |
+| `dream-kernel` | FFI-ready in-process microkernel (`core` / `workspace` / `extensibility` Cargo features), generational `u64` handles, `KernelInbox`, `wasm32` support | **Planned** |
+| `dream-ffi` | Separate C-ABI / PyO3 wrapper crate (isolating all FFI `unsafe` outside the core) | **Planned** |
+| `dream-ui` & Rune Shell | Thin cross-OS Rune workbench shell (Linux, macOS, Windows) | **Planned** |
+
+## Core Design Principles
+
+- **100% Safe, Pure Rust (`#![forbid(unsafe_code)]`):** Zero `unsafe` in core crates, zero `mmap` (avoiding Windows `ERROR_USER_MAPPED_FILE` locks and Unix `SIGBUS`), and zero C/C++ build dependencies (`cc` is banned in CI).
+- **Raw-Byte Safety:** Untouched lines keep their exact original bytes and line endings (`LF`, `CRLF`, or `Mixed`). Files that fail lossless round-trip or contain binary NULs are flagged rather than silently corrupted into `U+FFFD`.
+- **FFI-Ready Boundaries:** Opaque generational `u64` handles, owned byte slices, `#[non_exhaustive]` plain structs/errors, and an explicit ABI version query.
+- **Explicit Complexity:** Snapshot creation is **O(1)** (`Arc<[u8]>` clone); the next mutation performs copy-on-write on the buffer bytes.
 
 ## v1 Non-Goals
 
 - **NG1. Executable Node.js `.vsix` extension host in v1** — v1 supports pure-Rust declarative `.vsix` assets from local files / Open VSX (color themes, icon packs, snippets, TextMate grammars, language configs) with zero Node.js; an opt-in out-of-process Node/Bun `vscode.*` sidecar is explicitly deferred to post-v1.
 - **NG2. Embedded Chromium browser engine** — Preview uses Rune's native Markdown + Mermaid + math + structured HTML/XML renderer.
-- **NG3. Editable Tier B (multi-GB text) in v1** — Very large files open in a read-only positional-read pager with streaming search.
+- **NG3. Editable multi-GB files in v1** — Very large files open in a read-only positional-read pager with streaming search.
 - **NG4. Built-in Debug Adapter Protocol (DAP) UI in v1** — Component slots are reserved for post-v1.
 
-## Development
+## Building & Testing
+
+Requires Rust `1.85+` (Edition 2024).
 
 ```bash
-# Run workspace tests
+# Run all unit, property, and crash-recovery tests
 cargo test --workspace
 
-# Check wasm32 compatibility for the microkernel core (once dream-kernel is added)
-cargo check --target wasm32-unknown-unknown -p dream-kernel --no-default-features --features core
+# Check wasm32-unknown-unknown compatibility for core crates
+cargo check --target wasm32-unknown-unknown -p dream-platform -p dream-buffer
+
+# Run Criterion benchmarks
+cargo bench -p dream-buffer
 ```
