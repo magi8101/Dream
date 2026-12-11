@@ -64,6 +64,16 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// - Prioritizes crash-atomicity over preserving hard links on all OSes.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<(), SaveError> {
+    atomic_write_chunks(target, [data])
+}
+
+/// Atomically writes a stream of byte chunks to `target` without requiring a
+/// single contiguous allocation.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn atomic_write_chunks<'a>(
+    target: &Path,
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), SaveError> {
     let resolved = resolve_symlink_if_present(target)?;
     let parent = resolved
         .parent()
@@ -94,7 +104,9 @@ pub fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<(), SaveError> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        tmp.write_all(data)?;
+        for chunk in chunks {
+            tmp.write_all(chunk)?;
+        }
         tmp.sync_all()?;
 
         #[cfg(unix)]

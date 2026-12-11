@@ -9,6 +9,15 @@ fn make_sample_crlf(lines: usize) -> Vec<u8> {
     out
 }
 
+fn make_large_bytes(target_bytes: usize) -> Vec<u8> {
+    let line = "fn bench_line_sample() { let emoji = \"🦀\"; }\n".as_bytes();
+    let mut out = Vec::with_capacity(target_bytes + line.len());
+    while out.len() < target_bytes {
+        out.extend_from_slice(line);
+    }
+    out
+}
+
 fn bench_buffer_ops(c: &mut Criterion) {
     let sample = make_sample_crlf(2_000);
     let mut buf = EditBuffer::from_bytes(&sample);
@@ -29,12 +38,42 @@ fn bench_buffer_ops(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("commit_and_undo_single_edit_80kb", |b| {
+    c.bench_function("commit_and_undo_mid_file_80kb", |b| {
+        let mid = buf.len() / 2;
         b.iter(|| {
-            let c0 = CaretSnapshot { anchor: 0, focus: 0 };
-            let c1 = CaretSnapshot { anchor: 8, focus: 8 };
-            buf.commit_transaction(0..0, b"// edit\n", c0, c1);
+            let c0 = CaretSnapshot { anchor: mid, focus: mid };
+            let c1 = CaretSnapshot { anchor: mid + 8, focus: mid + 8 };
+            buf.commit_transaction(mid..mid, b"// edit\n", c0, c1);
             black_box(buf.undo());
+        });
+    });
+
+    let large_50mb = make_large_bytes(50 * 1024 * 1024);
+    let mut buf_50mb = EditBuffer::from_bytes(&large_50mb);
+
+    c.bench_function("snapshot_o1_arc_clone_50mb", |b| {
+        b.iter(|| {
+            let snap = buf_50mb.snapshot();
+            black_box(snap.len());
+        });
+    });
+
+    c.bench_function("commit_and_undo_mid_file_50mb", |b| {
+        let mid = buf_50mb.len() / 2;
+        b.iter(|| {
+            let c0 = CaretSnapshot { anchor: mid, focus: mid };
+            let c1 = CaretSnapshot { anchor: mid + 8, focus: mid + 8 };
+            buf_50mb.commit_transaction(mid..mid, b"// edit\n", c0, c1);
+            black_box(buf_50mb.undo());
+        });
+    });
+
+    c.bench_function("utf16_pos_roundtrip_50mb", |b| {
+        let mid_byte = buf_50mb.len() / 2;
+        b.iter(|| {
+            let (line, col16) = buf_50mb.byte_to_utf16_pos(black_box(mid_byte));
+            let back = buf_50mb.utf16_pos_to_byte(line, col16);
+            black_box(back);
         });
     });
 

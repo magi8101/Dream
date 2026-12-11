@@ -12,7 +12,8 @@ pub mod shell_detect;
 pub use fs_atomic::{MemoryFs, PlatformFs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use fs_atomic::{
-    NativeFs, SaveError, atomic_write_bytes, open_shared_read, read_at_exact_or_eof,
+    NativeFs, SaveError, atomic_write_bytes, atomic_write_chunks, open_shared_read,
+    read_at_exact_or_eof,
 };
 pub use path_uri::{PathError, WorkspacePath, strip_windows_verbatim_prefix};
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Raw-byte, encoding-aware editing buffer with lossless line patching,
-//! UTF-8/UTF-16 indexing, tracked marks, O(1) snapshot creation (copy-on-write
-//! on subsequent edits), unified undo/redo DAG, and crash recovery journal.
+//! Raw-byte, encoding-aware editing buffer backed by a persistent Copy-on-Write
+//! B-tree byte rope (`ByteRope`) with lossless line patching, O(log N) UTF-8/UTF-16
+//! indexing, tracked marks, O(1) snapshot creation, unified undo/redo DAG, and
+//! checksummed crash recovery journal.
 
 pub mod charset;
 pub mod hash;
@@ -11,6 +12,7 @@ pub mod line_index;
 pub mod marks;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod recovery;
+pub mod rope;
 
 pub use charset::{
     BufferError, CharsetId, Editability, LineEnding, SOFT_HEAP_WARN_BYTES, TIER_A_MAX_BYTES,
@@ -19,10 +21,10 @@ pub use charset::{
 pub use history::{BufferRev, ByteEdit, CaretSnapshot, History};
 pub use line_index::LineIndex;
 pub use marks::{Bias, MarkId, MarkStore};
+pub use rope::{ByteRope, ChunkIter};
 
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::io;
@@ -45,32 +47,55 @@ impl DiskFingerprint {
             sha256: hash::sha256(bytes),
         }
     }
+
+    #[must_use]
+    pub fn from_rope(rope: &ByteRope) -> Self {
+        let mut hasher = hash::Sha256::new();
+        for chunk in rope.chunks() {
+            hasher.update(chunk);
+        }
+        Self {
+            len: rope.len() as u64,
+            sha256: hasher.finalize(),
+        }
+    }
 }
 
 /// Immutable, thread-safe (`Send + Sync`) snapshot of buffer bytes at a specific revision.
 ///
-/// Created in **O(1)** via `Arc::clone`; subsequent edits to the source [`EditBuffer`]
-/// trigger copy-on-write (`Arc::make_mut`) without affecting live snapshots.
+/// Created in **O(1)** via `Arc::clone` of the B-tree root; subsequent edits to
+/// the source [`EditBuffer`] share all untouched pages via copy-on-write on only
+/// the O(log N) modified path.
 #[derive(Debug, Clone)]
 pub struct BufferSnapshot {
-    bytes: Arc<Vec<u8>>,
+    rope: ByteRope,
     rev: BufferRev,
 }
 
 impl BufferSnapshot {
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+    pub fn slice_bytes(&self, range: Range<usize>) -> Vec<u8> {
+        self.rope.slice_bytes(range)
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.rope.to_bytes()
+    }
+
+    #[must_use]
+    pub fn chunks(&self) -> ChunkIter<'_> {
+        self.rope.chunks()
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.rope.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.rope.is_empty()
     }
 
     #[must_use]
@@ -78,21 +103,20 @@ impl BufferSnapshot {
         self.rev
     }
 
-    /// Returns the underlying `Arc` pointer for testing O(1) sharing / CoW isolation.
+    /// Returns the underlying root `Arc` pointer for verifying O(1) snapshot sharing.
     #[must_use]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.bytes.as_ptr()
+    pub fn root_ptr(&self) -> *const () {
+        self.rope.root_ptr()
     }
 }
 
-/// Raw-byte, encoding-aware editing buffer.
+/// Raw-byte, encoding-aware editing buffer backed by a 4 KiB-paged CoW B-tree [`ByteRope`].
 #[derive(Debug, Clone)]
 pub struct EditBuffer {
-    bytes: Arc<Vec<u8>>,
+    rope: ByteRope,
     charset: CharsetId,
     line_ending: LineEnding,
     editability: Editability,
-    line_index: LineIndex,
     marks: MarkStore,
     history: History,
     rev: BufferRev,
@@ -112,13 +136,11 @@ impl EditBuffer {
         } else {
             LineEnding::Lf
         };
-        let line_index = LineIndex::build(raw);
         Self {
-            bytes: Arc::new(raw.to_vec()),
+            rope: ByteRope::from_bytes(raw),
             charset,
             line_ending,
             editability,
-            line_index,
             marks: MarkStore::default(),
             history: History::new(),
             rev: BufferRev(0),
@@ -136,11 +158,12 @@ impl EditBuffer {
         Ok(buf)
     }
 
-    /// Atomically saves the buffer's raw bytes to `path`, updating the save-point
-    /// dirty state and [`DiskFingerprint`].
+    /// Atomically saves the buffer's raw bytes to `path` by streaming 4 KiB rope
+    /// chunks directly to the temp file (no full-buffer copy), updating the
+    /// save-point dirty state and [`DiskFingerprint`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
-        dream_platform::atomic_write_bytes(path, &self.bytes).map_err(|e| match e {
+        dream_platform::atomic_write_chunks(path, self.rope.chunks()).map_err(|e| match e {
             dream_platform::SaveError::ReadOnlyTarget(p) => io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("read-only target: {}", p.display()),
@@ -153,7 +176,7 @@ impl EditBuffer {
             other => io::Error::other(other.to_string()),
         })?;
         self.history.mark_saved();
-        self.disk_fingerprint = Some(DiskFingerprint::from_bytes(&self.bytes));
+        self.disk_fingerprint = Some(DiskFingerprint::from_rope(&self.rope));
         Ok(())
     }
 
@@ -161,24 +184,43 @@ impl EditBuffer {
     #[must_use]
     pub fn snapshot(&self) -> BufferSnapshot {
         BufferSnapshot {
-            bytes: Arc::clone(&self.bytes),
+            rope: self.rope.clone(),
             rev: self.rev,
         }
     }
 
+    /// Streams leaf byte chunks (up to 4 KiB each) with zero allocation.
     #[must_use]
-    pub fn raw_bytes(&self) -> &[u8] {
-        &self.bytes
+    pub fn chunks(&self) -> ChunkIter<'_> {
+        self.rope.chunks()
+    }
+
+    /// Reads an arbitrary byte range in O(log N + range.len()).
+    #[must_use]
+    pub fn slice_bytes(&self, range: Range<usize>) -> Vec<u8> {
+        self.rope.slice_bytes(range)
+    }
+
+    /// Materializes all buffer bytes into a contiguous `Vec<u8>`.
+    #[must_use]
+    pub fn raw_bytes(&self) -> Vec<u8> {
+        self.rope.to_bytes()
+    }
+
+    /// Returns the underlying rope root pointer (for verifying O(1) snapshot sharing).
+    #[must_use]
+    pub fn root_ptr(&self) -> *const () {
+        self.rope.root_ptr()
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.rope.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.rope.is_empty()
     }
 
     #[must_use]
@@ -217,42 +259,42 @@ impl EditBuffer {
         if self.editability != Editability::EditableText {
             return None;
         }
-        decode_bytes_lossless(self.charset, &self.bytes).ok()
+        decode_bytes_lossless(self.charset, &self.rope.to_bytes()).ok()
     }
 
-    /// Returns the number of lines in the buffer (at least 1).
+    /// Returns the number of lines in the buffer (at least 1) in O(1).
     #[must_use]
     pub fn line_count(&self) -> usize {
-        self.line_index.line_count()
+        self.rope.line_count()
     }
 
-    /// Converts a byte offset into `(line, col_utf8_bytes)`.
+    /// Converts a byte offset into `(line, col_utf8_bytes)` in O(log N).
     #[must_use]
     pub fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
-        self.line_index.byte_to_line_col(&self.bytes, byte)
+        self.rope.byte_to_line_col(byte)
     }
 
-    /// Converts `(line, col_utf8_bytes)` into a byte offset (floored to a char boundary).
+    /// Converts `(line, col_utf8_bytes)` into a byte offset (floored to a char boundary) in O(log N).
     #[must_use]
     pub fn line_col_to_byte(&self, line: usize, col: usize) -> usize {
-        self.line_index.line_col_to_byte(&self.bytes, line, col)
+        self.rope.line_col_to_byte(line, col)
     }
 
-    /// Converts a byte offset into an LSP `(line, col_utf16)` position.
+    /// Converts a byte offset into an LSP `(line, col_utf16)` position in O(log N + line_len).
     #[must_use]
     pub fn byte_to_utf16_pos(&self, byte: usize) -> (u32, u32) {
-        self.line_index.byte_to_utf16_pos(&self.bytes, byte)
+        self.rope.byte_to_utf16_pos(byte)
     }
 
-    /// Converts an LSP `(line, col_utf16)` position into a byte offset.
+    /// Converts an LSP `(line, col_utf16)` position into a byte offset in O(log N + line_len).
     #[must_use]
     pub fn utf16_pos_to_byte(&self, line: u32, col_utf16: u32) -> usize {
-        self.line_index.utf16_pos_to_byte(&self.bytes, line, col_utf16)
+        self.rope.utf16_pos_to_byte(line, col_utf16)
     }
 
     /// Tracks a byte offset with `Left` or `Right` gravity across future edits.
     pub fn track_mark(&mut self, byte: usize, bias: Bias) -> MarkId {
-        self.marks.track(byte.min(self.bytes.len()), bias)
+        self.marks.track(byte.min(self.rope.len()), bias)
     }
 
     /// Removes a tracked mark.
@@ -266,16 +308,13 @@ impl EditBuffer {
         self.marks.offset(id)
     }
 
-    /// Applies an unrecorded raw-byte replacement (used for low-level mutations
-    /// and tests; prefer [`Self::commit_transaction`] for undoable edits).
+    /// Applies an unrecorded raw-byte replacement in O(log N + range.len() + inserted.len()).
     pub fn replace_raw_bytes(&mut self, range: Range<usize>, inserted: &[u8]) -> ByteEdit {
-        let len = self.bytes.len();
+        let len = self.rope.len();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
 
-        let vec = Arc::make_mut(&mut self.bytes);
-        let deleted_bytes: Vec<u8> = vec.splice(start..end, inserted.iter().copied()).collect();
-        self.line_index.rebuild(vec);
+        let deleted_bytes = self.rope.replace(start..end, inserted);
         self.marks.apply_edit(start..end, inserted.len());
         self.rev = self.rev.next();
 
@@ -286,7 +325,7 @@ impl EditBuffer {
         }
     }
 
-    /// Commits a raw-byte replacement onto the unified undo/redo DAG.
+    /// Commits a raw-byte replacement onto the unified undo/redo DAG in O(log N).
     pub fn commit_transaction(
         &mut self,
         range: Range<usize>,
@@ -299,18 +338,18 @@ impl EditBuffer {
         edit
     }
 
-    /// Undoes the last committed transaction, restoring the previous bytes,
-    /// marks, line index, and [`CaretSnapshot`].
+    /// Undoes the last committed transaction in O(log N), restoring the previous
+    /// bytes, marks, line counts, and [`CaretSnapshot`].
     pub fn undo(&mut self) -> Option<CaretSnapshot> {
         let node = self.history.undo()?.clone();
-        let inv_range =
-            node.edit.deleted_range.start..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
+        let inv_range = node.edit.deleted_range.start
+            ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
         self.replace_raw_bytes(inv_range, &node.edit.deleted_bytes);
         Some(node.before)
     }
 
-    /// Re-applies the last undone transaction, restoring bytes, marks, line index,
-    /// and [`CaretSnapshot`].
+    /// Re-applies the last undone transaction in O(log N), restoring bytes,
+    /// marks, line counts, and [`CaretSnapshot`].
     pub fn redo(&mut self) -> Option<CaretSnapshot> {
         let node = self.history.redo()?.clone();
         self.replace_raw_bytes(node.edit.deleted_range.clone(), &node.edit.inserted_bytes);
@@ -331,6 +370,8 @@ impl EditBuffer {
             return Err(BufferError::NotEditableText(self.editability));
         }
 
+        let old_raw = self.rope.to_bytes();
+
         // Fast path: UTF-8 LF-only buffer where new_utf8 has no \r
         let new_raw = if self.charset == CharsetId::Utf8
             && self.line_ending == LineEnding::Lf
@@ -338,13 +379,13 @@ impl EditBuffer {
         {
             new_utf8.as_bytes().to_vec()
         } else {
-            self.build_patched_raw_bytes(new_utf8)?
+            self.build_patched_raw_bytes(&old_raw, new_utf8)?
         };
 
         let (deleted_range, inserted) = if self.charset == CharsetId::Utf8 {
-            compute_minimal_utf8_delta(&self.bytes, &new_raw)
+            compute_minimal_utf8_delta(&old_raw, &new_raw)
         } else {
-            compute_minimal_byte_delta(&self.bytes, &new_raw)
+            compute_minimal_byte_delta(&old_raw, &new_raw)
         };
 
         if deleted_range.is_empty() && inserted.is_empty() {
@@ -366,14 +407,14 @@ impl EditBuffer {
         };
 
         let edit = self.commit_transaction(deleted_range, &inserted, before, after);
-        if let Ok(decoded) = decode_bytes_lossless(self.charset, &self.bytes) {
+        if let Ok(decoded) = decode_bytes_lossless(self.charset, &new_raw) {
             self.line_ending = detect_line_ending(&decoded);
         }
         Ok(edit)
     }
 
-    fn build_patched_raw_bytes(&self, new_utf8: &str) -> Result<Vec<u8>, BufferError> {
-        let old_decoded = decode_bytes_lossless(self.charset, &self.bytes)?;
+    fn build_patched_raw_bytes(&self, old_raw: &[u8], new_utf8: &str) -> Result<Vec<u8>, BufferError> {
+        let old_decoded = decode_bytes_lossless(self.charset, old_raw)?;
         let old_lines = split_lines_with_endings(&old_decoded);
         let new_lines = split_lf_normalized_lines(new_utf8);
 
@@ -385,7 +426,6 @@ impl EditBuffer {
             "\n"
         };
 
-        // Match unchanged prefix and suffix lines first
         let mut prefix = 0usize;
         while prefix < old_lines.len()
             && prefix < new_lines.len()
@@ -406,13 +446,10 @@ impl EditBuffer {
             suffix += 1;
         }
 
-        // For the middle region, compute LCS on line content so insertions/deletions
-        // preserve unchanged lines' exact original endings.
         let old_mid = &old_lines[prefix..old_lines.len() - suffix];
         let new_mid = &new_lines[prefix..new_lines.len() - suffix];
         let mid_matches = lcs_line_matches(old_mid, new_mid);
 
-        // Map each new_mid index to an optional matched old_mid index
         let mut new_to_old: Vec<Option<usize>> = vec![None; new_mid.len()];
         let mut old_matched: Vec<bool> = vec![false; old_mid.len()];
         for &(oi, ni) in &mid_matches {
@@ -420,7 +457,6 @@ impl EditBuffer {
             old_matched[oi] = true;
         }
 
-        // Pair unmatched contiguous runs 1-to-1 so in-place line edits keep their original ending
         let mut o_cursor = 0usize;
         for (ni, slot) in new_to_old.iter_mut().enumerate() {
             if let Some(oi) = *slot {
@@ -429,7 +465,6 @@ impl EditBuffer {
                 while o_cursor < old_mid.len() && old_matched[o_cursor] {
                     o_cursor += 1;
                 }
-                // Only pair as a 1-to-1 replacement if an unmatched old line sits before the next anchor
                 let next_anchor_old = mid_matches
                     .iter()
                     .find(|&&(_, m_ni)| m_ni > ni)
@@ -445,7 +480,6 @@ impl EditBuffer {
         let mut out_text = String::with_capacity(new_utf8.len() + old_lines.len());
         let mut last_ending: Option<&str> = None;
 
-        // 1. Unchanged prefix
         for line in &old_lines[..prefix] {
             out_text.push_str(line.content);
             out_text.push_str(line.ending);
@@ -454,7 +488,6 @@ impl EditBuffer {
             }
         }
 
-        // 2. Middle region
         for (ni, new_line) in new_mid.iter().enumerate() {
             out_text.push_str(new_line.content);
             if new_line.has_newline {
@@ -467,7 +500,6 @@ impl EditBuffer {
             }
         }
 
-        // 3. Unchanged suffix
         for line in &old_lines[old_lines.len() - suffix..] {
             out_text.push_str(line.content);
             out_text.push_str(line.ending);
@@ -556,11 +588,7 @@ fn split_lf_normalized_lines(s: &str) -> Vec<EditedLine<'_>> {
 fn lcs_line_matches(old: &[RawLine<'_>], new: &[EditedLine<'_>]) -> Vec<(usize, usize)> {
     let m = old.len();
     let n = new.len();
-    if m == 0 || n == 0 {
-        return Vec::new();
-    }
-    // Guard against quadratic blowup on huge diffs
-    if m.saturating_mul(n) > 250_000 {
+    if m == 0 || n == 0 || m.saturating_mul(n) > 250_000 {
         return Vec::new();
     }
     let mut dp = vec![0u32; (m + 1) * (n + 1)];
@@ -594,7 +622,6 @@ fn is_utf8_char_boundary(bytes: &[u8], idx: usize) -> bool {
     if idx == 0 || idx >= bytes.len() {
         return idx == 0 || idx == bytes.len();
     }
-    // UTF-8 continuation bytes have the bit pattern 10xxxxxx
     (bytes[idx] & 0xC0) != 0x80
 }
 
@@ -626,7 +653,6 @@ fn compute_minimal_utf8_delta(old: &[u8], new: &[u8]) -> (Range<usize>, Vec<u8>)
         suffix += 1;
     }
 
-    // Snap prefix backward to a UTF-8 char boundary in both old and new
     while prefix > 0 && (!is_utf8_char_boundary(old, prefix) || !is_utf8_char_boundary(new, prefix))
     {
         prefix -= 1;
@@ -635,7 +661,6 @@ fn compute_minimal_utf8_delta(old: &[u8], new: &[u8]) -> (Range<usize>, Vec<u8>)
     let mut old_end = old.len() - suffix;
     let mut new_end = new.len() - suffix;
 
-    // Snap suffix start forward to a UTF-8 char boundary in both old and new
     while (old_end < old.len() && !is_utf8_char_boundary(old, old_end))
         || (new_end < new.len() && !is_utf8_char_boundary(new, new_end))
     {
@@ -647,7 +672,6 @@ fn compute_minimal_utf8_delta(old: &[u8], new: &[u8]) -> (Range<usize>, Vec<u8>)
         }
     }
 
-    // Ensure non-inverted ranges
     if old_end < prefix {
         old_end = prefix;
     }
@@ -665,8 +689,6 @@ mod tests {
 
     #[test]
     fn test_lossless_line_patch_preserves_crlf_and_raw_bytes() {
-        // Mixed CRLF + LF rule: unchanged lines keep their own original ending;
-        // a newly inserted line inherits the preceding line's ending (or dominant ending if inserted at line 0).
         let raw = b"first line\r\nsecond line\r\nthird line\n";
         let mut buf = EditBuffer::from_bytes(raw);
         assert_eq!(buf.line_ending(), LineEnding::Mixed);
@@ -681,7 +703,6 @@ mod tests {
             b"top line\r\nfirst line\r\nSECOND LINE\r\ninserted line\r\nthird line\n"
         );
 
-        // Insertion at EOF with no trailing newline keeps EOF without inventing an extra newline
         let mut no_eof_nl = EditBuffer::from_bytes(b"a\r\nb");
         no_eof_nl.patch_edited_utf8("a\nb\nc").unwrap();
         assert_eq!(no_eof_nl.raw_bytes(), b"a\r\nb\r\nc");
@@ -689,13 +710,11 @@ mod tests {
 
     #[test]
     fn test_delta_snaps_to_utf8_char_boundaries() {
-        // Prefix-snapping: '🦀' (F0 9F A6 80) -> '🦁' (F0 9F A6 81) share prefix F0 9F A6
         let mut buf = EditBuffer::from_bytes("a🦀b\n".as_bytes());
         let edit = buf.patch_edited_utf8("a🦁b\n").unwrap();
         assert_eq!(edit.deleted_range, 1..5);
         assert_eq!(edit.inserted_bytes, "🦁".as_bytes());
 
-        // Prefix + shared trailing ASCII: 'é' (C3 A9) -> 'ê' (C3 AA) and '€' (E2 82 AC) -> '₽' (E2 82 BD)
         let mut buf2 = EditBuffer::from_bytes("aéb\n".as_bytes());
         let edit2 = buf2.patch_edited_utf8("aêb\n").unwrap();
         assert_eq!(edit2.deleted_range, 1..3);
@@ -706,7 +725,6 @@ mod tests {
         assert_eq!(edit3.deleted_range, 1..4);
         assert_eq!(edit3.inserted_bytes, "₽".as_bytes());
 
-        // Suffix-snapping: 'Ā' (C4 80) -> 'Ȁ' (C8 80) share trailing continuation byte 0x80
         let mut buf4 = EditBuffer::from_bytes("a\u{0100}b\n".as_bytes());
         let edit4 = buf4.patch_edited_utf8("a\u{0200}b\n").unwrap();
         assert_eq!(edit4.deleted_range, 1..3);
@@ -738,20 +756,18 @@ mod tests {
         let mut buf = EditBuffer::from_bytes(b"hello world");
         let snap1 = buf.snapshot();
         let snap2 = buf.snapshot();
-        // O(1) Arc clone shares identical backing memory pointer
-        assert_eq!(snap1.as_ptr(), snap2.as_ptr());
-        assert_eq!(snap1.as_ptr(), buf.raw_bytes().as_ptr());
+        assert_eq!(snap1.root_ptr(), snap2.root_ptr());
+        assert_eq!(snap1.root_ptr(), buf.root_ptr());
 
-        // Subsequent edit triggers CoW, leaving live snapshots untouched
         buf.commit_transaction(
             6..11,
             b"dream",
             CaretSnapshot { anchor: 6, focus: 11 },
             CaretSnapshot { anchor: 11, focus: 11 },
         );
-        assert_eq!(snap1.as_bytes(), b"hello world");
+        assert_eq!(snap1.to_bytes(), b"hello world");
         assert_eq!(buf.raw_bytes(), b"hello dream");
-        assert_ne!(snap1.as_ptr(), buf.raw_bytes().as_ptr());
+        assert_ne!(snap1.root_ptr(), buf.root_ptr());
     }
 
     #[test]
@@ -777,6 +793,34 @@ mod tests {
 
         recovery::clear_snapshot(&snap_path).unwrap();
         assert!(recovery::scan_pending_recoveries(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_large_10mib_mid_file_edit_snapshot_and_undo() {
+        // 10 MiB buffer (~2560 4 KiB pages)
+        let line = b"0123456789abcdef0123456789abcdef\n";
+        let mut raw = Vec::with_capacity(10 * 1024 * 1024);
+        while raw.len() < 10 * 1024 * 1024 {
+            raw.extend_from_slice(line);
+        }
+        let mut buf = EditBuffer::from_bytes(&raw);
+        let mid = buf.len() / 2;
+
+        let snap = buf.snapshot();
+        assert_eq!(snap.root_ptr(), buf.root_ptr());
+
+        buf.commit_transaction(
+            mid..mid + 4,
+            b"DREAM!",
+            CaretSnapshot { anchor: mid, focus: mid + 4 },
+            CaretSnapshot { anchor: mid + 6, focus: mid + 6 },
+        );
+        assert_eq!(buf.slice_bytes(mid..mid + 6), b"DREAM!");
+        assert_eq!(snap.slice_bytes(mid..mid + 4), &raw[mid..mid + 4]);
+
+        buf.undo().unwrap();
+        assert_eq!(buf.slice_bytes(mid..mid + 4), &raw[mid..mid + 4]);
+        assert!(!buf.is_dirty());
     }
 
     #[derive(Debug, Clone)]
@@ -850,9 +894,8 @@ mod tests {
                 prop_assert_eq!(buf.raw_bytes(), history[cursor].as_slice());
             }
 
-            // Every snapshot taken earlier must still hold its exact bytes
             for (snap, expected) in saved_snapshots {
-                prop_assert_eq!(snap.as_bytes(), expected.as_slice());
+                prop_assert_eq!(snap.to_bytes(), expected.as_slice());
             }
         }
     }
@@ -867,7 +910,6 @@ mod tests {
         buf.save_to_path(&file_path).unwrap();
         assert!(!buf.is_dirty());
 
-        // Deterministic PRNG sequence of edits, periodic saves, and crash-recovery snapshots
         let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABE;
         let mut next_u64 = || {
             seed ^= seed << 13;
@@ -887,36 +929,31 @@ mod tests {
                 CaretSnapshot { anchor: pos + insert.len(), focus: pos + insert.len() },
             );
 
-            // Autosave recovery snapshot after every edit
             let snap_path =
                 recovery::write_snapshot(&rec_dir, "work-doc", Some(&file_path), &buf).unwrap();
 
-            // Periodically flush to disk and clear recovery snapshot
             if step % 15 == 0 {
                 buf.save_to_path(&file_path).unwrap();
                 recovery::clear_snapshot(&snap_path).unwrap();
             }
         }
 
-        // Simulate abrupt crash while dirty (step 49 was not saved to file_path, only snapshotted)
         assert!(buf.is_dirty());
-        let expected_before_crash = buf.raw_bytes().to_vec();
+        let expected_before_crash = buf.raw_bytes();
         drop(buf);
 
-        // On restart: scan recovery journal and verify exact byte recovery
         let pending = recovery::scan_pending_recoveries(&rec_dir).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].doc_id, "work-doc");
         assert_eq!(pending[0].original_path.as_deref(), Some(file_path.as_path()));
         assert_eq!(pending[0].bytes, expected_before_crash);
 
-        // Save recovered buffer and clear snapshot
         let mut recovered = EditBuffer::from_bytes(&pending[0].bytes);
         recovered.save_to_path(&file_path).unwrap();
         recovery::clear_snapshot(&pending[0].snapshot_path).unwrap();
 
         let on_disk = EditBuffer::load_path(&file_path).unwrap();
-        assert_eq!(on_disk.raw_bytes(), expected_before_crash.as_slice());
+        assert_eq!(on_disk.raw_bytes(), expected_before_crash);
         assert!(recovery::scan_pending_recoveries(&rec_dir).unwrap().is_empty());
     }
 }

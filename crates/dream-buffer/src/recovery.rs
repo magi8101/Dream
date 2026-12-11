@@ -38,19 +38,16 @@ pub fn write_snapshot(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let meta_len = u32::try_from(meta_bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "recovery metadata too large"))?;
+    let meta_len_bytes = meta_len.to_le_bytes();
 
-    let raw = buf.raw_bytes();
-    let mut payload = Vec::with_capacity(4 + meta_bytes.len() + raw.len());
-    payload.extend_from_slice(&meta_len.to_le_bytes());
-    payload.extend_from_slice(&meta_bytes);
-    payload.extend_from_slice(raw);
-
-    let digest = crate::hash::sha256(&payload);
-
-    let mut frame = Vec::with_capacity(MAGIC.len() + 32 + payload.len());
-    frame.extend_from_slice(MAGIC);
-    frame.extend_from_slice(&digest);
-    frame.extend_from_slice(&payload);
+    // Stream metadata + rope chunks through SHA-256 without flattening large buffers
+    let mut hasher = crate::hash::Sha256::new();
+    hasher.update(&meta_len_bytes);
+    hasher.update(&meta_bytes);
+    for chunk in buf.chunks() {
+        hasher.update(chunk);
+    }
+    let digest = hasher.finalize();
 
     let sanitized: String = doc_id
         .chars()
@@ -63,7 +60,12 @@ pub fn write_snapshot(
         })
         .collect();
     let snap_path = recovery_dir.join(format!("{sanitized}.dream-recovery"));
-    dream_platform::atomic_write_bytes(&snap_path, &frame).map_err(|e| match e {
+    let header_chunks: [&[u8]; 4] = [MAGIC, &digest, &meta_len_bytes, &meta_bytes];
+    dream_platform::atomic_write_chunks(
+        &snap_path,
+        header_chunks.into_iter().chain(buf.chunks()),
+    )
+    .map_err(|e| match e {
         dream_platform::SaveError::Io(err) => err,
         other => io::Error::other(other.to_string()),
     })?;

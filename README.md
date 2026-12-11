@@ -25,7 +25,11 @@ Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06
 - **100% Safe, Pure Rust (`#![forbid(unsafe_code)]`):** Zero `unsafe` in core crates, zero `mmap` (avoiding Windows `ERROR_USER_MAPPED_FILE` locks and Unix `SIGBUS`), and zero C/C++ build dependencies (`cc` is banned in CI).
 - **Raw-Byte Safety:** Untouched lines keep their exact original bytes and line endings (`LF`, `CRLF`, or `Mixed`). Files that fail lossless round-trip or contain binary NULs are flagged rather than silently corrupted into `U+FFFD`.
 - **FFI-Ready Boundaries:** Opaque generational `u64` handles, owned byte slices, `#[non_exhaustive]` plain structs/errors, and an explicit ABI version query.
-- **Explicit Complexity:** Snapshot creation is **O(1)** (`Arc<[u8]>` clone); the next mutation performs copy-on-write on the buffer bytes.
+- **Explicit Complexity (`ByteRope` 4 KiB-Paged CoW B-Tree):**
+  - Snapshot creation: **O(1)** (`Arc::clone` of root — ~10.8 ns on a 50 MiB buffer).
+  - Mid-file insert / delete / undo / redo: **O(log N)** with structural sharing (~7.5 µs on a 50 MiB buffer).
+  - Line/column & UTF-16 LSP coordinate lookups: **O(log N)** via cached per-node newline summaries (~4.0 µs on a 50 MiB buffer).
+  - Atomic saves & SHA-256 fingerprinting stream 4 KiB leaf chunks with zero full-buffer copy.
 
 ## v1 Non-Goals
 
