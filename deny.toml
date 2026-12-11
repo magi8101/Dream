@@ -19,6 +19,7 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     { name = "cc", reason = "Dream maintains a zero-C pure-Rust dependency policy" },
     { name = "cmake", reason = "Dream maintains a zero-C pure-Rust dependency policy" },
