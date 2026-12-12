@@ -80,7 +80,7 @@ pub fn atomic_write_chunks<'a>(
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| SaveError::InvalidTarget(resolved.clone()))?;
 
-    let existing_meta = match fs::metadata(&resolved) {
+    let _existing_meta = match fs::metadata(&resolved) {
         Ok(meta) => {
             if meta.permissions().readonly() {
                 return Err(SaveError::ReadOnlyTarget(resolved));
@@ -110,7 +110,7 @@ pub fn atomic_write_chunks<'a>(
         tmp.sync_all()?;
 
         #[cfg(unix)]
-        if let Some(meta) = &existing_meta {
+        if let Some(meta) = &_existing_meta {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
             fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
