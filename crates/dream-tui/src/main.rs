@@ -125,20 +125,35 @@ fn run_loop(
     app: &mut TuiApp,
 ) -> io::Result<()> {
     let mut last_disk_check = Instant::now();
+    let mut needs_redraw = true;
 
     loop {
-        terminal.draw(|frame| ui::render(app, frame))?;
+        if needs_redraw {
+            terminal.draw(|frame| ui::render(app, frame))?;
+            needs_redraw = false;
+        }
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.handle_key(key) {
-                    break;
+        if event::poll(Duration::from_millis(250))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if app.handle_key(key) {
+                        break;
+                    }
+                    needs_redraw = true;
                 }
+                Event::Resize(_, _) => {
+                    needs_redraw = true;
+                }
+                _ => {}
             }
         }
 
         if last_disk_check.elapsed() >= Duration::from_secs(1) {
-            let _ = app.poll_disk_change();
+            if let Ok(outcome) = app.poll_disk_change() {
+                if outcome != dream_kernel::ExternalChangeOutcome::Unchanged {
+                    needs_redraw = true;
+                }
+            }
             last_disk_check = Instant::now();
         }
     }

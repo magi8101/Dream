@@ -222,6 +222,7 @@ impl Kernel {
     pub fn save_buffer_as(&mut self, id: BufferId, path: PathBuf) -> Result<(), KernelError> {
         let entry = self.get_buffer_mut(id)?;
         entry.buffer.save_to_path(&path)?;
+        entry.last_disk_meta = crate::read_disk_meta(&path);
         entry.path = Some(path);
         entry.has_disk_conflict = false;
         Ok(())
@@ -236,8 +237,10 @@ impl Kernel {
             .clone()
             .ok_or(KernelError::NoPathAssigned)?;
         let fresh = EditBuffer::load_path(&path)?;
+        let meta = crate::read_disk_meta(&path);
         let entry = self.get_buffer_mut(id)?;
         entry.buffer = fresh;
+        entry.last_disk_meta = meta;
         entry.has_disk_conflict = false;
         entry.invalidate_snapshot_cache();
         Ok(())
@@ -303,14 +306,24 @@ impl Kernel {
 
     /// Reads the buffer's assigned disk path (if any) and applies the kernel's
     /// external disk-change policy (`Unchanged` / `Reloaded` / `ConflictFlagged`).
+    ///
+    /// Fast-paths via `stat()` (`len` + `mtime`) so unchanged large files incur
+    /// zero disk reads and zero hashing while idle.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn check_disk_change(&mut self, id: BufferId) -> Result<ExternalChangeOutcome, KernelError> {
-        let path = self
-            .get_buffer(id)?
-            .path
-            .clone()
-            .ok_or(KernelError::NoPathAssigned)?;
+        let (path, prev_meta) = {
+            let entry = self.get_buffer(id)?;
+            let path = entry.path.clone().ok_or(KernelError::NoPathAssigned)?;
+            (path, entry.last_disk_meta)
+        };
+        let cur_meta = crate::read_disk_meta(&path);
+        if cur_meta.is_some() && cur_meta == prev_meta {
+            return Ok(ExternalChangeOutcome::Unchanged);
+        }
         let new_bytes = std::fs::read(&path)?;
+        if let Ok(entry) = self.get_buffer_mut(id) {
+            entry.last_disk_meta = cur_meta;
+        }
         self.apply_disk_change(id, &new_bytes)
     }
 

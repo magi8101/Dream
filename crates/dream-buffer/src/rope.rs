@@ -111,10 +111,50 @@ impl ByteRope {
         if raw.is_empty() {
             return Self::new();
         }
-        let mut level: Vec<Arc<Node>> = raw
+        let leaves: Vec<Arc<Node>> = raw
             .chunks(LEAF_MAX)
             .map(|c| Node::leaf(c.to_vec()))
             .collect();
+        Self::from_leaves(leaves)
+    }
+
+    /// Streams bytes from `reader` directly into 4 KiB leaves without allocating
+    /// a contiguous full-file `Vec<u8>`, returning the balanced rope and its
+    /// streaming SHA-256 digest + total byte length.
+    pub fn from_reader(mut reader: impl std::io::Read) -> std::io::Result<(Self, u64, [u8; 32])> {
+        let mut leaves = Vec::new();
+        let mut hasher = crate::hash::Sha256::new();
+        let mut total_len = 0u64;
+
+        loop {
+            let mut chunk = vec![0u8; LEAF_MAX];
+            let mut filled = 0usize;
+            while filled < LEAF_MAX {
+                let n = reader.read(&mut chunk[filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            chunk.truncate(filled);
+            chunk.shrink_to_fit();
+            hasher.update(&chunk);
+            total_len += filled as u64;
+            leaves.push(Node::leaf(chunk));
+        }
+
+        let rope = if leaves.is_empty() {
+            Self::new()
+        } else {
+            Self::from_leaves(leaves)
+        };
+        Ok((rope, total_len, hasher.finalize()))
+    }
+
+    fn from_leaves(mut level: Vec<Arc<Node>>) -> Self {
         let mut height = 1u8;
         while level.len() > 1 {
             let mut next = Vec::with_capacity(level.len().div_ceil(MAX_CHILDREN));

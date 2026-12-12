@@ -212,16 +212,23 @@ pub(crate) struct BufferEntry {
     pub(crate) has_disk_conflict: bool,
     /// Cached `Arc<[u8]>` for O(1) repeated `snapshot_buffer` calls at the same revision.
     pub(crate) cached_snapshot: Option<(BufferRev, Arc<[u8]>)>,
+    /// Last observed `(len, mtime)` on disk so idle polling avoids re-reading unchanged files.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) last_disk_meta: Option<(u64, Option<std::time::SystemTime>)>,
 }
 
 impl BufferEntry {
     fn new(name: String, path: Option<PathBuf>, buffer: EditBuffer) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let last_disk_meta = path.as_deref().and_then(read_disk_meta);
         Self {
             name,
             path,
             buffer,
             has_disk_conflict: false,
             cached_snapshot: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_disk_meta,
         }
     }
 
@@ -243,6 +250,12 @@ impl BufferEntry {
     pub(crate) fn invalidate_snapshot_cache(&mut self) {
         self.cached_snapshot = None;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_disk_meta(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 /// Main-thread, in-process Editor Microkernel (`!Sync`, `#![forbid(unsafe_code)]`).

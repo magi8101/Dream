@@ -149,8 +149,26 @@ impl EditBuffer {
     }
 
     /// Loads a file from disk and records its [`DiskFingerprint`].
+    ///
+    /// Files larger than [`TIER_A_MAX_BYTES`] stream directly into 4 KiB `ByteRope`
+    /// leaves without allocating a contiguous full-file temporary `Vec<u8>`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_path(path: &Path) -> io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() as usize > TIER_A_MAX_BYTES {
+            let file = std::fs::File::open(path)?;
+            let (rope, len, sha256) = ByteRope::from_reader(file)?;
+            return Ok(Self {
+                rope,
+                charset: CharsetId::RawBinary,
+                line_ending: LineEnding::Lf,
+                editability: Editability::LargeFileReadOnly,
+                marks: MarkStore::default(),
+                history: History::new(),
+                rev: BufferRev(0),
+                disk_fingerprint: Some(DiskFingerprint { len, sha256 }),
+            });
+        }
         let raw = std::fs::read(path)?;
         let fp = DiskFingerprint::from_bytes(&raw);
         let mut buf = Self::from_bytes(&raw);
