@@ -285,13 +285,33 @@ fn test_tui_adversarial_p0_modifiers_paste_escape_sanitization_and_traversal() {
     let mut app = TuiApp::open(Some(file_a.clone()), rec_dir).unwrap();
 
     // 1. Unhandled Ctrl/Alt keys must NEVER type letters into the document
-    for c in ['c', 'd', 'v', 'x', 'j'] {
+    for c in ['c', 'd', 'v', 'x'] {
         app.handle_key(ctrl(c));
     }
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
     assert_eq!(
         &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
         b"orig\n"
+    );
+
+    // 1b. Ctrl+J acts as Enter (for unbracketed LF paste)
+    app.handle_key(key(KeyCode::End));
+    app.handle_key(ctrl('j'));
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"orig\n\n"
+    );
+    app.handle_key(ctrl('z'));
+
+    // 1c. UTF-8 BOM cursor floor prevents typing before the BOM
+    let bom_file = dir.path().join("bom.txt");
+    std::fs::write(&bom_file, b"\xef\xbb\xbfhello\n").unwrap();
+    let mut bom_app = TuiApp::open(Some(bom_file), dir.path().join("rec_bom")).unwrap();
+    assert_eq!(bom_app.cursor_byte, 3);
+    bom_app.handle_key(key(KeyCode::Char('X')));
+    assert_eq!(
+        &*bom_app.kernel.snapshot_buffer(bom_app.buffer_id).unwrap().bytes,
+        b"\xef\xbb\xbfXhello\n"
     );
 
     // 2. Bracketed paste inserts atomically without corrupting newlines, and Tab inserts '\t'

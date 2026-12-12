@@ -245,28 +245,97 @@ impl Kernel {
     /// Saves `id` to its assigned disk path using atomic write.
     ///
     /// Refuses with [`KernelError::DiskConflict`] if an unresolved external disk
-    /// conflict is flagged on `id` (caller must call [`Self::resolve_conflict`] first).
+    /// conflict is flagged on `id` or if the file on disk diverged since it was
+    /// last loaded/saved (closing the polling window).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer(&mut self, id: BufferId) -> Result<(), KernelError> {
-        let (path, conflict) = {
+        let (path, conflict, expected_fp) = {
             let entry = self.get_buffer(id)?;
-            (entry.path.clone(), entry.has_disk_conflict)
+            (
+                entry.path.clone(),
+                entry.has_disk_conflict,
+                entry.buffer.disk_fingerprint(),
+            )
         };
         if conflict {
             return Err(KernelError::DiskConflict);
         }
         let path = path.ok_or(KernelError::NoPathAssigned)?;
+
+        // Re-check disk fingerprint right before writing to catch same-path sibling
+        // saves or external edits inside the poll window.
+        if let (Some(expected), Ok(on_disk)) = (expected_fp, std::fs::read(&path)) {
+            if DiskFingerprint::from_bytes(&on_disk) != expected {
+                if let Ok(entry) = self.get_buffer_mut(id) {
+                    entry.has_disk_conflict = true;
+                }
+                return Err(KernelError::DiskConflict);
+            }
+        }
+
         self.save_buffer_as(id, path)
     }
 
-    /// Saves `id` to `path` using atomic write and updates its assigned path.
+    /// Saves `id` to `path` using atomic write, updates its assigned path, and
+    /// flags any sibling open buffers pointing to the same path with `has_disk_conflict`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer_as(&mut self, id: BufferId, path: PathBuf) -> Result<(), KernelError> {
+        {
+            let entry = self.get_buffer_mut(id)?;
+            entry.buffer.save_to_path(&path)?;
+            entry.last_disk_meta = crate::read_disk_meta(&path);
+            entry.path = Some(path.clone());
+            entry.has_disk_conflict = false;
+        }
+
+        // Notify sibling open buffers sharing the same path so they cannot silently clobber
+        let canon_saved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        for ((idx, generation), other) in self.buffers.iter_mut() {
+            let other_id = BufferId::from_parts(idx, generation);
+            if other_id == id {
+                continue;
+            }
+            if let Some(other_path) = &other.path {
+                let canon_other =
+                    std::fs::canonicalize(other_path).unwrap_or_else(|_| other_path.clone());
+                if canon_other == canon_saved {
+                    other.has_disk_conflict = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates an open buffer's assigned path/name (e.g. after Explorer rename or delete).
+    ///
+    /// Passing `None` detaches the buffer from its deleted path and marks it dirty so
+    /// saving does not silently resurrect a deleted file.
+    pub fn update_buffer_path(
+        &mut self,
+        id: BufferId,
+        new_path: Option<PathBuf>,
+    ) -> Result<(), KernelError> {
         let entry = self.get_buffer_mut(id)?;
-        entry.buffer.save_to_path(&path)?;
-        entry.last_disk_meta = crate::read_disk_meta(&path);
-        entry.path = Some(path);
-        entry.has_disk_conflict = false;
+        match new_path {
+            Some(path) => {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    entry.name = name.to_owned();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    entry.last_disk_meta = crate::read_disk_meta(&path);
+                }
+                entry.path = Some(path);
+            }
+            None => {
+                entry.path = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    entry.last_disk_meta = None;
+                }
+                entry.buffer.force_dirty();
+            }
+        }
         Ok(())
     }
 
@@ -297,7 +366,19 @@ impl Kernel {
     ) -> Result<(), KernelError> {
         match resolution {
             ConflictResolution::KeepInMemory => {
+                let path = self.get_buffer(id)?.path.clone();
+                let new_fp = path
+                    .as_deref()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .map(|bytes| DiskFingerprint::from_bytes(&bytes));
+                let new_meta = path.as_deref().and_then(crate::read_disk_meta);
                 let entry = self.get_buffer_mut(id)?;
+                if new_fp.is_some() {
+                    entry.buffer.set_disk_fingerprint(new_fp);
+                }
+                if new_meta.is_some() {
+                    entry.last_disk_meta = new_meta;
+                }
                 entry.has_disk_conflict = false;
                 Ok(())
             }

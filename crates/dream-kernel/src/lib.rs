@@ -213,13 +213,13 @@ pub(crate) struct BufferEntry {
     /// Cached `Arc<[u8]>` for O(1) repeated `snapshot_buffer` calls at the same revision.
     pub(crate) cached_snapshot: Option<(BufferRev, Arc<[u8]>)>,
     /// Last observed `(len, mtime)` on disk so idle polling avoids re-reading unchanged files.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
     pub(crate) last_disk_meta: Option<(u64, Option<std::time::SystemTime>)>,
 }
 
 impl BufferEntry {
     fn new(name: String, path: Option<PathBuf>, buffer: EditBuffer) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
         let last_disk_meta = path.as_deref().and_then(read_disk_meta);
         Self {
             name,
@@ -227,7 +227,7 @@ impl BufferEntry {
             buffer,
             has_disk_conflict: false,
             cached_snapshot: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
             last_disk_meta,
         }
     }
@@ -252,7 +252,7 @@ impl BufferEntry {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
 pub(crate) fn read_disk_meta(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.len(), meta.modified().ok()))
@@ -463,7 +463,7 @@ impl Kernel {
                         anchor: after_pos,
                         focus: after_pos,
                     };
-                    entry.buffer.commit_transaction(range, &bytes, before, after)
+                    entry.buffer.commit_transaction(range, &bytes, before, after)?
                 }
                 EditOp::ReplaceBytesWithCaret {
                     range,
@@ -480,7 +480,7 @@ impl Kernel {
                         .ok_or(KernelError::InvalidRange)?;
                     entry
                         .buffer
-                        .commit_transaction(range, &bytes, caret_before, caret_after)
+                        .commit_transaction(range, &bytes, caret_before, caret_after)?
                 }
                 EditOp::PatchUtf8 { new_utf8 } => entry.buffer.patch_edited_utf8(&new_utf8)?,
             };

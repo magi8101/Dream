@@ -118,6 +118,14 @@ impl<T> SlotArena<T> {
         self.free_list.push(index);
         Some(val)
     }
+
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = ((u32, u32), &mut T)> {
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| s.value.as_mut().map(|v| ((i as u32, s.generation), v)))
+    }
 }
 
 /// Stable, FFI-mappable error codes returned by [`KernelError::error_code`].

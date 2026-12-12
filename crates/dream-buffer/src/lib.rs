@@ -327,6 +327,14 @@ impl EditBuffer {
         self.disk_fingerprint = Some(DiskFingerprint::from_bytes(new_bytes));
     }
 
+    /// Explicitly upgrades a `LargeFileReadOnly` buffer into `EditableText`
+    /// (backing the `[Load Into Memory to Edit]` user action).
+    pub fn allow_large_file_editing(&mut self) {
+        if self.editability == Editability::LargeFileReadOnly {
+            self.editability = Editability::EditableText;
+        }
+    }
+
     /// Rolls back the last committed transaction WITHOUT arming the redo stack.
     pub fn rollback_last_transaction(&mut self) -> bool {
         let Some(node) = self.history.pop_rollback() else {
@@ -334,13 +342,19 @@ impl EditBuffer {
         };
         let inv_range = node.edit.deleted_range.start
             ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
-        self.replace_raw_bytes(inv_range, &node.edit.deleted_bytes);
+        self.apply_raw_splice(inv_range, &node.edit.deleted_bytes);
         true
     }
 
     #[must_use]
     pub const fn disk_fingerprint(&self) -> Option<DiskFingerprint> {
         self.disk_fingerprint
+    }
+
+    /// Updates the expected on-disk fingerprint (e.g. after explicitly resolving a disk conflict
+    /// with `KeepInMemory` so subsequent saves acknowledge the current disk state).
+    pub fn set_disk_fingerprint(&mut self, fp: Option<DiskFingerprint>) {
+        self.disk_fingerprint = fp;
     }
 
     /// Returns the decoded UTF-8 string if the buffer is [`Editability::EditableText`].
@@ -398,8 +412,7 @@ impl EditBuffer {
         self.marks.offset(id)
     }
 
-    /// Applies an unrecorded raw-byte replacement in O(log N + range.len() + inserted.len()).
-    pub fn replace_raw_bytes(&mut self, range: Range<usize>, inserted: &[u8]) -> ByteEdit {
+    fn apply_raw_splice(&mut self, range: Range<usize>, inserted: &[u8]) -> ByteEdit {
         let len = self.rope.len();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
@@ -415,17 +428,33 @@ impl EditBuffer {
         }
     }
 
+    /// Applies an unrecorded raw-byte replacement.
+    ///
+    /// Clears undo history and marks the buffer dirty so subsequent `undo()` calls
+    /// can never apply stale byte offsets and corrupt buffer contents.
+    pub fn replace_raw_bytes(&mut self, range: Range<usize>, inserted: &[u8]) -> ByteEdit {
+        let edit = self.apply_raw_splice(range, inserted);
+        self.history.clear();
+        self.history.force_dirty();
+        edit
+    }
+
     /// Commits a raw-byte replacement onto the undo/redo tree in O(log N).
+    ///
+    /// Rejects non-`EditableText` buffers with [`BufferError::NotEditableText`].
     pub fn commit_transaction(
         &mut self,
         range: Range<usize>,
         inserted: &[u8],
         before: CaretSnapshot,
         after: CaretSnapshot,
-    ) -> ByteEdit {
-        let edit = self.replace_raw_bytes(range, inserted);
+    ) -> Result<ByteEdit, BufferError> {
+        if self.editability != Editability::EditableText {
+            return Err(BufferError::NotEditableText(self.editability));
+        }
+        let edit = self.apply_raw_splice(range, inserted);
         self.history.push(edit.clone(), before, after);
-        edit
+        Ok(edit)
     }
 
     /// Undoes the last committed transaction in O(log N), restoring the previous
@@ -434,7 +463,7 @@ impl EditBuffer {
         let node = self.history.undo()?.clone();
         let inv_range = node.edit.deleted_range.start
             ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
-        self.replace_raw_bytes(inv_range, &node.edit.deleted_bytes);
+        self.apply_raw_splice(inv_range, &node.edit.deleted_bytes);
         Some(node.before)
     }
 
@@ -442,7 +471,7 @@ impl EditBuffer {
     /// marks, line counts, and [`CaretSnapshot`].
     pub fn redo(&mut self) -> Option<CaretSnapshot> {
         let node = self.history.redo()?.clone();
-        self.replace_raw_bytes(node.edit.deleted_range.clone(), &node.edit.inserted_bytes);
+        self.apply_raw_splice(node.edit.deleted_range.clone(), &node.edit.inserted_bytes);
         Some(node.after)
     }
 
@@ -506,7 +535,7 @@ impl EditBuffer {
             focus: after_pos,
         };
 
-        let edit = self.commit_transaction(deleted_range, &inserted, before, after);
+        let edit = self.commit_transaction(deleted_range, &inserted, before, after)?;
         if let Ok(decoded) = decode_bytes_lossless(self.charset, &new_raw) {
             self.line_ending = detect_line_ending(&decoded);
         }
@@ -864,7 +893,8 @@ mod tests {
             b"dream",
             CaretSnapshot { anchor: 6, focus: 11 },
             CaretSnapshot { anchor: 11, focus: 11 },
-        );
+        )
+        .unwrap();
         assert_eq!(snap1.to_bytes(), b"hello world");
         assert_eq!(buf.raw_bytes(), b"hello dream");
         assert_ne!(snap1.root_ptr(), buf.root_ptr());
@@ -878,7 +908,7 @@ mod tests {
 
         let c0 = CaretSnapshot { anchor: 5, focus: 5 };
         let c1 = CaretSnapshot { anchor: 11, focus: 11 };
-        buf.commit_transaction(5..5, b" world", c0, c1);
+        buf.commit_transaction(5..5, b" world", c0, c1).unwrap();
         assert!(buf.is_dirty());
 
         let snap_path = recovery::write_snapshot(dir.path(), "doc-1", None, &buf).unwrap();
@@ -904,6 +934,7 @@ mod tests {
             raw.extend_from_slice(line);
         }
         let mut buf = EditBuffer::from_bytes(&raw);
+        buf.allow_large_file_editing();
         let mid = buf.len() / 2;
 
         let snap = buf.snapshot();
@@ -914,7 +945,8 @@ mod tests {
             b"DREAM!",
             CaretSnapshot { anchor: mid, focus: mid + 4 },
             CaretSnapshot { anchor: mid + 6, focus: mid + 6 },
-        );
+        )
+        .unwrap();
         assert_eq!(buf.slice_bytes(mid..mid + 6), b"DREAM!");
         assert_eq!(snap.slice_bytes(mid..mid + 4), &raw[mid..mid + 4]);
 
@@ -969,7 +1001,8 @@ mod tests {
                             &data,
                             CaretSnapshot { anchor: s, focus: e },
                             CaretSnapshot { anchor: s + data.len(), focus: s + data.len() },
-                        );
+                        )
+                        .unwrap();
                     }
                     Op::Undo => {
                         if cursor > 0 {
@@ -1027,7 +1060,8 @@ mod tests {
                 insert.as_bytes(),
                 CaretSnapshot { anchor: pos, focus: pos + del },
                 CaretSnapshot { anchor: pos + insert.len(), focus: pos + insert.len() },
-            );
+            )
+            .unwrap();
 
             let snap_path =
                 recovery::write_snapshot(&rec_dir, "work-doc", Some(&file_path), &buf).unwrap();

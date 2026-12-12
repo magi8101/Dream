@@ -91,9 +91,8 @@ impl EventQueue {
 
     pub(crate) fn push(&mut self, ev: KernelEvent) {
         if self.queue.len() >= MAX_EVENT_QUEUE {
-            self.queue.clear();
+            self.queue.pop_front();
             self.overflowed = true;
-            return;
         }
         self.queue.push_back(ev);
     }

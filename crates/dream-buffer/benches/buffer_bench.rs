@@ -43,13 +43,15 @@ fn bench_buffer_ops(c: &mut Criterion) {
         b.iter(|| {
             let c0 = CaretSnapshot { anchor: mid, focus: mid };
             let c1 = CaretSnapshot { anchor: mid + 8, focus: mid + 8 };
-            buf.commit_transaction(mid..mid, b"// edit\n", c0, c1);
+            buf.commit_transaction(mid..mid, b"// edit\n", c0, c1)
+                .unwrap();
             black_box(buf.undo());
         });
     });
 
     let large_50mb = make_large_bytes(50 * 1024 * 1024);
     let mut buf_50mb = EditBuffer::from_bytes(&large_50mb);
+    buf_50mb.allow_large_file_editing();
 
     c.bench_function("snapshot_o1_arc_clone_50mb", |b| {
         b.iter(|| {
@@ -63,7 +65,9 @@ fn bench_buffer_ops(c: &mut Criterion) {
         b.iter(|| {
             let c0 = CaretSnapshot { anchor: mid, focus: mid };
             let c1 = CaretSnapshot { anchor: mid + 8, focus: mid + 8 };
-            buf_50mb.commit_transaction(mid..mid, b"// edit\n", c0, c1);
+            buf_50mb
+                .commit_transaction(mid..mid, b"// edit\n", c0, c1)
+                .unwrap();
             black_box(buf_50mb.undo());
         });
     });

@@ -2,10 +2,10 @@ use crate::explorer::FolderExplorer;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dream_kernel::{
     BufferId, BufferInfo, BufferSource, CaretSnapshot, ConflictResolution, EditOp, Editability,
-    ExternalChangeOutcome, FsEntryKind, Kernel, KernelError, PendingRecovery, PositionEncoding,
-    TextPosition,
+    ExternalChangeOutcome, Kernel, KernelError, PendingRecovery, PositionEncoding, TextPosition,
 };
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 /// Active buffer rendering mode in `dream-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,7 @@ pub struct TuiApp {
     pub doc_id: String,
     pub last_recovery_path: Option<PathBuf>,
     pub recovery_dirty: bool,
+    pub last_edit_at: Option<Instant>,
     pub explorer: FolderExplorer,
     pub show_explorer: bool,
     pub show_help: bool,
@@ -117,6 +118,7 @@ impl TuiApp {
             doc_id,
             last_recovery_path: None,
             recovery_dirty: false,
+            last_edit_at: None,
             explorer,
             show_explorer: true,
             show_help: false,
@@ -166,9 +168,20 @@ impl TuiApp {
         self.hex_scroll_row = 0;
         self.last_recovery_path = None;
         self.recovery_dirty = false;
+        self.last_edit_at = None;
         self.quit_armed = false;
         self.focus = FocusPane::Editor;
         self.sync_mode_and_recovery(Some(path))
+    }
+
+    /// Returns 3 if the active buffer starts with a UTF-8 BOM (`EF BB BF`), else 0.
+    fn bom_floor(&self) -> usize {
+        if let Ok(head) = self.kernel.read_bytes(self.buffer_id, None, 0..3)
+            && head == [0xEF, 0xBB, 0xBF]
+        {
+            return 3;
+        }
+        0
     }
 
     fn sync_mode_and_recovery(&mut self, path: Option<&Path>) -> Result<(), KernelError> {
@@ -205,6 +218,7 @@ impl TuiApp {
         self.view_mode = view_mode;
         self.status_message = status_message;
         self.prompt = prompt;
+        self.cursor_byte = self.cursor_byte.max(self.bom_floor());
         Ok(())
     }
 
@@ -482,16 +496,28 @@ impl TuiApp {
                         self.status_message = "Yanked from kill ring".to_owned();
                     }
                 }
+                KeyCode::Char('j') if self.focus == FocusPane::Editor && self.is_editable_text() => {
+                    // Unbracketed LF / Ctrl+J acts as Enter (never swallowed or merged)
+                    let (line, _) = self.cursor_line_col();
+                    let nl = self
+                        .kernel
+                        .line_ending_at(self.buffer_id, line)
+                        .unwrap_or("\n");
+                    self.insert_bytes(nl.as_bytes());
+                }
                 KeyCode::Char('h')
                     if self.focus == FocusPane::Editor
-                        && self.cursor_byte > 0
+                        && self.cursor_byte > self.bom_floor()
                         && self.is_editable_text() =>
                 {
                     // Terminal 0x08 / Ctrl+H behaves as Backspace (Hex toggle is F4)
                     if let Ok(prev) =
                         self.kernel.prev_char_boundary(self.buffer_id, self.cursor_byte)
                     {
-                        self.delete_range(prev..self.cursor_byte);
+                        let prev = prev.max(self.bom_floor());
+                        if prev < self.cursor_byte {
+                            self.delete_range(prev..self.cursor_byte);
+                        }
                     }
                 }
                 _ => {
@@ -635,7 +661,16 @@ impl TuiApp {
                                         self.explorer.refresh(&self.kernel);
                                         self.explorer.select_path(&target);
                                         self.prompt = PromptState::None;
-                                        if let Err(e) = self.request_open_file(&target) {
+                                        let dirty = self
+                                            .buffer_info()
+                                            .map(|i| i.is_dirty)
+                                            .unwrap_or(false);
+                                        if dirty {
+                                            self.status_message = format!(
+                                                "Created {} (kept dirty buffer open)",
+                                                target.display()
+                                            );
+                                        } else if let Err(e) = self.open_file_in_editor(&target) {
                                             self.status_message =
                                                 format!("Created, open failed: {e}");
                                         }
@@ -718,6 +753,14 @@ impl TuiApp {
                             match confine_relative_path(parent, &self.explorer.root, trimmed) {
                                 Ok(to) => match self.kernel.rename_path(&from, &to) {
                                     Ok(()) => {
+                                        if let Ok(info) = self.buffer_info()
+                                            && info.path.as_deref() == Some(from.as_path())
+                                        {
+                                            let _ = self
+                                                .kernel
+                                                .update_buffer_path(self.buffer_id, Some(to.clone()));
+                                            self.doc_id = doc_id_for_path(&to);
+                                        }
                                         self.explorer.refresh(&self.kernel);
                                         self.explorer.select_path(&to);
                                         self.status_message = format!("Renamed to {trimmed}");
@@ -746,6 +789,11 @@ impl TuiApp {
                     match key.code {
                         KeyCode::Char('y' | 'Y') => match self.kernel.delete_path(&target) {
                             Ok(()) => {
+                                if let Ok(info) = self.buffer_info()
+                                    && info.path.as_deref() == Some(target.as_path())
+                                {
+                                    let _ = self.kernel.update_buffer_path(self.buffer_id, None);
+                                }
                                 self.explorer.refresh(&self.kernel);
                                 self.prompt = PromptState::None;
                                 self.status_message = format!("Deleted {name}");
@@ -950,8 +998,11 @@ impl TuiApp {
             }
             KeyCode::Char('d') if plain => {
                 if let Some(row) = self.explorer.selected_row().cloned() {
-                    let is_dir = row.entry.kind == FsEntryKind::Directory;
-                    let item_count = if is_dir {
+                    // Only treat real directories (not symlinks to directories) as recursive deletes
+                    let is_real_dir = std::fs::symlink_metadata(&row.entry.path)
+                        .map(|m| m.file_type().is_dir())
+                        .unwrap_or(false);
+                    let item_count = if is_real_dir {
                         count_dir_items_capped(&self.kernel, &row.entry.path, 0, 1000)
                     } else {
                         0
@@ -959,7 +1010,7 @@ impl TuiApp {
                     self.prompt = PromptState::ConfirmDelete {
                         target: row.entry.path,
                         name: row.entry.name,
-                        is_dir,
+                        is_dir: is_real_dir,
                         item_count,
                     };
                 }
@@ -994,7 +1045,7 @@ impl TuiApp {
         match key.code {
             KeyCode::Left => {
                 if let Ok(prev) = self.kernel.prev_char_boundary(self.buffer_id, self.cursor_byte) {
-                    self.cursor_byte = prev;
+                    self.cursor_byte = prev.max(self.bom_floor());
                     self.ensure_cursor_visible();
                 }
             }
@@ -1059,12 +1110,17 @@ impl TuiApp {
                 self.insert_bytes(nl.as_bytes());
             }
             KeyCode::Backspace => {
-                if self.is_editable_text() && self.cursor_byte > 0
+                let floor = self.bom_floor();
+                if self.is_editable_text()
+                    && self.cursor_byte > floor
                     && let Ok(prev) =
                         self.kernel.prev_char_boundary(self.buffer_id, self.cursor_byte)
-                    {
+                {
+                    let prev = prev.max(floor);
+                    if prev < self.cursor_byte {
                         self.delete_range(prev..self.cursor_byte);
                     }
+                }
             }
             KeyCode::Delete => {
                 if self.is_editable_text()
@@ -1163,6 +1219,7 @@ impl TuiApp {
                 self.cursor_byte = new_pos;
                 self.ensure_cursor_visible();
                 self.recovery_dirty = true;
+                self.last_edit_at = Some(Instant::now());
             }
             Err(e) => self.status_message = format!("Edit failed: {e}"),
         }
@@ -1185,9 +1242,10 @@ impl TuiApp {
         };
         match self.kernel.apply_edit(self.buffer_id, op) {
             Ok(_) => {
-                self.cursor_byte = after_pos;
+                self.cursor_byte = after_pos.max(self.bom_floor());
                 self.ensure_cursor_visible();
                 self.recovery_dirty = true;
+                self.last_edit_at = Some(Instant::now());
             }
             Err(e) => self.status_message = format!("Delete failed: {e}"),
         }
@@ -1204,7 +1262,7 @@ impl TuiApp {
                 },
                 PositionEncoding::Utf8Bytes,
             ) {
-                self.cursor_byte = byte;
+                self.cursor_byte = byte.max(self.bom_floor());
                 self.ensure_cursor_visible();
             }
         }
@@ -1221,8 +1279,9 @@ impl TuiApp {
     }
 }
 
-/// Validates that `rel` is a safe single-level or nested relative path that stays
-/// strictly inside `explorer_root` (rejecting absolute paths, `..`, and control chars).
+/// Validates that `rel` is a safe relative path that stays strictly inside
+/// `explorer_root` even across symlinks (canonicalizing `explorer_root` and
+/// the nearest existing ancestor of the target path).
 fn confine_relative_path(
     base_dir: &Path,
     explorer_root: &Path,
@@ -1237,22 +1296,35 @@ fn confine_relative_path(
     }
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(_) => {}
+            Component::Normal(_) | Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err("path traversal outside Explorer root is blocked");
             }
-            Component::CurDir => {}
         }
     }
     let joined = base_dir.join(rel_path);
     if !joined.starts_with(explorer_root) {
         return Err("path escapes Explorer root");
     }
+    if let Ok(canon_root) = std::fs::canonicalize(explorer_root) {
+        let mut ancestor = joined.as_path();
+        while !ancestor.exists() {
+            match ancestor.parent() {
+                Some(p) if !p.as_os_str().is_empty() => ancestor = p,
+                _ => break,
+            }
+        }
+        if let Ok(canon_ancestor) = std::fs::canonicalize(ancestor)
+            && !canon_ancestor.starts_with(&canon_root)
+        {
+            return Err("symlink path escapes Explorer root");
+        }
+    }
     Ok(joined)
 }
 
 fn count_dir_items_capped(kernel: &Kernel, dir: &Path, depth: usize, cap: usize) -> usize {
-    if depth > 8 || cap == 0 {
+    if depth > 64 || cap == 0 {
         return 0;
     }
     let Ok(entries) = kernel.list_directory(dir) else {
@@ -1264,7 +1336,11 @@ fn count_dir_items_capped(kernel: &Kernel, dir: &Path, depth: usize, cap: usize)
         if total >= cap {
             return cap;
         }
-        if entry.kind == FsEntryKind::Directory {
+        // Only recurse into real directories (never follow symlinks)
+        let is_real_dir = std::fs::symlink_metadata(&entry.path)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        if is_real_dir {
             total += count_dir_items_capped(kernel, &entry.path, depth + 1, cap - total);
             if total >= cap {
                 return cap;

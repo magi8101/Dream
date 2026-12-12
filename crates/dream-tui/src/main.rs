@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
-};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -12,7 +10,9 @@ use dream_tui::{TuiApp, ViewMode, ui};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const HELP_TEXT: &str = "\
@@ -63,21 +63,27 @@ KEYBINDINGS:
 
 fn default_recovery_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.is_empty() {
-            return PathBuf::from(xdg).join("dream").join("recovery");
-        }
+        && !xdg.is_empty()
+        && Path::new(&xdg).is_absolute()
+    {
+        return PathBuf::from(xdg).join("dream").join("recovery");
+    }
     if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("dream")
-                .join("recovery");
-        }
+        && !home.is_empty()
+        && Path::new(&home).is_absolute()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("dream")
+            .join("recovery");
+    }
     if let Ok(appdata) = std::env::var("LOCALAPPDATA")
-        && !appdata.is_empty() {
-            return PathBuf::from(appdata).join("dream").join("recovery");
-        }
+        && !appdata.is_empty()
+        && Path::new(&appdata).is_absolute()
+    {
+        return PathBuf::from(appdata).join("dream").join("recovery");
+    }
     std::env::temp_dir().join("dream-tui-recovery")
 }
 
@@ -95,44 +101,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for arg in std::env::args_os().skip(1) {
         if !after_double_dash
-            && let Some(s) = arg.to_str() {
-                match s {
-                    "--" => {
-                        after_double_dash = true;
-                        continue;
-                    }
-                    "-h" | "--help" => {
-                        print!("{HELP_TEXT}");
-                        return Ok(());
-                    }
-                    "-V" | "--version" => {
-                        let (maj, min, pat) = kernel_api_version();
-                        println!(
-                            "dream-tui {} (dream-kernel ABI {maj}.{min}.{pat})",
-                            env!("CARGO_PKG_VERSION")
-                        );
-                        return Ok(());
-                    }
-                    "--hex" => {
-                        start_hex = true;
-                        continue;
-                    }
-                    "--no-explorer" => {
-                        hide_explorer = true;
-                        continue;
-                    }
-                    _ if s.starts_with('-') => {
-                        eprintln!(
-                            "dream-tui: unknown option '{}'\nRun `dream-tui --help` for usage.",
-                            ui::sanitize_for_terminal(s)
-                        );
-                        std::process::exit(2);
-                    }
-                    _ => {}
+            && let Some(s) = arg.to_str()
+        {
+            match s {
+                "--" => {
+                    after_double_dash = true;
+                    continue;
                 }
+                "-h" | "--help" => {
+                    print!("{HELP_TEXT}");
+                    return Ok(());
+                }
+                "-V" | "--version" => {
+                    let (maj, min, pat) = kernel_api_version();
+                    println!(
+                        "dream-tui {} (dream-kernel ABI {maj}.{min}.{pat})",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    return Ok(());
+                }
+                "--hex" => {
+                    start_hex = true;
+                    continue;
+                }
+                "--no-explorer" => {
+                    hide_explorer = true;
+                    continue;
+                }
+                _ if s.starts_with('-') => {
+                    eprintln!(
+                        "dream-tui: unknown option '{}'\nRun `dream-tui --help` for usage.",
+                        ui::sanitize_for_terminal(s)
+                    );
+                    std::process::exit(2);
+                }
+                _ => {}
             }
+        }
         if file_arg.is_some() {
-            eprintln!("dream-tui: expected at most one PATH argument\nRun `dream-tui --help` for usage.");
+            eprintln!(
+                "dream-tui: expected at most one PATH argument\nRun `dream-tui --help` for usage."
+            );
             std::process::exit(2);
         }
         file_arg = Some(PathBuf::from(arg));
@@ -152,12 +161,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.show_explorer = false;
     }
 
-    // Restore terminal cleanly if a panic occurs
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
         orig_hook(info);
     }));
+
+    // Register Unix termination signals so SIGTERM / SIGINT / SIGHUP restore the terminal cleanly
+    let term_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+        let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&term_flag));
+        let _ = signal_hook::flag::register(SIGINT, Arc::clone(&term_flag));
+        let _ = signal_hook::flag::register(SIGHUP, Arc::clone(&term_flag));
+    }
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -165,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_res = run_loop(&mut terminal, &mut app);
+    let run_res = run_loop(&mut terminal, &mut app, &term_flag);
 
     app.flush_recovery_if_needed();
     restore_terminal();
@@ -178,18 +196,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
+    term_flag: &AtomicBool,
 ) -> io::Result<()> {
     let mut last_disk_check = Instant::now();
-    let mut last_recovery_flush = Instant::now();
     let mut needs_redraw = true;
 
     loop {
+        if term_flag.load(Ordering::Relaxed) {
+            break;
+        }
         if needs_redraw {
             terminal.draw(|frame| ui::render(app, frame))?;
             needs_redraw = false;
         }
 
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(Duration::from_millis(100))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if app.handle_key(key) {
@@ -208,17 +229,20 @@ fn run_loop(
             }
         }
 
-        // Debounced crash-recovery snapshot (at most every 2s instead of every keystroke)
-        if app.recovery_dirty && last_recovery_flush.elapsed() >= Duration::from_secs(2) {
+        // True 2-second post-edit debounce for crash-recovery snapshots
+        if let Some(last_edit) = app.last_edit_at
+            && app.recovery_dirty
+            && last_edit.elapsed() >= Duration::from_secs(2)
+        {
             app.flush_recovery_if_needed();
-            last_recovery_flush = Instant::now();
         }
 
         if last_disk_check.elapsed() >= Duration::from_secs(1) {
             if let Ok(outcome) = app.poll_disk_change()
-                && outcome != dream_kernel::ExternalChangeOutcome::Unchanged {
-                    needs_redraw = true;
-                }
+                && outcome != dream_kernel::ExternalChangeOutcome::Unchanged
+            {
+                needs_redraw = true;
+            }
             last_disk_check = Instant::now();
         }
     }

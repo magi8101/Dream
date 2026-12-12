@@ -164,4 +164,16 @@ fn test_workspace_rollback_preserves_prior_user_edit_and_monotonic_rev() {
         ExternalChangeOutcome::Reloaded
     );
     assert!(k.buffer_info(a).unwrap().rev > rev_clean);
+
+    // Two buffers open on the same path: saving one flags DiskConflict on the sibling
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared.txt");
+    dream_platform::atomic_write_bytes(&shared, b"v1\n").unwrap();
+    let s1 = k.open_buffer(BufferSource::FilePath(shared.clone())).unwrap();
+    let s2 = k.open_buffer(BufferSource::FilePath(shared)).unwrap();
+    k.apply_edit(s1, EditOp::ReplaceBytes { range: 0..2, bytes: b"A1".to_vec() }).unwrap();
+    k.apply_edit(s2, EditOp::ReplaceBytes { range: 0..2, bytes: b"B2".to_vec() }).unwrap();
+    k.save_buffer(s1).unwrap();
+    assert!(k.buffer_info(s2).unwrap().has_disk_conflict);
+    assert!(matches!(k.save_buffer(s2), Err(KernelError::DiskConflict)));
 }

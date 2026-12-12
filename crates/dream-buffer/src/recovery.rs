@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"DRMRCV01";
 
-/// Maximum recovery snapshot file size scanned on startup (64 MiB).
+/// Maximum single recovery snapshot file size scanned on startup (64 MiB).
 pub const MAX_RECOVERY_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum aggregate bytes read across all snapshots during [`scan_pending_recoveries`] (128 MiB).
+pub const MAX_TOTAL_RECOVERY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RecoveryMeta {
@@ -36,6 +39,14 @@ pub fn write_snapshot(
     original_path: Option<&Path>,
     buf: &EditBuffer,
 ) -> io::Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(recovery_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write recovery snapshot into symlink directory",
+            ));
+        }
+    }
     fs::create_dir_all(recovery_dir)?;
     #[cfg(unix)]
     {
@@ -86,10 +97,14 @@ pub fn write_snapshot(
 /// Scans `recovery_dir` and returns all valid, checksum-verified recovery snapshots
 /// (skipping symlinks and files larger than [`MAX_RECOVERY_SNAPSHOT_BYTES`]).
 pub fn scan_pending_recoveries(recovery_dir: &Path) -> io::Result<Vec<PendingRecovery>> {
-    if !recovery_dir.exists() {
+    let Ok(dir_meta) = fs::symlink_metadata(recovery_dir) else {
+        return Ok(Vec::new());
+    };
+    if !dir_meta.file_type().is_dir() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let mut total_read = 0u64;
     for entry in fs::read_dir(recovery_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -102,6 +117,10 @@ pub fn scan_pending_recoveries(recovery_dir: &Path) -> io::Result<Vec<PendingRec
         if !meta.file_type().is_file() || meta.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
             continue;
         }
+        if total_read.saturating_add(meta.len()) > MAX_TOTAL_RECOVERY_BYTES {
+            break;
+        }
+        total_read += meta.len();
         let Ok(data) = fs::read(&path) else {
             continue;
         };
