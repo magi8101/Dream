@@ -2,8 +2,8 @@
 
 //! Raw-byte, encoding-aware editing buffer backed by a persistent Copy-on-Write
 //! B-tree byte rope (`ByteRope`) with lossless line patching, O(log N) UTF-8/UTF-16
-//! indexing, tracked marks, O(1) snapshot creation, unified undo/redo DAG, and
-//! checksummed crash recovery journal.
+//! indexing, tracked marks, O(1) snapshot creation, undo/redo tree, and
+//! checksummed crash-recovery snapshots.
 
 pub mod charset;
 pub mod hash;
@@ -325,7 +325,7 @@ impl EditBuffer {
         }
     }
 
-    /// Commits a raw-byte replacement onto the unified undo/redo DAG in O(log N).
+    /// Commits a raw-byte replacement onto the undo/redo tree in O(log N).
     pub fn commit_transaction(
         &mut self,
         range: Range<usize>,

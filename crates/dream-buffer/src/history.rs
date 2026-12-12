@@ -27,7 +27,7 @@ pub struct ByteEdit {
     pub inserted_bytes: Vec<u8>,
 }
 
-/// Single undo/redo transaction stored in the history DAG.
+/// Single undo/redo transaction stored in the parent-linked undo tree.
 #[derive(Debug, Clone)]
 pub struct HistoryNode {
     pub state_id: u64,
@@ -37,7 +37,7 @@ pub struct HistoryNode {
     pub after: CaretSnapshot,
 }
 
-/// Undo/redo DAG with exact save-point dirty tracking.
+/// Parent-linked undo tree with a linear redo stack and exact save-point dirty tracking.
 #[derive(Debug, Clone)]
 pub struct History {
     nodes: Vec<HistoryNode>,
@@ -93,7 +93,7 @@ impl History {
         self.saved_state_id = 0;
     }
 
-    /// Pushes a committed transaction onto the history DAG.
+    /// Pushes a committed transaction onto the undo tree.
     pub fn push(&mut self, edit: ByteEdit, before: CaretSnapshot, after: CaretSnapshot) {
         let state_id = self.next_state_id;
         self.next_state_id += 1;

@@ -15,7 +15,7 @@ Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06
 | Crate / Milestone | Scope | Status |
 |---|---|---|
 | `dream-platform` | Cross-OS paths/URIs (`\\?\` stripping), atomic writes, shared positional reads, `TrustToken` process launcher, `wasm32` `PlatformFs` | **Done** |
-| `dream-buffer` | 4 KiB-paged CoW B-tree (`ByteRope`), encoding auto-detection, lossless line-level patching (`LF`/`CRLF`/`Mixed`), O(log N) UTF-8/UTF-16 line index, tracked marks, O(1) snapshot creation (`Arc::clone` of root), unified undo/redo DAG, crash recovery journal, `proptest` & `criterion` benches | **Done** |
+| `dream-buffer` | 4 KiB-paged CoW B-tree (`ByteRope`), encoding auto-detection, lossless line-level patching (`LF`/`CRLF`/`Mixed`), O(log N) UTF-8/UTF-16 line index, tracked marks, O(1) snapshot creation (`Arc::clone` of root), undo/redo tree, checksummed crash-recovery snapshots, `proptest` & `criterion` benches | **Done** |
 | `dream-kernel` | FFI-ready in-process microkernel (`core` / `workspace` / `extensibility` Cargo features), generational `u64` handles, `TrustToken`, cross-file edit groups, `KernelInbox`, semantic decorations, `ServiceRegistry`, JSON golden contract, `wasm32` support | **Done** |
 | `dream-ffi` | Separate C-ABI / PyO3 wrapper crate (isolating all FFI `unsafe` outside the core) | **Planned** |
 | `dream-ui` & Rune Shell | Thin cross-OS Rune workbench shell (Linux, macOS, Windows) | **Planned** |
@@ -29,7 +29,7 @@ Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06
   - Snapshot creation: **O(1)** (`Arc::clone` of root — ~10.8 ns on a 50 MiB buffer).
   - Mid-file insert / delete / undo / redo: **O(log N)** with structural sharing (~7.5 µs on a 50 MiB buffer).
   - Line/column & UTF-16 LSP coordinate lookups: **O(log N)** via cached per-node newline summaries (~4.0 µs on a 50 MiB buffer).
-  - Atomic saves & SHA-256 fingerprinting stream 4 KiB leaf chunks with zero full-buffer copy.
+  - Atomic saves, SHA-256 fingerprinting, and crash-recovery snapshots stream 4 KiB leaf chunks in **O(N)** time without flattening the rope into a contiguous allocation.
 
 ## Performance
 

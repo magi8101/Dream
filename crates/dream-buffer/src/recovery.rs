@@ -21,7 +21,9 @@ pub struct PendingRecovery {
     pub snapshot_path: PathBuf,
 }
 
-/// Atomically writes a checksummed crash-recovery snapshot for `buf` inside `recovery_dir`.
+/// Atomically writes a full checksummed crash-recovery snapshot for `buf` inside
+/// `recovery_dir` by streaming 4 KiB rope chunks (O(N) write cost, zero full-buffer
+/// contiguous allocation).
 pub fn write_snapshot(
     recovery_dir: &Path,
     doc_id: &str,
