@@ -67,6 +67,7 @@ pub struct TuiApp {
     pub last_search: String,
     quit_armed: bool,
     pending_crlf_lf: bool,
+    opened_canonical_parent: Option<PathBuf>,
     pub viewport_height: usize,
 }
 
@@ -91,7 +92,7 @@ impl TuiApp {
                     .unwrap_or_else(|| {
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                     });
-                let (resolved, note) = resolve_symlink_truename(&p);
+                let (resolved, note) = resolve_symlink_truename(&p, &root);
                 (Some(resolved), note, root, false)
             }
             None => {
@@ -134,6 +135,7 @@ impl TuiApp {
             last_search: String::new(),
             quit_armed: false,
             pending_crlf_lf: false,
+            opened_canonical_parent: initial_file.as_deref().and_then(canonical_parent_of),
             viewport_height: 20,
         };
 
@@ -168,7 +170,7 @@ impl TuiApp {
     /// behavior) so legitimate symlinked files can be edited and saved cleanly, while
     /// keeping the write-time symlink guard active against unexpected external swaps.
     pub fn open_file_in_editor(&mut self, path: &Path) -> Result<(), KernelError> {
-        let (resolved, symlink_note) = resolve_symlink_truename(path);
+        let (resolved, symlink_note) = resolve_symlink_truename(path, &self.explorer.root);
         let old_id = self.buffer_id;
         let new_id = self.kernel.open_buffer(file_or_new_source(&resolved))?;
         let _ = self.kernel.close_buffer(old_id);
@@ -183,6 +185,7 @@ impl TuiApp {
         self.last_edit_at = None;
         self.quit_armed = false;
         self.pending_crlf_lf = false;
+        self.opened_canonical_parent = canonical_parent_of(&resolved);
         self.focus = FocusPane::Editor;
         self.sync_mode_and_recovery(Some(&resolved))?;
         if let Some(note) = symlink_note {
@@ -223,8 +226,21 @@ impl TuiApp {
         let mut prompt = PromptState::None;
         if let Ok(pending) = self.kernel.scan_recoveries(&self.recovery_dir)
             && let Some(rec) = pending.into_iter().find(|r| {
-                r.doc_id == self.doc_id
-                    || (path.is_some() && r.original_path.as_deref() == path)
+                // Strictly bind recovery snapshots to the opened file's canonical path
+                // so a forged snapshot can never silently redirect Ctrl+S to another path.
+                match path {
+                    Some(opened) => {
+                        let Some(ref rec_path) = r.original_path else {
+                            return false;
+                        };
+                        let canon_opened =
+                            std::fs::canonicalize(opened).unwrap_or_else(|_| opened.to_path_buf());
+                        let canon_rec =
+                            std::fs::canonicalize(rec_path).unwrap_or_else(|_| rec_path.clone());
+                        canon_rec == canon_opened
+                    }
+                    None => r.doc_id == self.doc_id && r.original_path.is_none(),
+                }
             }) {
                 status_message =
                     "Crash recovery snapshot found — press [R] to recover or [D] to discard"
@@ -443,15 +459,32 @@ impl TuiApp {
                 }
                 KeyCode::Char('s') => {
                     self.quit_armed = false;
-                    let is_symlink_target = self
-                        .buffer_info()
-                        .ok()
-                        .and_then(|i| i.path)
-                        .and_then(|p| std::fs::symlink_metadata(&p).ok())
+                    let info = self.buffer_info().ok();
+                    // Emacs `save-buffer` rule: unmodified file-backed buffers are a no-op
+                    if let Some(ref i) = info
+                        && !i.is_dirty
+                        && i.path.is_some()
+                    {
+                        self.status_message = "No changes need to be saved".to_owned();
+                        return false;
+                    }
+                    let target_path = info.and_then(|i| i.path);
+                    let is_symlink_target = target_path
+                        .as_deref()
+                        .and_then(|p| std::fs::symlink_metadata(p).ok())
                         .is_some_and(|m| m.file_type().is_symlink());
+                    let parent_swapped = match (&self.opened_canonical_parent, target_path.as_deref()) {
+                        (Some(expected_parent), Some(p)) => {
+                            canonical_parent_of(p).as_ref() != Some(expected_parent)
+                        }
+                        _ => false,
+                    };
                     if is_symlink_target {
                         self.status_message =
                             "Save refused: target path is a symlink".to_owned();
+                    } else if parent_swapped {
+                        self.status_message =
+                            "Save refused: parent directory changed or became a symlink".to_owned();
                     } else {
                         match self.kernel.save_buffer(self.buffer_id) {
                             Ok(()) => {
@@ -794,6 +827,7 @@ impl TuiApp {
                                                 .kernel
                                                 .update_buffer_path(self.buffer_id, Some(to.clone()));
                                             self.doc_id = doc_id_for_path(&to);
+                                            self.opened_canonical_parent = canonical_parent_of(&to);
                                         }
                                         self.explorer.refresh(&self.kernel);
                                         self.explorer.select_path(&to);
@@ -983,6 +1017,7 @@ impl TuiApp {
                 }
                 self.recovery_dirty = false;
                 self.doc_id = doc_id_for_path(&target);
+                self.opened_canonical_parent = canonical_parent_of(&target);
                 self.explorer.refresh(&self.kernel);
                 self.status_message = format!("Saved as {}", target.display());
             }
@@ -1467,13 +1502,27 @@ fn count_dir_items_capped(kernel: &Kernel, dir: &Path, depth: usize, cap: usize)
     (total, truncated)
 }
 
-fn resolve_symlink_truename(path: &Path) -> (PathBuf, Option<String>) {
+fn canonical_parent_of(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    std::fs::canonicalize(parent).ok()
+}
+
+fn resolve_symlink_truename(path: &Path, explorer_root: &Path) -> (PathBuf, Option<String>) {
     if std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
         && let Ok(canon) = std::fs::canonicalize(path)
     {
-        let note = format!("Opened symlink target {}", canon.display());
+        let canon_root =
+            std::fs::canonicalize(explorer_root).unwrap_or_else(|_| explorer_root.to_path_buf());
+        let note = if canon.starts_with(&canon_root) {
+            format!("Opened symlink target {}", canon.display())
+        } else {
+            format!(
+                "Opened symlink target {} (outside workspace)",
+                canon.display()
+            )
+        };
         return (canon, Some(note));
     }
     (path.to_path_buf(), None)

@@ -73,9 +73,7 @@ pub fn write_snapshot(
     let digest = hasher.finalize();
 
     // Collision-free, fixed-length filename derived from SHA-256(doc_id)
-    let id_hash = crate::hash::sha256(doc_id.as_bytes());
-    let hex_id: String = id_hash[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let snap_path = recovery_dir.join(format!("rec-{hex_id}.dream-recovery"));
+    let snap_path = recovery_dir.join(expected_snapshot_filename(doc_id));
 
     let header_chunks: [&[u8]; 4] = [MAGIC, &digest, &meta_len_bytes, &meta_bytes];
     dream_platform::atomic_write_chunks(
@@ -117,8 +115,16 @@ pub fn scan_pending_recoveries(recovery_dir: &Path) -> io::Result<Vec<PendingRec
         if !meta.file_type().is_file() || meta.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
             continue;
         }
+        // Reject world/group-accessible planted snapshot files (Emacs 0600 auto-save rule)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                continue;
+            }
+        }
         if total_read.saturating_add(meta.len()) > MAX_TOTAL_RECOVERY_BYTES {
-            break;
+            continue;
         }
         total_read += meta.len();
         let Ok(data) = fs::read(&path) else {
@@ -141,6 +147,12 @@ pub fn clear_snapshot(snapshot_path: &Path) -> io::Result<()> {
     }
 }
 
+fn expected_snapshot_filename(doc_id: &str) -> String {
+    let id_hash = crate::hash::sha256(doc_id.as_bytes());
+    let hex_id: String = id_hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("rec-{hex_id}.dream-recovery")
+}
+
 fn parse_snapshot(data: &[u8], snapshot_path: PathBuf) -> Option<PendingRecovery> {
     if data.len() < MAGIC.len() + 32 + 4 || &data[..8] != MAGIC {
         return None;
@@ -155,6 +167,11 @@ fn parse_snapshot(data: &[u8], snapshot_path: PathBuf) -> Option<PendingRecovery
         return None;
     }
     let meta: RecoveryMeta = serde_json::from_slice(&payload[4..4 + meta_len]).ok()?;
+    // Verify filename matches SHA-256(doc_id) so arbitrarily named planted files are rejected
+    let actual_name = snapshot_path.file_name().and_then(|n| n.to_str())?;
+    if actual_name != expected_snapshot_filename(&meta.doc_id) {
+        return None;
+    }
     let bytes = payload[4 + meta_len..].to_vec();
     Some(PendingRecovery {
         doc_id: meta.doc_id,

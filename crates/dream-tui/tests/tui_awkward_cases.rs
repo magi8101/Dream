@@ -492,5 +492,23 @@ fn test_tui_unbracketed_crlf_coalescing_and_save_as_confinement_toctou() {
         link_app.handle_key(ctrl('s'));
         assert_eq!(link_app.status_message, "Saved");
         assert_eq!(std::fs::read(&real_file).unwrap(), b"!hello\n");
+
+        // Parent-directory symlink swap TOCTOU on Ctrl+S must be refused
+        let sub = dir.path().join("sub");
+        let outside_dir = outside.path().join("out_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let sub_file = sub.join("target.txt");
+        let out_precious = outside_dir.join("target.txt");
+        std::fs::write(&sub_file, b"inside\n").unwrap();
+        std::fs::write(&out_precious, b"OUTSIDE_PRECIOUS\n").unwrap();
+        let mut sub_app = TuiApp::open(Some(sub_file), dir.path().join("rec3")).unwrap();
+        sub_app.handle_key(key(KeyCode::Char('X')));
+        // Attacker swaps sub/ with symlink to outside_dir
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &sub).unwrap();
+        sub_app.handle_key(ctrl('s'));
+        assert!(sub_app.status_message.contains("parent directory"));
+        assert_eq!(std::fs::read(&out_precious).unwrap(), b"OUTSIDE_PRECIOUS\n");
     }
 }

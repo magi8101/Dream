@@ -301,6 +301,8 @@ impl Kernel {
     /// Creates a new empty `Kernel`.
     #[must_use]
     pub fn new() -> Self {
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        workspace::init_trust_authority();
         Self {
             buffers: SlotArena::new(),
             #[cfg(feature = "workspace")]

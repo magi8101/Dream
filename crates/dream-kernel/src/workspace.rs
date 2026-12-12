@@ -21,6 +21,11 @@ use std::sync::OnceLock;
 static KERNEL_TRUST_AUTHORITY: OnceLock<Option<TrustAuthority>> = OnceLock::new();
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn init_trust_authority() {
+    let _ = KERNEL_TRUST_AUTHORITY.get_or_init(TrustAuthority::take_once);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn kernel_trust_authority() -> Result<&'static TrustAuthority, KernelError> {
     KERNEL_TRUST_AUTHORITY
         .get_or_init(TrustAuthority::take_once)
@@ -627,12 +632,8 @@ impl Kernel {
                     } else if ft.is_file() {
                         FsEntryKind::File
                     } else if ft.is_symlink() {
-                        // Follow symlink target to see if it points to a directory
-                        if std::fs::metadata(&path).map(|t| t.is_dir()).unwrap_or(false) {
-                            FsEntryKind::Directory
-                        } else {
-                            FsEntryKind::Symlink
-                        }
+                        // Never disguise symlink-to-directory as a real directory (Emacs dired rule)
+                        FsEntryKind::Symlink
                     } else {
                         FsEntryKind::Other
                     };

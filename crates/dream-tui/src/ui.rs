@@ -58,11 +58,18 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
 
     if let Some(b_area) = banner_area {
         let banner_text = match &app.prompt {
-            PromptState::PendingRecovery(rec) => format!(
-                " RECOVERY: Unsaved snapshot found for '{}' ({} bytes) — [R]ecover / [D]iscard ",
-                sanitize_for_terminal(&rec.doc_id),
-                rec.bytes.len()
-            ),
+            PromptState::PendingRecovery(rec) => {
+                let target_label = rec
+                    .original_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| rec.doc_id.clone());
+                format!(
+                    " RECOVERY: Unsaved snapshot for '{}' ({} bytes) — [R]ecover / [D]iscard ",
+                    sanitize_for_terminal(&target_label),
+                    rec.bytes.len()
+                )
+            }
             PromptState::DiskConflict => {
                 " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
                     .to_owned()
