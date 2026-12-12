@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,21 +25,25 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: x86_64-linux
             bin: dream-tui
+            raw_ext: ""
             archive: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: aarch64-macos
             bin: dream-tui
+            raw_ext: ""
             archive: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact: x86_64-macos
             bin: dream-tui
+            raw_ext: ""
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: x86_64-windows
             bin: dream-tui.exe
+            raw_ext: ".exe"
             archive: zip
     steps:
       - uses: actions/checkout@v4
@@ -46,30 +52,31 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Build dream-tui release binary
         run: cargo build --release -p dream-tui --target ${{ matrix.target }}
-      - name: Package archive (Unix)
+      - name: Package raw binary & archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist
+          RAW="dream-tui-${GITHUB_REF_NAME}-${{ matrix.artifact }}${{ matrix.raw_ext }}"
           ASSET="dream-tui-${GITHUB_REF_NAME}-${{ matrix.artifact }}.tar.gz"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${RAW}"
           tar -czf "dist/${ASSET}" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
-          (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
-      - name: Package archive (Windows)
+      - name: Package raw binary & archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $raw = "dream-tui-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}${{ matrix.raw_ext }}"
           $asset = "dream-tui-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}.zip"
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\$raw"
           Compress-Archive -Path "target\${{ matrix.target }}\release\${{ matrix.bin }}" -DestinationPath "dist\$asset"
-          $hash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $asset" | Out-File -Encoding ascii "dist\$asset.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.artifact }}
           path: dist/*
 
   release:
-    name: Publish GitHub Release
+    name: Attest & Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -77,6 +84,14 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          (cd artifacts && sha256sum * > SHA256SUMS.txt)
+      - name: Sign build provenance (Sigstore / GitHub Attestations)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: artifacts/*
       - name: Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
