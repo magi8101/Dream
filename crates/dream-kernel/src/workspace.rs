@@ -9,6 +9,8 @@ use dream_buffer::DiskFingerprint;
 use dream_buffer::EditBuffer;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use dream_platform::{TrustAuthority, TrustToken};
@@ -28,7 +30,7 @@ fn kernel_trust_authority() -> Result<&'static TrustAuthority, KernelError> {
 
 pub(crate) struct WorkspaceEntry {
     pub(crate) root: PathBuf,
-    pub(crate) trusted: bool,
+    pub(crate) trusted: Arc<AtomicBool>,
 }
 
 /// Identifier for a cross-file atomic edit transaction group.
@@ -97,16 +99,19 @@ impl Kernel {
     pub fn open_workspace(&mut self, root: PathBuf) -> WorkspaceId {
         let (idx, generation) = self.workspaces.insert(WorkspaceEntry {
             root,
-            trusted: false,
+            trusted: Arc::new(AtomicBool::new(false)),
         });
         WorkspaceId::from_parts(idx, generation)
     }
 
-    /// Closes a workspace handle, invalidating future uses of `ws`.
+    /// Closes a workspace handle, invalidating future uses of `ws` and revoking
+    /// any previously minted [`TrustToken`]s bound to it.
     pub fn close_workspace(&mut self, ws: WorkspaceId) -> Result<(), KernelError> {
-        self.workspaces
+        let entry = self
+            .workspaces
             .remove(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
+        entry.trusted.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -125,10 +130,13 @@ impl Kernel {
             .workspaces
             .get(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
-        Ok(entry.trusted)
+        Ok(entry.trusted.load(Ordering::Acquire))
     }
 
     /// Sets the trust state of `ws`.
+    ///
+    /// Revoking trust (`trusted = false`) immediately invalidates all previously
+    /// minted [`TrustToken`]s for this workspace.
     pub fn set_workspace_trusted(
         &mut self,
         ws: WorkspaceId,
@@ -138,18 +146,22 @@ impl Kernel {
             .workspaces
             .get_mut(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
-        entry.trusted = trusted;
+        entry.trusted.store(trusted, Ordering::Release);
         Ok(())
     }
 
-    /// Mints an unforgeable [`TrustToken`] if and only if `ws` is explicitly trusted.
+    /// Mints an unforgeable, revocable [`TrustToken`] bound to `ws` if and only if
+    /// `ws` is explicitly trusted.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn mint_trust_token(&self, ws: WorkspaceId) -> Result<TrustToken, KernelError> {
-        let trusted = self.is_workspace_trusted(ws)?;
-        if !trusted {
+        let entry = self
+            .workspaces
+            .get(ws.index(), ws.generation())
+            .ok_or(KernelError::InvalidHandle)?;
+        if !entry.trusted.load(Ordering::Acquire) {
             return Err(KernelError::UntrustedWorkspace);
         }
-        Ok(kernel_trust_authority()?.mint())
+        Ok(kernel_trust_authority()?.mint(entry.root.clone(), Arc::clone(&entry.trusted)))
     }
 
     /// Applies an atomic cross-file edit across one or more buffers, recording a
@@ -262,10 +274,10 @@ impl Kernel {
         }
         let path = path.ok_or(KernelError::NoPathAssigned)?;
 
-        // Re-check disk fingerprint right before writing to catch same-path sibling
-        // saves or external edits inside the poll window.
-        if let (Some(expected), Ok(on_disk)) = (expected_fp, std::fs::read(&path)) {
-            if DiskFingerprint::from_bytes(&on_disk) != expected {
+        // Re-check disk fingerprint via streaming 64 KiB read (zero full-file allocation)
+        // to catch same-path sibling saves or external edits inside the poll window.
+        if let (Some(expected), Ok(on_disk_fp)) = (expected_fp, DiskFingerprint::from_path(&path)) {
+            if on_disk_fp != expected {
                 if let Ok(entry) = self.get_buffer_mut(id) {
                     entry.has_disk_conflict = true;
                 }
@@ -277,33 +289,90 @@ impl Kernel {
     }
 
     /// Saves `id` to `path` using atomic write, updates its assigned path, and
-    /// flags any sibling open buffers pointing to the same path with `has_disk_conflict`.
+    /// flags any sibling open buffers pointing to the same canonical path or
+    /// hardlink inode (`(dev, ino)` on Unix) with `has_disk_conflict`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer_as(&mut self, id: BufferId, path: PathBuf) -> Result<(), KernelError> {
+        #[cfg(unix)]
+        let old_target_file_id = crate::read_disk_file_id(&path);
+
         {
             let entry = self.get_buffer_mut(id)?;
             entry.buffer.save_to_path(&path)?;
             entry.last_disk_meta = crate::read_disk_meta(&path);
+            #[cfg(unix)]
+            {
+                entry.file_id = crate::read_disk_file_id(&path);
+            }
             entry.path = Some(path.clone());
             entry.has_disk_conflict = false;
         }
 
-        // Notify sibling open buffers sharing the same path so they cannot silently clobber
+        // Notify sibling open buffers sharing the same canonical path or hardlink inode
         let canon_saved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        #[cfg(unix)]
+        let new_target_file_id = crate::read_disk_file_id(&path);
+
         for ((idx, generation), other) in self.buffers.iter_mut() {
             let other_id = BufferId::from_parts(idx, generation);
             if other_id == id {
                 continue;
             }
-            if let Some(other_path) = &other.path {
+            let path_matches = other.path.as_ref().is_some_and(|other_path| {
                 let canon_other =
                     std::fs::canonicalize(other_path).unwrap_or_else(|_| other_path.clone());
-                if canon_other == canon_saved {
-                    other.has_disk_conflict = true;
-                }
+                canon_other == canon_saved
+            });
+            #[cfg(unix)]
+            let inode_matches = other.file_id.is_some()
+                && (other.file_id == old_target_file_id || other.file_id == new_target_file_id);
+            #[cfg(not(unix))]
+            let inode_matches = false;
+
+            if path_matches || inode_matches {
+                other.has_disk_conflict = true;
             }
         }
         Ok(())
+    }
+
+    /// Returns any other currently open buffers aliased to the same file on disk
+    /// (same canonical path or, on Unix, same `(dev, ino)` hardlink inode).
+    ///
+    /// Hosts can call this right after `open_buffer` to warn users early about
+    /// aliased/hardlinked buffers before edits diverge.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_aliases(&self, id: BufferId) -> Result<Vec<BufferId>, KernelError> {
+        let target = self.get_buffer(id)?;
+        let Some(ref target_path) = target.path else {
+            return Ok(Vec::new());
+        };
+        let canon_target = std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.clone());
+        #[cfg(unix)]
+        let target_file_id = target.file_id.or_else(|| crate::read_disk_file_id(target_path));
+
+        let mut aliases = Vec::new();
+        for ((idx, generation), other) in self.buffers.iter() {
+            let other_id = BufferId::from_parts(idx, generation);
+            if other_id == id {
+                continue;
+            }
+            let path_matches = other.path.as_ref().is_some_and(|other_path| {
+                let canon_other =
+                    std::fs::canonicalize(other_path).unwrap_or_else(|_| other_path.clone());
+                canon_other == canon_target
+            });
+            #[cfg(unix)]
+            let inode_matches =
+                target_file_id.is_some() && other.file_id.is_some() && other.file_id == target_file_id;
+            #[cfg(not(unix))]
+            let inode_matches = false;
+
+            if path_matches || inode_matches {
+                aliases.push(other_id);
+            }
+        }
+        Ok(aliases)
     }
 
     /// Updates an open buffer's assigned path/name (e.g. after Explorer rename or delete).
@@ -369,8 +438,7 @@ impl Kernel {
                 let path = self.get_buffer(id)?.path.clone();
                 let new_fp = path
                     .as_deref()
-                    .and_then(|p| std::fs::read(p).ok())
-                    .map(|bytes| DiskFingerprint::from_bytes(&bytes));
+                    .and_then(|p| DiskFingerprint::from_path(p).ok());
                 let new_meta = path.as_deref().and_then(crate::read_disk_meta);
                 let entry = self.get_buffer_mut(id)?;
                 if new_fp.is_some() {
@@ -576,6 +644,9 @@ impl Kernel {
     }
 
     /// Deletes a file or directory at `path`.
+    ///
+    /// **Trusted-host-only API:** intended for explicit user-confirmed Explorer actions
+    /// initiated by the host application, not untrusted plugin code.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn delete_path(&self, path: &Path) -> Result<(), KernelError> {
         let meta = std::fs::symlink_metadata(path)?;

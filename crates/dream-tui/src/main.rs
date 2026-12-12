@@ -167,14 +167,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         orig_hook(info);
     }));
 
-    // Register Unix termination signals so SIGTERM / SIGINT / SIGHUP restore the terminal cleanly
+    // Register Unix termination signals so SIGTERM / SIGINT / SIGHUP / SIGQUIT restore the terminal cleanly
     let term_flag = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     {
-        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
         let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&term_flag));
         let _ = signal_hook::flag::register(SIGINT, Arc::clone(&term_flag));
         let _ = signal_hook::flag::register(SIGHUP, Arc::clone(&term_flag));
+        let _ = signal_hook::flag::register(SIGQUIT, Arc::clone(&term_flag));
     }
 
     enable_raw_mode()?;

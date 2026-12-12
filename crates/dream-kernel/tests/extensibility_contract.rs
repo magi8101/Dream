@@ -169,3 +169,130 @@ fn test_kernel_inbox_cross_thread_delivery_and_waker() {
         KernelEvent::ComponentEvent { topic, .. } if topic == "lint.done"
     ));
 }
+
+#[test]
+fn test_decorations_track_edits_undo_redo_and_component_isolation() {
+    struct PanicOnRegister;
+    impl DreamComponent for PanicOnRegister {
+        fn id(&self) -> &'static str {
+            "panic.reg"
+        }
+        fn on_register(&mut self, ctx: &mut ComponentContext<'_>) {
+            ctx.register_command(CommandDescriptor {
+                command_id: "zombie.cmd".to_owned(),
+                title: "Zombie".to_owned(),
+            });
+            panic!("boom during register");
+        }
+    }
+
+    struct PanicOnUnregister;
+    impl DreamComponent for PanicOnUnregister {
+        fn id(&self) -> &'static str {
+            "panic.unreg"
+        }
+        fn on_register(&mut self, ctx: &mut ComponentContext<'_>) {
+            ctx.register_command(CommandDescriptor {
+                command_id: "leak.cmd".to_owned(),
+                title: "Leak".to_owned(),
+            });
+            ctx.provide_service("leak.svc", 42u32);
+        }
+        fn on_unregister(&mut self, _ctx: &mut ComponentContext<'_>) {
+            panic!("boom during unregister");
+        }
+    }
+
+    let mut k = Kernel::new();
+    let buf = k
+        .open_buffer(BufferSource::from_bytes("d.txt", b"hello world"))
+        .unwrap();
+    let comp1 = k.register_declarative_component("c1");
+    let comp2 = k.register_declarative_component("c2");
+
+    // 1. Decorations track edits + undo of a pre-decoration edit + redo
+    k.apply_edit(
+        buf,
+        EditOp::ReplaceBytes {
+            range: 0..0,
+            bytes: b">>> ".to_vec(),
+        },
+    )
+    .unwrap();
+    let rev1 = k.buffer_info(buf).unwrap().rev;
+    // Buffer is now ">>> hello world"; "world" is at 10..15
+    k.set_decorations(
+        comp1,
+        buf,
+        rev1,
+        vec![DecorationItem {
+            range: 10..15,
+            kind: DecorationKind::Warning,
+            message: Some("world".to_owned()),
+        }],
+    )
+    .unwrap();
+
+    // Undo the pre-decoration edit: ">>> " removed, "world" moves to 6..11
+    k.undo(buf).unwrap();
+    assert_eq!(k.decorations_for(buf).unwrap()[0].range, 6..11);
+    // Redo: ">>> " re-inserted, "world" moves back to 10..15
+    k.redo(buf).unwrap();
+    assert_eq!(k.decorations_for(buf).unwrap()[0].range, 10..15);
+
+    // 2. Command hijack rejected
+    k.register_command_for(
+        comp1,
+        CommandDescriptor {
+            command_id: "save".to_owned(),
+            title: "Original Save".to_owned(),
+        },
+    );
+    k.register_command_for(
+        comp2,
+        CommandDescriptor {
+            command_id: "save".to_owned(),
+            title: "Hijacked Save".to_owned(),
+        },
+    );
+    let cmds = k.list_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].title, "Original Save");
+
+    // 3. Panic in on_register rolls back zombie command
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        k.register_component(PanicOnRegister);
+    }));
+    assert!(res.is_err());
+    assert!(k.dispatch_command("zombie.cmd", None).is_err());
+
+    // 4. Panic in on_unregister still purges command and service
+    let unreg_id = k.register_component(PanicOnUnregister);
+    assert_eq!(k.get_service::<u32>("leak.svc"), Some(&42));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = k.unregister_component(unreg_id);
+    }));
+    assert!(res.is_err());
+    assert!(k.dispatch_command("leak.cmd", None).is_err());
+    assert!(k.get_service::<u32>("leak.svc").is_none());
+
+    // 5. Forged inbox ComponentEvent (dead component) and CommandResult (unknown req id) dropped
+    let _ = k.drain_events();
+    let inbox = k.inbox();
+    inbox
+        .send(InboxMessage::ComponentEvent {
+            component_id: unreg_id,
+            topic: "forged".to_owned(),
+            payload_json: "not-json".to_owned(),
+        })
+        .unwrap();
+    inbox
+        .send(InboxMessage::CommandResult {
+            request_id: dream_kernel::CommandRequestId(424242),
+            ok: true,
+            result_json: None,
+        })
+        .unwrap();
+    k.pump_inbox();
+    assert!(k.drain_events().is_empty());
+}

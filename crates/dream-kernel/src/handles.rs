@@ -14,7 +14,8 @@ macro_rules! define_gen_handle {
         impl $name {
             /// Constructs a handle from `(index, generation)` packed into a `u64`.
             #[must_use]
-            pub const fn from_parts(index: u32, generation: u32) -> Self {
+            #[allow(dead_code)]
+            pub(crate) const fn from_parts(index: u32, generation: u32) -> Self {
                 Self(((generation as u64) << 32) | (index as u64))
             }
 
@@ -25,6 +26,9 @@ macro_rules! define_gen_handle {
             }
 
             /// Reconstructs a handle from its raw `u64` FFI value.
+            ///
+            /// **Trusted-host-only API:** intended for trusted FFI embedders marshalling
+            /// handles previously obtained from [`Self::to_raw`].
             #[must_use]
             pub const fn from_raw(raw: u64) -> Self {
                 Self(raw)
@@ -117,6 +121,14 @@ impl<T> SlotArena<T> {
         slot.generation = slot.generation.wrapping_add(1).max(1);
         self.free_list.push(index);
         Some(val)
+    }
+
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = ((u32, u32), &T)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.value.as_ref().map(|v| ((i as u32, s.generation), v)))
     }
 
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
@@ -243,6 +255,7 @@ impl From<BufferError> for KernelError {
     fn from(err: BufferError) -> Self {
         match err {
             BufferError::NotEditableText(_) => Self::NotEditableText,
+            BufferError::InvalidRange { .. } => Self::InvalidRange,
             other => Self::EncodingError(other.to_string()),
         }
     }

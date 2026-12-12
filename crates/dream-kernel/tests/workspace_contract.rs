@@ -177,3 +177,44 @@ fn test_workspace_rollback_preserves_prior_user_edit_and_monotonic_rev() {
     assert!(k.buffer_info(s2).unwrap().has_disk_conflict);
     assert!(matches!(k.save_buffer(s2), Err(KernelError::DiskConflict)));
 }
+
+#[test]
+fn test_trust_token_revocation_and_hardlink_alias_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut k = Kernel::new();
+    let ws = k.open_workspace(dir.path().to_path_buf());
+    k.set_workspace_trusted(ws, true).unwrap();
+    let token = k.mint_trust_token(ws).unwrap();
+    assert!(token.is_active());
+    assert_eq!(token.workspace_root(), dir.path());
+
+    // Revoking trust immediately invalidates the already-minted token
+    k.set_workspace_trusted(ws, false).unwrap();
+    assert!(!token.is_active());
+    assert!(dream_platform::trusted_background_command(&token, "echo").is_err());
+
+    #[cfg(unix)]
+    {
+        let f1 = dir.path().join("orig.txt");
+        let f2 = dir.path().join("hard.txt");
+        std::fs::write(&f1, b"init\n").unwrap();
+        std::fs::hard_link(&f1, &f2).unwrap();
+
+        let b1 = k.open_buffer(BufferSource::FilePath(f1.clone())).unwrap();
+        let b2 = k.open_buffer(BufferSource::FilePath(f2.clone())).unwrap();
+        // Detected immediately at open time via (dev, ino)
+        assert_eq!(k.open_aliases(b2).unwrap(), vec![b1]);
+
+        k.apply_edit(
+            b1,
+            EditOp::ReplaceBytes {
+                range: 0..4,
+                bytes: b"AAAA".to_vec(),
+            },
+        )
+        .unwrap();
+        k.save_buffer(b1).unwrap();
+        // Hardlink sibling is flagged with DiskConflict so it cannot silently diverge
+        assert!(matches!(k.save_buffer(b2), Err(KernelError::DiskConflict)));
+    }
+}

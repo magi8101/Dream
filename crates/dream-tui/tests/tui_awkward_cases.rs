@@ -416,3 +416,69 @@ fn test_tui_help_panel_find_goto_kill_yank_and_save_as() {
         b"alpha one\nbeta two\ngamma one\n"
     );
 }
+
+#[test]
+fn test_tui_unbracketed_crlf_coalescing_and_save_as_confinement_toctou() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    let file = dir.path().join("work.txt");
+    std::fs::write(&file, b"ab").unwrap();
+
+    let mut app = TuiApp::open(Some(file.clone()), rec_dir).unwrap();
+    // Move between 'a' and 'b', send Enter (\r) immediately followed by Ctrl+J (\n):
+    // must coalesce into ONE newline instead of doubling.
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(ctrl('j'));
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"a\nb"
+    );
+
+    // Save As outside workspace root via '../' must be blocked
+    app.handle_key(key(KeyCode::F(2)));
+    if let PromptState::SaveAs { input } = &app.prompt {
+        for _ in 0..input.len() {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+    }
+    for ch in "../escape.txt".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.status_message.contains("blocked"));
+
+    // Save As TOCTOU symlink swap during overwrite confirmation must be refused
+    #[cfg(unix)]
+    {
+        let existing = dir.path().join("existing.txt");
+        let precious = outside.path().join("precious.txt");
+        std::fs::write(&existing, b"old\n").unwrap();
+        std::fs::write(&precious, b"PRECIOUS\n").unwrap();
+
+        app.handle_key(key(KeyCode::F(2)));
+        if let PromptState::SaveAs { input } = &app.prompt {
+            for _ in 0..input.len() {
+                app.handle_key(key(KeyCode::Backspace));
+            }
+        }
+        for ch in "existing.txt".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            app.prompt,
+            PromptState::ConfirmOverwriteSaveAs { .. }
+        ));
+
+        // Externally swap existing.txt with a symlink pointing outside root
+        std::fs::remove_file(&existing).unwrap();
+        std::os::unix::fs::symlink(&precious, &existing).unwrap();
+
+        // Confirm overwrite -> must refuse symlink target, leaving precious.txt intact
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.status_message.contains("refused") || app.status_message.contains("blocked"));
+        assert_eq!(std::fs::read(&precious).unwrap(), b"PRECIOUS\n");
+    }
+}

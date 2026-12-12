@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-dream-platform = { version = "0.1.2", path = "../dream-platform" }
+dream-platform = { version = "0.1.3", path = "../dream-platform" }
 encoding_rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -68,6 +68,63 @@ impl DecorationStore {
         self.by_buffer.remove(&buffer);
     }
 
+    /// Shifts/trims all decorations on `buffer` when bytes in `deleted_range` are
+    /// replaced with `inserted_len` bytes (Emacs-style overlay tracking).
+    ///
+    /// Non-empty decorations completely swallowed by `deleted_range` are dropped.
+    pub(crate) fn adjust_for_edit(
+        &mut self,
+        buffer: BufferId,
+        deleted_range: Range<usize>,
+        inserted_len: usize,
+    ) {
+        let Some(by_comp) = self.by_buffer.get_mut(&buffer) else {
+            return;
+        };
+        let del_start = deleted_range.start;
+        let del_end = deleted_range.end;
+        let del_len = del_end.saturating_sub(del_start);
+
+        for items in by_comp.values_mut() {
+            items.retain_mut(|item| {
+                let old_start = item.range.start;
+                let old_end = item.range.end;
+                let was_non_empty = old_start < old_end;
+
+                // Completely deleted non-empty decoration -> drop
+                if was_non_empty && del_start <= old_start && old_end <= del_end && del_len > 0 {
+                    return false;
+                }
+
+                let new_start = if old_start < del_start {
+                    old_start
+                } else if old_start < del_end {
+                    del_start.saturating_add(inserted_len)
+                } else if old_start == del_end && del_len == 0 {
+                    // Pure insertion at old_start shifts the decoration right
+                    old_start.saturating_add(inserted_len)
+                } else {
+                    old_start.saturating_sub(del_len).saturating_add(inserted_len)
+                };
+
+                let new_end = if old_end <= del_start {
+                    old_end
+                } else if old_end <= del_end {
+                    del_start
+                } else {
+                    old_end.saturating_sub(del_len).saturating_add(inserted_len)
+                };
+
+                if new_start <= new_end {
+                    item.range = new_start..new_end;
+                    !was_non_empty || new_start < new_end
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     /// Removes all decorations owned by `component` across all buffers, returning
     /// the affected `BufferId`s.
     pub(crate) fn clear_component(&mut self, component: ComponentId) -> Vec<BufferId> {

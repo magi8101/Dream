@@ -92,12 +92,13 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 name,
                 is_dir,
                 item_count,
+                count_truncated,
                 ..
             } => {
                 let safe = sanitize_for_terminal(name);
                 if *is_dir {
-                    let count_str = if *item_count >= 1000 {
-                        "1000+".to_owned()
+                    let count_str = if *count_truncated {
+                        format!("{item_count}+")
                     } else {
                         item_count.to_string()
                     };

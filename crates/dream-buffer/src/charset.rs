@@ -49,6 +49,12 @@ pub enum BufferError {
     UnencodableForCharset(CharsetId),
     /// Bytes cannot be losslessly decoded in the active charset.
     InvalidBytesForCharset(CharsetId),
+    /// Byte range is inverted or extends beyond the buffer length.
+    InvalidRange {
+        start: usize,
+        end: usize,
+        len: usize,
+    },
 }
 
 impl fmt::Display for BufferError {
@@ -60,6 +66,9 @@ impl fmt::Display for BufferError {
             }
             Self::InvalidBytesForCharset(c) => {
                 write!(f, "bytes are not valid for {c:?}")
+            }
+            Self::InvalidRange { start, end, len } => {
+                write!(f, "invalid byte range {start}..{end} for buffer length {len}")
             }
         }
     }

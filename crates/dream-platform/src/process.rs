@@ -1,19 +1,56 @@
 use std::ffi::OsStr;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
 static AUTHORITY_CLAIMED: AtomicBool = AtomicBool::new(false);
 
+/// Error returned when a [`TrustToken`] can no longer authorize a subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustError {
+    TokenRevoked,
+}
+
+impl fmt::Display for TrustError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TokenRevoked => write!(f, "workspace trust token has been revoked"),
+        }
+    }
+}
+
+impl std::error::Error for TrustError {}
+
 /// Singleton capability claimed once by `dream-kernel` at startup to mint
 /// [`TrustToken`] values for trusted workspaces.
 #[derive(Debug)]
 pub struct TrustAuthority(());
 
-/// Unforgeable token proving a workspace has been explicitly trusted by the user.
+/// Unforgeable, revocable token proving a specific workspace has been explicitly
+/// trusted by the user.
 #[derive(Debug)]
-pub struct TrustToken(());
+pub struct TrustToken {
+    workspace_root: PathBuf,
+    active: Arc<AtomicBool>,
+}
+
+impl TrustToken {
+    /// Returns `true` while the bound workspace remains trusted.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Returns the workspace root directory bound to this token.
+    #[must_use]
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+}
 
 impl TrustAuthority {
     /// Claims the global `TrustAuthority` once per process.
@@ -32,10 +69,13 @@ impl TrustAuthority {
         }
     }
 
-    /// Mints a [`TrustToken`] authorizing a subprocess launch for a trusted workspace.
+    /// Mints a revocable [`TrustToken`] bound to `workspace_root` and its live trust flag.
     #[must_use]
-    pub fn mint(&self) -> TrustToken {
-        TrustToken(())
+    pub fn mint(&self, workspace_root: PathBuf, active: Arc<AtomicBool>) -> TrustToken {
+        TrustToken {
+            workspace_root,
+            active,
+        }
     }
 }
 
@@ -63,14 +103,23 @@ pub fn hydrate_macos_login_path() {
     }
 }
 
-/// Builds a background subprocess [`Command`] requiring an unforgeable [`TrustToken`].
+/// Builds a background subprocess [`Command`] requiring an active, unforgeable [`TrustToken`].
 ///
+/// - Checks [`TrustToken::is_active`] and returns [`TrustError::TokenRevoked`] if workspace
+///   trust was revoked after the token was minted.
+/// - Binds `current_dir` to [`TrustToken::workspace_root`].
 /// - On Windows: sets `CREATE_NO_WINDOW` (`0x0800_0000`) and strips `__COMPAT_LAYER`.
 /// - On macOS: injects the hydrated login-shell `PATH` if [`hydrate_macos_login_path`] ran.
-#[must_use]
-pub fn trusted_background_command(_token: &TrustToken, program: impl AsRef<OsStr>) -> Command {
-    #[allow(unused_mut)]
+pub fn trusted_background_command(
+    token: &TrustToken,
+    program: impl AsRef<OsStr>,
+) -> Result<Command, TrustError> {
+    if !token.is_active() {
+        return Err(TrustError::TokenRevoked);
+    }
+
     let mut cmd = Command::new(program);
+    cmd.current_dir(token.workspace_root());
 
     #[cfg(windows)]
     {
@@ -85,5 +134,5 @@ pub fn trusted_background_command(_token: &TrustToken, program: impl AsRef<OsStr
         cmd.env("PATH", path);
     }
 
-    cmd
+    Ok(cmd)
 }

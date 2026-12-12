@@ -215,12 +215,17 @@ pub(crate) struct BufferEntry {
     /// Last observed `(len, mtime)` on disk so idle polling avoids re-reading unchanged files.
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
     pub(crate) last_disk_meta: Option<(u64, Option<std::time::SystemTime>)>,
+    /// Unix `(dev, ino)` file identity used to detect hardlink aliases across open buffers.
+    #[cfg(all(unix, feature = "workspace"))]
+    pub(crate) file_id: Option<(u64, u64)>,
 }
 
 impl BufferEntry {
     fn new(name: String, path: Option<PathBuf>, buffer: EditBuffer) -> Self {
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
         let last_disk_meta = path.as_deref().and_then(read_disk_meta);
+        #[cfg(all(unix, feature = "workspace"))]
+        let file_id = path.as_deref().and_then(read_disk_file_id);
         Self {
             name,
             path,
@@ -229,6 +234,8 @@ impl BufferEntry {
             cached_snapshot: None,
             #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
             last_disk_meta,
+            #[cfg(all(unix, feature = "workspace"))]
+            file_id,
         }
     }
 
@@ -256,6 +263,13 @@ impl BufferEntry {
 pub(crate) fn read_disk_meta(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.len(), meta.modified().ok()))
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+pub(crate) fn read_disk_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 /// Main-thread, in-process Editor Microkernel (`!Sync`, `#![forbid(unsafe_code)]`).
@@ -502,6 +516,11 @@ impl Kernel {
 
         #[cfg(feature = "extensibility")]
         if mutated {
+            self.decorations.adjust_for_edit(
+                receipt.buffer_id,
+                receipt.deleted_range.clone(),
+                receipt.inserted.len(),
+            );
             self.events.push(KernelEvent::BufferEdited {
                 buffer_id: receipt.buffer_id,
                 rev: receipt.rev,
@@ -516,44 +535,54 @@ impl Kernel {
 
     /// Undoes the last edit on `id`.
     pub fn undo(&mut self, id: BufferId) -> Result<Option<CaretSnapshot>, KernelError> {
-        let (caret, rev) = {
+        let (result, rev) = {
             let entry = self.get_buffer_mut(id)?;
-            let caret = entry.buffer.undo();
-            if caret.is_some() {
+            let res = entry.buffer.undo_with_edit();
+            if res.is_some() {
                 entry.invalidate_snapshot_cache();
             }
-            (caret, entry.buffer.rev())
+            (res, entry.buffer.rev())
         };
         #[cfg(feature = "extensibility")]
-        if caret.is_some() {
+        if let Some((_, ref applied)) = result {
+            self.decorations.adjust_for_edit(
+                id,
+                applied.deleted_range.clone(),
+                applied.inserted_bytes.len(),
+            );
             self.events.push(KernelEvent::BufferUndone {
                 buffer_id: id,
                 rev,
             });
         }
         let _ = rev;
-        Ok(caret)
+        Ok(result.map(|(caret, _)| caret))
     }
 
     /// Re-applies the last undone edit on `id`.
     pub fn redo(&mut self, id: BufferId) -> Result<Option<CaretSnapshot>, KernelError> {
-        let (caret, rev) = {
+        let (result, rev) = {
             let entry = self.get_buffer_mut(id)?;
-            let caret = entry.buffer.redo();
-            if caret.is_some() {
+            let res = entry.buffer.redo_with_edit();
+            if res.is_some() {
                 entry.invalidate_snapshot_cache();
             }
-            (caret, entry.buffer.rev())
+            (res, entry.buffer.rev())
         };
         #[cfg(feature = "extensibility")]
-        if caret.is_some() {
+        if let Some((_, ref applied)) = result {
+            self.decorations.adjust_for_edit(
+                id,
+                applied.deleted_range.clone(),
+                applied.inserted_bytes.len(),
+            );
             self.events.push(KernelEvent::BufferRedone {
                 buffer_id: id,
                 rev,
             });
         }
         let _ = rev;
-        Ok(caret)
+        Ok(result.map(|(caret, _)| caret))
     }
 
     /// Tracks a byte offset mark with `bias` on `id`.

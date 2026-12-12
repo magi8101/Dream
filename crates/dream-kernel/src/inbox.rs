@@ -182,22 +182,26 @@ impl Kernel {
                     topic,
                     payload_json,
                 } => {
-                    self.events.push(KernelEvent::ComponentEvent {
-                        component_id,
-                        topic,
-                        payload_json,
-                    });
+                    if self.registry.is_component_live(component_id) {
+                        self.events.push(KernelEvent::ComponentEvent {
+                            component_id,
+                            topic,
+                            payload_json,
+                        });
+                    }
                 }
                 InboxMessage::CommandResult {
                     request_id,
                     ok,
                     result_json,
                 } => {
-                    self.events.push(KernelEvent::CommandResult {
-                        request_id,
-                        ok,
-                        result_json,
-                    });
+                    if self.registry.take_pending_request(request_id) {
+                        self.events.push(KernelEvent::CommandResult {
+                            request_id,
+                            ok,
+                            result_json,
+                        });
+                    }
                 }
                 #[cfg(feature = "workspace")]
                 InboxMessage::DiskChanged {

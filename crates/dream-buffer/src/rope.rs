@@ -274,6 +274,23 @@ impl ByteRope {
         out
     }
 
+    /// Returns `true` iff `range` is in-bounds and equals `expected` byte-for-byte,
+    /// in O(log N + expected.len()) time with zero allocations (never flattens the rope).
+    #[must_use]
+    pub fn slice_equals(&self, range: Range<usize>, expected: &[u8]) -> bool {
+        if range.start > range.end || range.end > self.len() {
+            return false;
+        }
+        if range.end - range.start != expected.len() {
+            return false;
+        }
+        if expected.is_empty() {
+            return true;
+        }
+        let mut cursor = expected;
+        node_slice_equals(&self.root, range, &mut cursor) && cursor.is_empty()
+    }
+
     /// Materializes the entire rope into a contiguous `Vec<u8>`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -685,6 +702,43 @@ fn collect_range(node: &Node, range: Range<usize>, out: &mut Vec<u8>) {
                 }
                 offset = cend;
             }
+        }
+    }
+}
+
+fn node_slice_equals(node: &Node, range: Range<usize>, expected: &mut &[u8]) -> bool {
+    if range.start >= range.end {
+        return true;
+    }
+    match node {
+        Node::Leaf { bytes, .. } => {
+            let s = range.start.min(bytes.len());
+            let e = range.end.min(bytes.len());
+            let slice = &bytes[s..e];
+            if expected.len() < slice.len() || &expected[..slice.len()] != slice {
+                return false;
+            }
+            *expected = &expected[slice.len()..];
+            true
+        }
+        Node::Internal { children, .. } => {
+            let mut offset = 0usize;
+            for c in children {
+                let clen = c.byte_len();
+                let cend = offset + clen;
+                if range.end <= offset {
+                    break;
+                }
+                if range.start < cend {
+                    let sub_start = range.start.saturating_sub(offset);
+                    let sub_end = range.end.min(cend) - offset;
+                    if !node_slice_equals(c, sub_start..sub_end, expected) {
+                        return false;
+                    }
+                }
+                offset = cend;
+            }
+            true
         }
     }
 }

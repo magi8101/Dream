@@ -9,7 +9,8 @@ use crate::Kernel;
 use dream_buffer::BufferRev;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// Declarative descriptor for a pane kind contributed by a component.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,17 @@ pub(crate) struct RegistryState {
     slots: HashMap<String, SlotEntry>,
     services: HashMap<String, ServiceEntry>,
     next_request_id: u64,
+    pending_requests: HashSet<CommandRequestId>,
+}
+
+impl RegistryState {
+    pub(crate) fn is_component_live(&self, id: ComponentId) -> bool {
+        self.components.get(id.index(), id.generation()).is_some()
+    }
+
+    pub(crate) fn take_pending_request(&mut self, id: CommandRequestId) -> bool {
+        self.pending_requests.remove(&id)
+    }
 }
 
 /// Context passed to [`DreamComponent::on_register`] and `on_unregister`.
@@ -111,7 +123,26 @@ impl<'a> ComponentContext<'a> {
 }
 
 impl Kernel {
+    fn purge_component_resources(&mut self, comp_id: ComponentId) {
+        self.registry.commands.retain(|_, v| v.owner != comp_id);
+        self.registry.pane_kinds.retain(|_, v| v.owner != comp_id);
+        self.registry.slots.retain(|_, v| v.owner != comp_id);
+        self.registry.services.retain(|_, v| v.owner != comp_id);
+
+        let affected_buffers = self.decorations.clear_component(comp_id);
+        for buf_id in affected_buffers {
+            self.events.push(KernelEvent::DecorationsChanged {
+                buffer_id: buf_id,
+                component_id: comp_id,
+            });
+        }
+    }
+
     /// Registers a compiled-in Rust [`DreamComponent`] and invokes its `on_register` hook.
+    ///
+    /// Panic-safe (`unwind-protect`): if `on_register` panics, every command, pane kind,
+    /// slot, service, and decoration registered so far is rolled back and the component
+    /// slot is freed before propagating the panic.
     pub fn register_component<C: DreamComponent + 'static>(&mut self, mut component: C) -> ComponentId {
         let name = component.id().to_owned();
         let (idx, generation) = self.registry.components.insert(RegisteredComponent {
@@ -119,12 +150,17 @@ impl Kernel {
             instance: None,
         });
         let comp_id = ComponentId::from_parts(idx, generation);
-        {
+        let res = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = ComponentContext {
                 kernel: self,
                 component_id: comp_id,
             };
             component.on_register(&mut ctx);
+        }));
+        if let Err(payload) = res {
+            let _ = self.registry.components.remove(idx, generation);
+            self.purge_component_resources(comp_id);
+            resume_unwind(payload);
         }
         if let Some(slot) = self.registry.components.get_mut(idx, generation) {
             slot.instance = Some(Box::new(component));
@@ -142,7 +178,8 @@ impl Kernel {
     }
 
     /// Unregisters `comp_id`, calling `on_unregister` and automatically removing
-    /// every command, pane kind, slot, service, and buffer decoration owned by it.
+    /// every command, pane kind, slot, service, and buffer decoration owned by it
+    /// (even if `on_unregister` panics).
     pub fn unregister_component(&mut self, comp_id: ComponentId) -> Result<(), KernelError> {
         let mut entry = self
             .registry
@@ -150,39 +187,40 @@ impl Kernel {
             .remove(comp_id.index(), comp_id.generation())
             .ok_or(KernelError::InvalidHandle)?;
 
-        if let Some(mut instance) = entry.instance.take() {
-            let mut ctx = ComponentContext {
-                kernel: self,
-                component_id: comp_id,
-            };
-            instance.on_unregister(&mut ctx);
-        }
+        let panic_payload = if let Some(mut instance) = entry.instance.take() {
+            catch_unwind(AssertUnwindSafe(|| {
+                let mut ctx = ComponentContext {
+                    kernel: self,
+                    component_id: comp_id,
+                };
+                instance.on_unregister(&mut ctx);
+            }))
+            .err()
+        } else {
+            None
+        };
 
         let _ = &entry.name;
-        self.registry.commands.retain(|_, v| v.owner != comp_id);
-        self.registry.pane_kinds.retain(|_, v| v.owner != comp_id);
-        self.registry.slots.retain(|_, v| v.owner != comp_id);
-        self.registry.services.retain(|_, v| v.owner != comp_id);
+        self.purge_component_resources(comp_id);
 
-        let affected_buffers = self.decorations.clear_component(comp_id);
-        for buf_id in affected_buffers {
-            self.events.push(KernelEvent::DecorationsChanged {
-                buffer_id: buf_id,
-                component_id: comp_id,
-            });
+        if let Some(payload) = panic_payload {
+            resume_unwind(payload);
         }
         Ok(())
     }
 
-    /// Declaratively registers a command owned by `comp_id` (ignored if `comp_id` is invalid).
+    /// Declaratively registers a command owned by `comp_id`.
+    ///
+    /// Ignored if `comp_id` is invalid or if another component already owns `command_id`
+    /// (prevents cross-component command hijacking).
     pub fn register_command_for(&mut self, comp_id: ComponentId, desc: CommandDescriptor) {
-        if self
-            .registry
-            .components
-            .get(comp_id.index(), comp_id.generation())
-            .is_none()
-        {
+        if !self.registry.is_component_live(comp_id) {
             return;
+        }
+        if let Some(existing) = self.registry.commands.get(&desc.command_id) {
+            if existing.owner != comp_id {
+                return;
+            }
         }
         self.registry.commands.insert(
             desc.command_id.clone(),
@@ -193,15 +231,17 @@ impl Kernel {
         );
     }
 
-    /// Declaratively registers a pane kind owned by `comp_id` (ignored if `comp_id` is invalid).
+    /// Declaratively registers a pane kind owned by `comp_id`.
+    ///
+    /// Ignored if `comp_id` is invalid or if another component already owns `kind_id`.
     pub fn register_pane_kind_for(&mut self, comp_id: ComponentId, desc: PaneKindDescriptor) {
-        if self
-            .registry
-            .components
-            .get(comp_id.index(), comp_id.generation())
-            .is_none()
-        {
+        if !self.registry.is_component_live(comp_id) {
             return;
+        }
+        if let Some(existing) = self.registry.pane_kinds.get(&desc.kind_id) {
+            if existing.owner != comp_id {
+                return;
+            }
         }
         self.registry.pane_kinds.insert(
             desc.kind_id.clone(),
@@ -212,15 +252,17 @@ impl Kernel {
         );
     }
 
-    /// Declaratively registers a slot owned by `comp_id` (ignored if `comp_id` is invalid).
+    /// Declaratively registers a slot owned by `comp_id`.
+    ///
+    /// Ignored if `comp_id` is invalid or if another component already owns `slot_id`.
     pub fn register_slot_for(&mut self, comp_id: ComponentId, desc: SlotDescriptor) {
-        if self
-            .registry
-            .components
-            .get(comp_id.index(), comp_id.generation())
-            .is_none()
-        {
+        if !self.registry.is_component_live(comp_id) {
             return;
+        }
+        if let Some(existing) = self.registry.slots.get(&desc.slot_id) {
+            if existing.owner != comp_id {
+                return;
+            }
         }
         self.registry.slots.insert(
             desc.slot_id.clone(),
@@ -231,24 +273,26 @@ impl Kernel {
         );
     }
 
-    /// Publishes a typed service into the kernel's `ServiceRegistry` owned by `comp_id`
-    /// (ignored if `comp_id` is invalid).
+    /// Publishes a typed service into the kernel's `ServiceRegistry` owned by `comp_id`.
+    ///
+    /// Ignored if `comp_id` is invalid or if another component already owns `name`.
     pub fn provide_service_for<T: Any>(
         &mut self,
         comp_id: ComponentId,
         name: impl Into<String>,
         service: T,
     ) {
-        if self
-            .registry
-            .components
-            .get(comp_id.index(), comp_id.generation())
-            .is_none()
-        {
+        if !self.registry.is_component_live(comp_id) {
             return;
         }
+        let name = name.into();
+        if let Some(existing) = self.registry.services.get(&name) {
+            if existing.owner != comp_id {
+                return;
+            }
+        }
         self.registry.services.insert(
-            name.into(),
+            name,
             ServiceEntry {
                 owner: comp_id,
                 value: Box::new(service),
@@ -316,6 +360,10 @@ impl Kernel {
         }
         self.registry.next_request_id += 1;
         let request_id = CommandRequestId(self.registry.next_request_id);
+        if self.registry.pending_requests.len() >= 65_536 {
+            self.registry.pending_requests.clear();
+        }
+        self.registry.pending_requests.insert(request_id);
         self.events.push(KernelEvent::CommandDispatched {
             request_id,
             command_id: command_id.to_owned(),

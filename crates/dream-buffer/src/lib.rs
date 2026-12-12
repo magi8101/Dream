@@ -59,6 +59,30 @@ impl DiskFingerprint {
             sha256: hasher.finalize(),
         }
     }
+
+    /// Streams `path` in 64 KiB chunks to compute its SHA-256 fingerprint without
+    /// allocating a full-file buffer in memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(path: &Path) -> io::Result<Self> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        let mut reader = io::BufReader::with_capacity(64 * 1024, file);
+        let mut hasher = hash::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
+        Ok(Self {
+            len: total,
+            sha256: hasher.finalize(),
+        })
+    }
 }
 
 /// Immutable, thread-safe (`Send + Sync`) snapshot of buffer bytes at a specific revision.
@@ -430,18 +454,43 @@ impl EditBuffer {
 
     /// Applies an unrecorded raw-byte replacement.
     ///
-    /// Clears undo history and marks the buffer dirty so subsequent `undo()` calls
-    /// can never apply stale byte offsets and corrupt buffer contents.
-    pub fn replace_raw_bytes(&mut self, range: Range<usize>, inserted: &[u8]) -> ByteEdit {
+    /// Rejects inverted or out-of-bounds ranges with [`BufferError::InvalidRange`].
+    /// No-op replacements (where the target range already equals `inserted`) leave
+    /// revision, dirty state, and undo history untouched. Otherwise clears undo
+    /// history and marks the buffer dirty so subsequent `undo()` calls can never
+    /// apply stale byte offsets and corrupt buffer contents.
+    pub fn replace_raw_bytes(
+        &mut self,
+        range: Range<usize>,
+        inserted: &[u8],
+    ) -> Result<ByteEdit, BufferError> {
+        let len = self.rope.len();
+        if range.start > range.end || range.end > len {
+            return Err(BufferError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                len,
+            });
+        }
+        if self.rope.slice_equals(range.clone(), inserted) {
+            return Ok(ByteEdit {
+                deleted_range: range.start..range.start,
+                deleted_bytes: Vec::new(),
+                inserted_bytes: Vec::new(),
+            });
+        }
         let edit = self.apply_raw_splice(range, inserted);
         self.history.clear();
         self.history.force_dirty();
-        edit
+        Ok(edit)
     }
 
     /// Commits a raw-byte replacement onto the undo/redo tree in O(log N).
     ///
-    /// Rejects non-`EditableText` buffers with [`BufferError::NotEditableText`].
+    /// Rejects non-`EditableText` buffers with [`BufferError::NotEditableText`] and
+    /// inverted/out-of-bounds ranges with [`BufferError::InvalidRange`].
+    /// True no-op edits (where the target range already equals `inserted`) return a
+    /// zero-delta [`ByteEdit`] without bumping `rev`, marking dirty, or pushing undo.
     pub fn commit_transaction(
         &mut self,
         range: Range<usize>,
@@ -452,27 +501,55 @@ impl EditBuffer {
         if self.editability != Editability::EditableText {
             return Err(BufferError::NotEditableText(self.editability));
         }
+        let len = self.rope.len();
+        if range.start > range.end || range.end > len {
+            return Err(BufferError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                len,
+            });
+        }
+        if self.rope.slice_equals(range.clone(), inserted) {
+            return Ok(ByteEdit {
+                deleted_range: range.start..range.start,
+                deleted_bytes: Vec::new(),
+                inserted_bytes: Vec::new(),
+            });
+        }
         let edit = self.apply_raw_splice(range, inserted);
         self.history.push(edit.clone(), before, after);
         Ok(edit)
     }
 
-    /// Undoes the last committed transaction in O(log N), restoring the previous
-    /// bytes, marks, line counts, and [`CaretSnapshot`].
-    pub fn undo(&mut self) -> Option<CaretSnapshot> {
+    /// Undoes the last committed transaction in O(log N), returning the restored
+    /// [`CaretSnapshot`] and the inverse [`ByteEdit`] that was applied.
+    pub fn undo_with_edit(&mut self) -> Option<(CaretSnapshot, ByteEdit)> {
         let node = self.history.undo()?.clone();
         let inv_range = node.edit.deleted_range.start
             ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
-        self.apply_raw_splice(inv_range, &node.edit.deleted_bytes);
-        Some(node.before)
+        let applied = self.apply_raw_splice(inv_range, &node.edit.deleted_bytes);
+        Some((node.before, applied))
+    }
+
+    /// Undoes the last committed transaction in O(log N), restoring the previous
+    /// bytes, marks, line counts, and [`CaretSnapshot`].
+    pub fn undo(&mut self) -> Option<CaretSnapshot> {
+        self.undo_with_edit().map(|(caret, _)| caret)
+    }
+
+    /// Re-applies the last undone transaction in O(log N), returning the restored
+    /// [`CaretSnapshot`] and the [`ByteEdit`] that was applied.
+    pub fn redo_with_edit(&mut self) -> Option<(CaretSnapshot, ByteEdit)> {
+        let node = self.history.redo()?.clone();
+        let applied =
+            self.apply_raw_splice(node.edit.deleted_range.clone(), &node.edit.inserted_bytes);
+        Some((node.after, applied))
     }
 
     /// Re-applies the last undone transaction in O(log N), restoring bytes,
     /// marks, line counts, and [`CaretSnapshot`].
     pub fn redo(&mut self) -> Option<CaretSnapshot> {
-        let node = self.history.redo()?.clone();
-        self.apply_raw_splice(node.edit.deleted_range.clone(), &node.edit.inserted_bytes);
-        Some(node.after)
+        self.redo_with_edit().map(|(caret, _)| caret)
     }
 
     /// Patches edited LF-normalized UTF-8 text back into the raw-byte buffer:
@@ -876,7 +953,7 @@ mod tests {
         assert_eq!(buf.byte_to_utf16_pos(semi), (0, 12));
         assert_eq!(buf.utf16_pos_to_byte(0, 12), semi);
 
-        buf.replace_raw_bytes(0..0, b"// top\n");
+        buf.replace_raw_bytes(0..0, b"// top\n").unwrap();
         assert_eq!(buf.byte_to_line_col(buf.mark_offset(mark).unwrap()), (2, 4));
     }
 
@@ -992,9 +1069,11 @@ mod tests {
                         let e = (s + len).min(cur.len());
                         let mut next = cur.clone();
                         next.splice(s..e, data.iter().copied());
-                        history.truncate(cursor + 1);
-                        history.push(next);
-                        cursor += 1;
+                        if next != *cur {
+                            history.truncate(cursor + 1);
+                            history.push(next);
+                            cursor += 1;
+                        }
 
                         buf.commit_transaction(
                             s..e,
@@ -1031,6 +1110,61 @@ mod tests {
                 prop_assert_eq!(snap.to_bytes(), expected.as_slice());
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn test_strict_range_validation_and_noop_edits() {
+        let mut buf = EditBuffer::from_bytes(b"abcdef");
+        let r0 = buf.rev();
+        assert!(!buf.is_dirty());
+
+        // Inverted & out-of-bounds ranges must return Err(InvalidRange) without mutating
+        assert_eq!(
+            buf.commit_transaction(4..2, b"X", CaretSnapshot::default(), CaretSnapshot::default()),
+            Err(BufferError::InvalidRange {
+                start: 4,
+                end: 2,
+                len: 6,
+            })
+        );
+        assert_eq!(
+            buf.commit_transaction(
+                usize::MAX..usize::MAX,
+                b"X",
+                CaretSnapshot::default(),
+                CaretSnapshot::default()
+            ),
+            Err(BufferError::InvalidRange {
+                start: usize::MAX,
+                end: usize::MAX,
+                len: 6,
+            })
+        );
+        assert_eq!(
+            buf.replace_raw_bytes(4..2, b"X"),
+            Err(BufferError::InvalidRange {
+                start: 4,
+                end: 2,
+                len: 6,
+            })
+        );
+        assert_eq!(buf.raw_bytes(), b"abcdef");
+        assert_eq!(buf.rev(), r0);
+        assert!(!buf.is_dirty());
+
+        // True no-op edits (empty and same-bytes) must not bump rev, mark dirty, or push undo
+        let noop1 = buf
+            .commit_transaction(1..1, b"", CaretSnapshot::default(), CaretSnapshot::default())
+            .unwrap();
+        assert!(noop1.deleted_bytes.is_empty() && noop1.inserted_bytes.is_empty());
+        let noop2 = buf
+            .commit_transaction(1..4, b"bcd", CaretSnapshot::default(), CaretSnapshot::default())
+            .unwrap();
+        assert!(noop2.deleted_bytes.is_empty() && noop2.inserted_bytes.is_empty());
+        assert_eq!(buf.rev(), r0);
+        assert!(!buf.is_dirty());
+        assert!(buf.undo().is_none());
     }
 
     #[test]

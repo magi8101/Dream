@@ -37,6 +37,7 @@ pub enum PromptState {
         name: String,
         is_dir: bool,
         item_count: usize,
+        count_truncated: bool,
     },
     Find { input: String },
     GotoLine { input: String },
@@ -65,6 +66,7 @@ pub struct TuiApp {
     pub kill_ring: Vec<u8>,
     pub last_search: String,
     quit_armed: bool,
+    last_cr_at: Option<Instant>,
     pub viewport_height: usize,
 }
 
@@ -130,6 +132,7 @@ impl TuiApp {
             kill_ring: Vec::new(),
             last_search: String::new(),
             quit_armed: false,
+            last_cr_at: None,
             viewport_height: 20,
         };
 
@@ -425,23 +428,34 @@ impl TuiApp {
                 }
                 KeyCode::Char('s') => {
                     self.quit_armed = false;
-                    match self.kernel.save_buffer(self.buffer_id) {
-                        Ok(()) => {
-                            if let Some(p) = self.last_recovery_path.take() {
-                                let _ = self.kernel.clear_recovery_snapshot(&p);
+                    let is_symlink_target = self
+                        .buffer_info()
+                        .ok()
+                        .and_then(|i| i.path)
+                        .and_then(|p| std::fs::symlink_metadata(&p).ok())
+                        .is_some_and(|m| m.file_type().is_symlink());
+                    if is_symlink_target {
+                        self.status_message =
+                            "Save refused: target path is a symlink".to_owned();
+                    } else {
+                        match self.kernel.save_buffer(self.buffer_id) {
+                            Ok(()) => {
+                                if let Some(p) = self.last_recovery_path.take() {
+                                    let _ = self.kernel.clear_recovery_snapshot(&p);
+                                }
+                                self.recovery_dirty = false;
+                                self.explorer.refresh(&self.kernel);
+                                self.status_message = "Saved".to_owned();
                             }
-                            self.recovery_dirty = false;
-                            self.explorer.refresh(&self.kernel);
-                            self.status_message = "Saved".to_owned();
-                        }
-                        Err(KernelError::DiskConflict) => {
-                            self.prompt = PromptState::DiskConflict;
-                            self.status_message =
-                                "Resolve disk conflict before saving — [R]eload or [K]eep"
-                                    .to_owned();
-                        }
-                        Err(e) => {
-                            self.status_message = format!("Save failed: {e}");
+                            Err(KernelError::DiskConflict) => {
+                                self.prompt = PromptState::DiskConflict;
+                                self.status_message =
+                                    "Resolve disk conflict before saving — [R]eload or [K]eep"
+                                        .to_owned();
+                            }
+                            Err(e) => {
+                                self.status_message = format!("Save failed: {e}");
+                            }
                         }
                     }
                 }
@@ -497,7 +511,14 @@ impl TuiApp {
                     }
                 }
                 KeyCode::Char('j') if self.focus == FocusPane::Editor && self.is_editable_text() => {
-                    // Unbracketed LF / Ctrl+J acts as Enter (never swallowed or merged)
+                    // Coalesce unbracketed CRLF (\r followed immediately by \n) into one newline
+                    if self
+                        .last_cr_at
+                        .take()
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
+                    {
+                        return false;
+                    }
                     let (line, _) = self.cursor_line_col();
                     let nl = self
                         .kernel
@@ -813,18 +834,22 @@ impl TuiApp {
                 Some(false)
             }
             PromptState::Find { mut input } => {
+                let is_submit = key.code == KeyCode::Enter
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('j'));
+                if is_submit {
+                    self.prompt = PromptState::None;
+                    if !input.is_empty() {
+                        self.last_search = input.clone();
+                        // Start from current cursor so matches at cursor are found
+                        self.find_from(&input, self.cursor_byte);
+                    }
+                    return Some(false);
+                }
                 match key.code {
                     KeyCode::Esc => {
                         self.prompt = PromptState::None;
                         self.status_message = "Search cancelled".to_owned();
-                    }
-                    KeyCode::Enter => {
-                        self.prompt = PromptState::None;
-                        if !input.is_empty() {
-                            self.last_search = input.clone();
-                            // Start from current cursor so matches at cursor are found
-                            self.find_from(&input, self.cursor_byte);
-                        }
                     }
                     KeyCode::Backspace => {
                         input.pop();
@@ -879,15 +904,26 @@ impl TuiApp {
                         self.prompt = PromptState::None;
                         let trimmed = input.trim();
                         if !trimmed.is_empty() {
-                            let target = PathBuf::from(trimmed);
-                            let current_path = self.buffer_info().ok().and_then(|i| i.path);
-                            if target.exists() && current_path.as_deref() != Some(target.as_path())
-                            {
-                                self.prompt = PromptState::ConfirmOverwriteSaveAs { path: target };
-                                self.status_message =
-                                    "Target file already exists — overwrite? [y/N]".to_owned();
-                            } else {
-                                self.perform_save_as(target);
+                            match confine_save_as_path(&self.explorer.root, trimmed) {
+                                Ok(target) => {
+                                    let current_path = self.buffer_info().ok().and_then(|i| i.path);
+                                    let exists_or_symlink =
+                                        std::fs::symlink_metadata(&target).is_ok();
+                                    if exists_or_symlink
+                                        && current_path.as_deref() != Some(target.as_path())
+                                    {
+                                        self.prompt =
+                                            PromptState::ConfirmOverwriteSaveAs { path: target };
+                                        self.status_message =
+                                            "Target file already exists — overwrite? [y/N]"
+                                                .to_owned();
+                                    } else {
+                                        self.perform_save_as(target);
+                                    }
+                                }
+                                Err(msg) => {
+                                    self.status_message = format!("Save As blocked: {msg}");
+                                }
                             }
                         }
                     }
@@ -907,6 +943,19 @@ impl TuiApp {
     }
 
     fn perform_save_as(&mut self, target: PathBuf) {
+        // Re-validate workspace confinement and reject symlink targets right before writing
+        // to close TOCTOU symlink-swap races during overwrite confirmation.
+        if let Err(msg) = confine_save_as_path(&self.explorer.root, &target.to_string_lossy()) {
+            self.status_message = format!("Save As blocked: {msg}");
+            return;
+        }
+        if std::fs::symlink_metadata(&target)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            self.status_message = "Save As refused: target is a symlink".to_owned();
+            return;
+        }
         match self.kernel.save_buffer_as(self.buffer_id, target.clone()) {
             Ok(()) => {
                 if let Some(p) = self.last_recovery_path.take() {
@@ -923,6 +972,9 @@ impl TuiApp {
 
     fn handle_explorer_key(&mut self, key: KeyEvent) {
         let plain = no_ctrl_alt(key.modifiers);
+        if key.code != KeyCode::Enter {
+            self.last_cr_at = None;
+        }
         match key.code {
             KeyCode::Up => {
                 self.explorer.move_up();
@@ -1002,16 +1054,17 @@ impl TuiApp {
                     let is_real_dir = std::fs::symlink_metadata(&row.entry.path)
                         .map(|m| m.file_type().is_dir())
                         .unwrap_or(false);
-                    let item_count = if is_real_dir {
+                    let (item_count, count_truncated) = if is_real_dir {
                         count_dir_items_capped(&self.kernel, &row.entry.path, 0, 1000)
                     } else {
-                        0
+                        (0, false)
                     };
                     self.prompt = PromptState::ConfirmDelete {
                         target: row.entry.path,
                         name: row.entry.name,
                         is_dir: is_real_dir,
                         item_count,
+                        count_truncated,
                     };
                 }
             }
@@ -1042,6 +1095,9 @@ impl TuiApp {
         }
 
         let plain = no_ctrl_alt(key.modifiers);
+        if key.code != KeyCode::Enter {
+            self.last_cr_at = None;
+        }
         match key.code {
             KeyCode::Left => {
                 if let Ok(prev) = self.kernel.prev_char_boundary(self.buffer_id, self.cursor_byte) {
@@ -1108,6 +1164,7 @@ impl TuiApp {
                     .line_ending_at(self.buffer_id, line)
                     .unwrap_or("\n");
                 self.insert_bytes(nl.as_bytes());
+                self.last_cr_at = Some(Instant::now());
             }
             KeyCode::Backspace => {
                 let floor = self.bom_floor();
@@ -1323,31 +1380,71 @@ fn confine_relative_path(
     Ok(joined)
 }
 
-fn count_dir_items_capped(kernel: &Kernel, dir: &Path, depth: usize, cap: usize) -> usize {
-    if depth > 64 || cap == 0 {
-        return 0;
+/// Workspace-confined Save-As path policy:
+/// - Relative paths are confined inside `explorer_root` (no `..` or symlink escapes).
+/// - Absolute paths are allowed ONLY if they stay strictly within `explorer_root`
+///   (and their deepest existing ancestor canonicalizes inside `explorer_root`).
+fn confine_save_as_path(explorer_root: &Path, input: &str) -> Result<PathBuf, &'static str> {
+    let raw = Path::new(input);
+    if !raw.is_absolute() {
+        return confine_relative_path(explorer_root, explorer_root, input);
+    }
+    for comp in raw.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("path traversal outside workspace root is blocked");
+        }
+    }
+    let canon_root = std::fs::canonicalize(explorer_root).unwrap_or_else(|_| explorer_root.to_path_buf());
+    if !raw.starts_with(explorer_root) && !raw.starts_with(&canon_root) {
+        return Err("Save As outside workspace root is blocked");
+    }
+    let mut ancestor = raw;
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(p) if !p.as_os_str().is_empty() => ancestor = p,
+            _ => break,
+        }
+    }
+    if let Ok(canon_ancestor) = std::fs::canonicalize(ancestor)
+        && !canon_ancestor.starts_with(&canon_root)
+    {
+        return Err("symlink path escapes workspace root");
+    }
+    Ok(raw.to_path_buf())
+}
+
+fn count_dir_items_capped(kernel: &Kernel, dir: &Path, depth: usize, cap: usize) -> (usize, bool) {
+    if cap == 0 {
+        return (0, true);
     }
     let Ok(entries) = kernel.list_directory(dir) else {
-        return 0;
+        return (0, false);
     };
+    if depth >= 64 {
+        return (0, !entries.is_empty());
+    }
     let mut total = 0usize;
+    let mut truncated = false;
     for entry in entries {
         total += 1;
         if total >= cap {
-            return cap;
+            return (cap, true);
         }
         // Only recurse into real directories (never follow symlinks)
         let is_real_dir = std::fs::symlink_metadata(&entry.path)
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false);
         if is_real_dir {
-            total += count_dir_items_capped(kernel, &entry.path, depth + 1, cap - total);
+            let (sub, sub_trunc) =
+                count_dir_items_capped(kernel, &entry.path, depth + 1, cap - total);
+            total += sub;
+            truncated |= sub_trunc;
             if total >= cap {
-                return cap;
+                return (cap, true);
             }
         }
     }
-    total
+    (total, truncated)
 }
 
 fn file_or_new_source(p: &Path) -> BufferSource {

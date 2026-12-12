@@ -182,9 +182,11 @@ proptest! {
                     let e = (s + len).min(cur.len());
                     let mut next = cur.clone();
                     next.splice(s..e, data.iter().copied());
-                    states.truncate(cursor + 1);
-                    states.push(next);
-                    cursor += 1;
+                    if next != *cur {
+                        states.truncate(cursor + 1);
+                        states.push(next);
+                        cursor += 1;
+                    }
 
                     k.apply_edit(id, EditOp::ReplaceBytes { range: s..e, bytes: data }).unwrap();
                 }
