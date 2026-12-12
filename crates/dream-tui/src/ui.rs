@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 /// Renders the active `TuiApp` state (optional banner, folder explorer sidebar,
 /// text/hex editor viewport, and status bar) into a `ratatui::Frame`.
@@ -61,6 +61,15 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
             PromptState::ConfirmDelete { name, .. } => {
                 format!(" DELETE '{}'? Press [y] to confirm or [n]/Esc to cancel ", name)
             }
+            PromptState::Find { input } => {
+                format!(" FIND: {}_ (Enter to search, Esc to cancel) ", input)
+            }
+            PromptState::GotoLine { input } => {
+                format!(" GOTO LINE: {}_ (Enter to jump, Esc to cancel) ", input)
+            }
+            PromptState::SaveAs { input } => {
+                format!(" SAVE AS: {}_ (Enter to save, Esc to cancel) ", input)
+            }
             PromptState::None => String::new(),
         };
         let banner = Paragraph::new(banner_text).style(
@@ -89,6 +98,67 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
 
     render_editor(app, frame, editor_area);
     render_status_bar(app, frame, status_area);
+
+    if app.show_help {
+        render_help_overlay(frame, area);
+    }
+}
+
+fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
+    let popup_w = area.width.saturating_sub(6).min(74);
+    let popup_h = area.height.saturating_sub(4).min(24);
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+
+    let help_lines = vec![
+        Line::from(Span::styled(
+            " GLOBAL",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  F1 / ? (Explorer)   Toggle this Help & Keybindings panel"),
+        Line::from("  Ctrl+B              Toggle Folder Explorer sidebar"),
+        Line::from("  Tab                 Switch focus between Explorer and Editor"),
+        Line::from("  Ctrl+S / F2         Save / Save As (atomic write)"),
+        Line::from("  Ctrl+H              Toggle Text / Hex view (binary auto-Hex)"),
+        Line::from("  Ctrl+Q              Quit (press twice if unsaved changes)"),
+        Line::from(""),
+        Line::from(Span::styled(
+            " EDITOR (Modern + QEmacs-style)",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Arrows / PgUp / PgDn   Move cursor & scroll viewport"),
+        Line::from("  Home / Ctrl+A          Start of line"),
+        Line::from("  End  / Ctrl+E          End of line (before CRLF/LF)"),
+        Line::from("  Ctrl+K / Ctrl+U        Kill to end of line / Yank (paste)"),
+        Line::from("  Ctrl+Z / Ctrl+Y        Undo / Redo"),
+        Line::from("  Ctrl+F / F3            Find / Find Next"),
+        Line::from("  Ctrl+G / Ctrl+L        Go to Line / Recenter viewport"),
+        Line::from(""),
+        Line::from(Span::styled(
+            " FOLDER EXPLORER",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Up/Down (j/k)       Select item    | Enter/Right (l) Open / Expand"),
+        Line::from("  Left (h)            Collapse/Parent| Backspace       Go up folder"),
+        Line::from("  n / m               New file / dir | r / d           Rename / Delete"),
+        Line::from("  .                   Toggle hidden dotfiles"),
+    ];
+
+    let block = Block::default()
+        .title(" Dream TUI — How to Use & Keybindings (Esc or F1 to close) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(Color::Black).fg(Color::White));
+
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(help_lines).block(block), rect);
 }
 
 fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {

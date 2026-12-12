@@ -263,3 +263,67 @@ fn test_tui_folder_explorer_expand_open_create_rename_delete() {
     assert!(!app.show_explorer);
     assert_eq!(app.focus, FocusPane::Editor);
 }
+
+#[test]
+fn test_tui_help_panel_find_goto_kill_yank_and_save_as() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    let file = dir.path().join("sample.txt");
+    std::fs::write(&file, b"alpha one\nbeta two\ngamma one\n").unwrap();
+
+    let mut app = TuiApp::open(Some(file), rec_dir).unwrap();
+
+    // F1 toggles in-app Help & Keybindings overlay
+    app.handle_key(key(KeyCode::F(1)));
+    assert!(app.show_help);
+    let help_frame = render_to_string(&mut app, 90, 28);
+    assert!(help_frame.contains("How to Use & Keybindings"));
+    assert!(help_frame.contains("Ctrl+K / Ctrl+U"));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.show_help);
+
+    // Ctrl+G -> Go to Line 3
+    app.handle_key(ctrl('g'));
+    app.handle_key(key(KeyCode::Char('3')));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.cursor_line_col(), (2, 0));
+
+    // Ctrl+F -> Find "one" -> wraps to line 1, then F3 jumps to line 3
+    app.handle_key(ctrl('f'));
+    for ch in "one".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.cursor_line_col().0, 2); // "gamma one"
+    app.handle_key(key(KeyCode::F(3)));
+    assert_eq!(app.cursor_line_col().0, 0); // wrapped to "alpha one"
+
+    // Ctrl+A, Ctrl+K (kill line), Ctrl+U (yank back)
+    app.handle_key(ctrl('a'));
+    app.handle_key(ctrl('k'));
+    assert_eq!(app.kill_ring, b"alpha one");
+    app.handle_key(ctrl('u'));
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"alpha one\nbeta two\ngamma one\n"
+    );
+
+    // F2 Save As to a new path
+    let copy_path = dir.path().join("copy.txt");
+    app.handle_key(key(KeyCode::F(2)));
+    // Clear prefilled path and type new path
+    if let PromptState::SaveAs { input } = &app.prompt {
+        let n = input.len();
+        for _ in 0..n {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+    }
+    for ch in copy_path.to_string_lossy().chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        std::fs::read(&copy_path).unwrap(),
+        b"alpha one\nbeta two\ngamma one\n"
+    );
+}

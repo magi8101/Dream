@@ -30,6 +30,9 @@ pub enum PromptState {
     NewFolder { base_dir: PathBuf, input: String },
     Rename { from: PathBuf, input: String },
     ConfirmDelete { target: PathBuf, name: String },
+    Find { input: String },
+    GotoLine { input: String },
+    SaveAs { input: String },
 }
 
 /// Pure, terminal-independent TUI application state driven strictly through `dream-kernel`.
@@ -47,7 +50,10 @@ pub struct TuiApp {
     pub last_recovery_path: Option<PathBuf>,
     pub explorer: FolderExplorer,
     pub show_explorer: bool,
+    pub show_help: bool,
     pub focus: FocusPane,
+    pub kill_ring: Vec<u8>,
+    pub last_search: String,
     quit_armed: bool,
     pub viewport_height: usize,
 }
@@ -98,11 +104,14 @@ impl TuiApp {
             last_recovery_path: None,
             explorer,
             show_explorer: true,
+            show_help: false,
             focus: if open_in_explorer {
                 FocusPane::Explorer
             } else {
                 FocusPane::Editor
             },
+            kill_ring: Vec::new(),
+            last_search: String::new(),
             quit_armed: false,
             viewport_height: 20,
         };
@@ -142,7 +151,7 @@ impl TuiApp {
             ),
             _ => (
                 ViewMode::Text,
-                "Ctrl+B Explorer | Tab Focus | Ctrl+S Save | Ctrl+Z/Y Undo/Redo | Ctrl+H Hex | Ctrl+Q Quit"
+                "F1 Help | Ctrl+B Explorer | Ctrl+F Find | Ctrl+G Goto | Ctrl+S Save | Ctrl+Q Quit"
                     .to_owned(),
             ),
         };
@@ -213,8 +222,48 @@ impl TuiApp {
 
     /// Handles a single keyboard event. Returns `true` when the app should exit.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        // Help overlay toggle / dismiss
+        if key.code == KeyCode::F(1) {
+            self.show_help = !self.show_help;
+            return false;
+        }
+        if self.show_help {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                self.show_help = false;
+            }
+            return false;
+        }
+
         if let Some(should_quit) = self.handle_prompt_key(key) {
             return should_quit;
+        }
+
+        // F2 Save As / F3 Find Next
+        match key.code {
+            KeyCode::F(2) => {
+                let default_path = self
+                    .buffer_info()
+                    .ok()
+                    .and_then(|i| i.path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| self.explorer.root.join("untitled.txt").display().to_string());
+                self.prompt = PromptState::SaveAs {
+                    input: default_path,
+                };
+                return false;
+            }
+            KeyCode::F(3) => {
+                if !self.last_search.is_empty() {
+                    let query = self.last_search.clone();
+                    self.find_next(&query);
+                } else {
+                    self.prompt = PromptState::Find {
+                        input: String::new(),
+                    };
+                }
+                return false;
+            }
+            _ => {}
         }
 
         // Global Ctrl shortcuts
@@ -242,6 +291,57 @@ impl TuiApp {
                         self.focus = FocusPane::Editor;
                     } else {
                         self.explorer.refresh(&self.kernel);
+                    }
+                    return false;
+                }
+                KeyCode::Char('f') => {
+                    self.quit_armed = false;
+                    self.focus = FocusPane::Editor;
+                    self.prompt = PromptState::Find {
+                        input: self.last_search.clone(),
+                    };
+                    return false;
+                }
+                KeyCode::Char('g') => {
+                    self.quit_armed = false;
+                    self.focus = FocusPane::Editor;
+                    self.prompt = PromptState::GotoLine {
+                        input: String::new(),
+                    };
+                    return false;
+                }
+                KeyCode::Char('l') => {
+                    self.quit_armed = false;
+                    let (line, _) = self.cursor_line_col();
+                    self.scroll_top = line.saturating_sub(self.viewport_height / 2);
+                    return false;
+                }
+                KeyCode::Char('a') if self.focus == FocusPane::Editor => {
+                    self.quit_armed = false;
+                    let (line, _) = self.cursor_line_col();
+                    self.move_to_line_col(line, 0);
+                    return false;
+                }
+                KeyCode::Char('e') if self.focus == FocusPane::Editor => {
+                    self.quit_armed = false;
+                    let (line, _) = self.cursor_line_col();
+                    if let Ok(range) = self.kernel.line_content_range(self.buffer_id, line) {
+                        self.cursor_byte = range.end;
+                        self.ensure_cursor_visible();
+                    }
+                    return false;
+                }
+                KeyCode::Char('k') if self.focus == FocusPane::Editor => {
+                    self.quit_armed = false;
+                    self.kill_to_end_of_line();
+                    return false;
+                }
+                KeyCode::Char('u') if self.focus == FocusPane::Editor => {
+                    self.quit_armed = false;
+                    if self.is_editable_text() && !self.kill_ring.is_empty() {
+                        let bytes = self.kill_ring.clone();
+                        self.insert_bytes(&bytes);
+                        self.status_message = "Yanked from kill ring".to_owned();
                     }
                     return false;
                 }
@@ -524,6 +624,101 @@ impl TuiApp {
                 }
                 Some(false)
             }
+            PromptState::Find { mut input } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.prompt = PromptState::None;
+                        self.status_message = "Search cancelled".to_owned();
+                    }
+                    KeyCode::Enter => {
+                        self.prompt = PromptState::None;
+                        if !input.is_empty() {
+                            self.last_search = input.clone();
+                            self.find_next(&input);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.prompt = PromptState::Find { input };
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                        self.prompt = PromptState::Find { input };
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            PromptState::GotoLine { mut input } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.prompt = PromptState::None;
+                        self.status_message = "Cancelled".to_owned();
+                    }
+                    KeyCode::Enter => {
+                        self.prompt = PromptState::None;
+                        if let Ok(line_1based) = input.trim().parse::<usize>() {
+                            let target = line_1based.saturating_sub(1);
+                            let total = self
+                                .buffer_info()
+                                .map(|i| i.line_count)
+                                .unwrap_or(1);
+                            let clamped = target.min(total.saturating_sub(1));
+                            self.move_to_line_col(clamped, 0);
+                            self.scroll_top = clamped.saturating_sub(self.viewport_height / 2);
+                            self.status_message = format!("Jumped to line {}", clamped + 1);
+                        } else {
+                            self.status_message = "Invalid line number".to_owned();
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.prompt = PromptState::GotoLine { input };
+                    }
+                    KeyCode::Char(c) if c.is_ascii_digit() => {
+                        input.push(c);
+                        self.prompt = PromptState::GotoLine { input };
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            PromptState::SaveAs { mut input } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.prompt = PromptState::None;
+                        self.status_message = "Save As cancelled".to_owned();
+                    }
+                    KeyCode::Enter => {
+                        self.prompt = PromptState::None;
+                        let trimmed = input.trim();
+                        if !trimmed.is_empty() {
+                            let target = PathBuf::from(trimmed);
+                            match self.kernel.save_buffer_as(self.buffer_id, target.clone()) {
+                                Ok(()) => {
+                                    if let Some(p) = self.last_recovery_path.take() {
+                                        let _ = self.kernel.clear_recovery_snapshot(&p);
+                                    }
+                                    self.doc_id = doc_id_for_path(&target);
+                                    self.explorer.refresh(&self.kernel);
+                                    self.status_message = format!("Saved as {}", target.display());
+                                }
+                                Err(e) => self.status_message = format!("Save As failed: {e}"),
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.prompt = PromptState::SaveAs { input };
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                        self.prompt = PromptState::SaveAs { input };
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
         }
     }
 
@@ -591,8 +786,68 @@ impl TuiApp {
                     };
                 }
             }
+            KeyCode::Char('?') => {
+                self.show_help = true;
+            }
             _ => {}
         }
+    }
+
+    fn find_next(&mut self, query: &str) {
+        let needle = query.as_bytes();
+        if needle.is_empty() {
+            return;
+        }
+        let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id) else {
+            return;
+        };
+        let hay = &*snap.bytes;
+        if hay.len() < needle.len() {
+            self.status_message = format!("Not found: '{query}'");
+            return;
+        }
+
+        let start = self.cursor_byte.saturating_add(1).min(hay.len());
+        let found = find_subslice(&hay[start..], needle)
+            .map(|rel| start + rel)
+            .or_else(|| find_subslice(&hay[..start.min(hay.len())], needle));
+
+        if let Some(offset) = found {
+            self.cursor_byte = offset;
+            let (ln, col) = self.cursor_line_col();
+            self.scroll_top = ln.saturating_sub(self.viewport_height / 2);
+            self.status_message = format!("Found '{query}' at Ln {}, Col {} (F3 next)", ln + 1, col + 1);
+        } else {
+            self.status_message = format!("Not found: '{query}'");
+        }
+    }
+
+    fn kill_to_end_of_line(&mut self) {
+        if !self.is_editable_text() {
+            return;
+        }
+        let (line, _) = self.cursor_line_col();
+        let Ok(range) = self.kernel.line_content_range(self.buffer_id, line) else {
+            return;
+        };
+        let kill_range = if self.cursor_byte < range.end {
+            self.cursor_byte..range.end
+        } else {
+            // At end of line: kill the line break itself
+            let next = self
+                .kernel
+                .next_char_boundary(self.buffer_id, self.cursor_byte)
+                .unwrap_or(self.cursor_byte);
+            self.cursor_byte..next
+        };
+        if kill_range.is_empty() {
+            return;
+        }
+        if let Ok(killed) = self.kernel.read_bytes(self.buffer_id, None, kill_range.clone()) {
+            self.kill_ring = killed;
+        }
+        self.delete_range(kill_range);
+        self.status_message = "Killed to end of line (Ctrl+U to yank)".to_owned();
     }
 
     fn handle_editor_key(&mut self, key: KeyEvent) {
@@ -796,6 +1051,10 @@ impl TuiApp {
             self.scroll_top = line + 1 - h;
         }
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn file_or_new_source(p: &Path) -> BufferSource {
