@@ -2,7 +2,7 @@
 
 All notable changes to **Dream** are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-12
 
 ### Added
 - **Input coalescing (`dream-tui`):** Bounded event batching (up to 128 events / 8 ms per frame) plus plain-character run coalescing into single atomic rope edits before redrawing.
