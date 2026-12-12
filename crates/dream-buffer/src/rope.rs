@@ -84,6 +84,28 @@ fn count_newlines(bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&b| b == b'\n').count()
 }
 
+#[inline]
+fn find_subslice_fast(haystack: &[u8], needle: &[u8], first: u8) -> Option<usize> {
+    let nlen = needle.len();
+    if haystack.len() < nlen {
+        return None;
+    }
+    let last_start = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= last_start {
+        if let Some(rel) = haystack[i..=last_start].iter().position(|&b| b == first) {
+            let pos = i + rel;
+            if &haystack[pos..pos + nlen] == needle {
+                return Some(pos);
+            }
+            i = pos + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 /// Persistent Copy-on-Write B-tree of raw bytes with cached newline summaries.
 #[derive(Debug, Clone)]
 pub struct ByteRope {
@@ -264,6 +286,89 @@ impl ByteRope {
     #[must_use]
     pub fn chunks(&self) -> ChunkIter<'_> {
         ChunkIter::new(&self.root)
+    }
+
+    /// Streams over 4 KiB leaf slices in place to find the first occurrence of
+    /// `needle` at or after `start_offset` (wrapping around to `0..start_offset`
+    /// if `wrap` is `true`).
+    ///
+    /// Uses **O(1) extra memory** (only a `needle.len() - 1` overlap buffer across
+    /// leaf boundaries) — never flattens the rope.
+    #[must_use]
+    pub fn find_bytes(&self, start_offset: usize, needle: &[u8], wrap: bool) -> Option<usize> {
+        if needle.is_empty() || needle.len() > self.len() {
+            return None;
+        }
+        let start = start_offset.min(self.len());
+        if let Some(pos) = self.find_in_range(start, self.len(), needle) {
+            return Some(pos);
+        }
+        if wrap && start > 0 {
+            let wrap_end = start.saturating_add(needle.len() - 1).min(self.len());
+            return self.find_in_range(0, wrap_end, needle);
+        }
+        None
+    }
+
+    fn find_in_range(&self, range_start: usize, range_end: usize, needle: &[u8]) -> Option<usize> {
+        if range_end <= range_start || range_end - range_start < needle.len() {
+            return None;
+        }
+        let first = needle[0];
+        let nlen = needle.len();
+        let mut chunk_base = 0usize;
+        let mut tail: Vec<u8> = Vec::with_capacity(nlen.saturating_sub(1) * 2);
+
+        for chunk in self.chunks() {
+            let chunk_end = chunk_base + chunk.len();
+            if chunk_end <= range_start {
+                chunk_base = chunk_end;
+                continue;
+            }
+            if chunk_base >= range_end {
+                break;
+            }
+
+            let lo = range_start.saturating_sub(chunk_base);
+            let hi = range_end.min(chunk_end) - chunk_base;
+            let slice = &chunk[lo..hi];
+            let slice_abs = chunk_base + lo;
+
+            if !tail.is_empty() && nlen > 1 {
+                let tail_len = tail.len();
+                let take = (nlen - 1).min(slice.len());
+                let bridge_start_abs = slice_abs - tail_len;
+                let mut bridge = Vec::with_capacity(tail_len + take);
+                bridge.extend_from_slice(&tail);
+                bridge.extend_from_slice(&slice[..take]);
+                if let Some(rel) = find_subslice_fast(&bridge, needle, first) {
+                    return Some(bridge_start_abs + rel);
+                }
+            }
+
+            if slice.len() >= nlen {
+                if let Some(rel) = find_subslice_fast(slice, needle, first) {
+                    return Some(slice_abs + rel);
+                }
+            }
+
+            if nlen > 1 {
+                let keep = nlen - 1;
+                if slice.len() >= keep {
+                    tail.clear();
+                    tail.extend_from_slice(&slice[slice.len() - keep..]);
+                } else {
+                    tail.extend_from_slice(slice);
+                    if tail.len() > keep {
+                        let excess = tail.len() - keep;
+                        tail.drain(..excess);
+                    }
+                }
+            }
+
+            chunk_base = chunk_end;
+        }
+        None
     }
 
     /// Returns the starting byte offset of 0-based `line` in O(log N).

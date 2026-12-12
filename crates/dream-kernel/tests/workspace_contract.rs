@@ -100,6 +100,8 @@ fn test_disk_change_unchanged_reloaded_conflict_and_save_reload() {
         ExternalChangeOutcome::ConflictFlagged
     );
     assert!(k.buffer_info(id).unwrap().has_disk_conflict);
+    // Saving while conflict is flagged must fail with DiskConflict
+    assert!(matches!(k.save_buffer(id), Err(KernelError::DiskConflict)));
     assert_eq!(&*k.snapshot_buffer(id).unwrap().bytes, b"local\n");
 
     // Resolve by keeping in-memory edits, then save atomically to disk
@@ -109,4 +111,57 @@ fn test_disk_change_unchanged_reloaded_conflict_and_save_reload() {
     k.save_buffer(id).unwrap();
     assert!(!k.buffer_info(id).unwrap().is_dirty);
     assert_eq!(std::fs::read(&file_path).unwrap(), b"local\n");
+}
+
+#[test]
+fn test_workspace_rollback_preserves_prior_user_edit_and_monotonic_rev() {
+    let mut k = Kernel::new();
+    let a = k
+        .open_buffer(BufferSource::from_bytes("a.txt", b"aaa\n"))
+        .unwrap();
+    let b = k
+        .open_buffer(BufferSource::from_bytes("b.bin", b"\x00\xff\xfe"))
+        .unwrap();
+
+    // Prior user edit on `a`
+    k.apply_edit(
+        a,
+        EditOp::ReplaceBytes {
+            range: 0..0,
+            bytes: b"U".to_vec(),
+        },
+    )
+    .unwrap();
+    let rev_before = k.buffer_info(a).unwrap().rev;
+
+    // Workspace edit fails on read-only binary `b` -> rollback must NOT eat user edit or arm redo
+    let res = k.apply_workspace_edit(vec![
+        (
+            a,
+            EditOp::ReplaceBytes {
+                range: 0..0,
+                bytes: b"G".to_vec(),
+            },
+        ),
+        (
+            b,
+            EditOp::ReplaceBytes {
+                range: 0..0,
+                bytes: b"X".to_vec(),
+            },
+        ),
+    ]);
+    assert!(matches!(res, Err(KernelError::NotEditableText)));
+    assert_eq!(&*k.snapshot_buffer(a).unwrap().bytes, b"Uaaa\n");
+    assert!(k.redo(a).unwrap().is_none(), "rollback must not arm redo");
+
+    // Clean reload must keep rev strictly monotonic
+    k.undo(a).unwrap();
+    let rev_clean = k.buffer_info(a).unwrap().rev;
+    assert!(rev_clean > rev_before);
+    assert_eq!(
+        k.apply_disk_change(a, b"reloaded\n").unwrap(),
+        ExternalChangeOutcome::Reloaded
+    );
+    assert!(k.buffer_info(a).unwrap().rev > rev_clean);
 }

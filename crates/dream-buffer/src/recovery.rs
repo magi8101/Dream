@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"DRMRCV01";
 
+/// Maximum recovery snapshot file size scanned on startup (64 MiB).
+pub const MAX_RECOVERY_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct RecoveryMeta {
     doc_id: String,
@@ -24,6 +27,9 @@ pub struct PendingRecovery {
 /// Atomically writes a full checksummed crash-recovery snapshot for `buf` inside
 /// `recovery_dir` by streaming 4 KiB rope chunks (O(N) write cost, zero full-buffer
 /// contiguous allocation).
+///
+/// Uses a SHA-256 hash of `doc_id` for the filename (preventing empty/colliding/too-long
+/// filenames) and enforces `0o700` directory / `0o600` file permissions on Unix.
 pub fn write_snapshot(
     recovery_dir: &Path,
     doc_id: &str,
@@ -31,6 +37,11 @@ pub fn write_snapshot(
     buf: &EditBuffer,
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(recovery_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(recovery_dir, fs::Permissions::from_mode(0o700));
+    }
 
     let meta = RecoveryMeta {
         doc_id: doc_id.to_owned(),
@@ -42,7 +53,6 @@ pub fn write_snapshot(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "recovery metadata too large"))?;
     let meta_len_bytes = meta_len.to_le_bytes();
 
-    // Stream metadata + rope chunks through SHA-256 without flattening large buffers
     let mut hasher = crate::hash::Sha256::new();
     hasher.update(&meta_len_bytes);
     hasher.update(&meta_bytes);
@@ -51,17 +61,11 @@ pub fn write_snapshot(
     }
     let digest = hasher.finalize();
 
-    let sanitized: String = doc_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let snap_path = recovery_dir.join(format!("{sanitized}.dream-recovery"));
+    // Collision-free, fixed-length filename derived from SHA-256(doc_id)
+    let id_hash = crate::hash::sha256(doc_id.as_bytes());
+    let hex_id: String = id_hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let snap_path = recovery_dir.join(format!("rec-{hex_id}.dream-recovery"));
+
     let header_chunks: [&[u8]; 4] = [MAGIC, &digest, &meta_len_bytes, &meta_bytes];
     dream_platform::atomic_write_chunks(
         &snap_path,
@@ -71,10 +75,16 @@ pub fn write_snapshot(
         dream_platform::SaveError::Io(err) => err,
         other => io::Error::other(other.to_string()),
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o600));
+    }
     Ok(snap_path)
 }
 
-/// Scans `recovery_dir` and returns all valid, checksum-verified recovery snapshots.
+/// Scans `recovery_dir` and returns all valid, checksum-verified recovery snapshots
+/// (skipping symlinks and files larger than [`MAX_RECOVERY_SNAPSHOT_BYTES`]).
 pub fn scan_pending_recoveries(recovery_dir: &Path) -> io::Result<Vec<PendingRecovery>> {
     if !recovery_dir.exists() {
         return Ok(Vec::new());
@@ -84,6 +94,12 @@ pub fn scan_pending_recoveries(recovery_dir: &Path) -> io::Result<Vec<PendingRec
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("dream-recovery") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
             continue;
         }
         let Ok(data) = fs::read(&path) else {

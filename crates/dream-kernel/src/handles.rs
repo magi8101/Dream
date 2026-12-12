@@ -136,6 +136,10 @@ pub enum KernelErrorCode {
     InboxFull = 9,
     CommandNotFound = 10,
     TrustAuthorityUnavailable = 11,
+    InvalidRange = 12,
+    DiskConflict = 13,
+    PathExists = 14,
+    PathTraversal = 15,
 }
 
 /// Errors returned by `dream-kernel` APIs.
@@ -167,6 +171,14 @@ pub enum KernelError {
     CommandNotFound(String),
     /// `TrustAuthority` was already claimed outside `dream-kernel`.
     TrustAuthorityUnavailable,
+    /// Supplied byte range is reversed (`start > end`) or out of bounds (`end > len`).
+    InvalidRange,
+    /// Refused to overwrite a file on disk while an unresolved disk conflict is flagged.
+    DiskConflict,
+    /// Target path already exists and overwrite was not explicitly requested.
+    PathExists,
+    /// Path escapes its confined root directory.
+    PathTraversal,
 }
 
 impl KernelError {
@@ -185,6 +197,10 @@ impl KernelError {
             Self::InboxFull => KernelErrorCode::InboxFull,
             Self::CommandNotFound(_) => KernelErrorCode::CommandNotFound,
             Self::TrustAuthorityUnavailable => KernelErrorCode::TrustAuthorityUnavailable,
+            Self::InvalidRange => KernelErrorCode::InvalidRange,
+            Self::DiskConflict => KernelErrorCode::DiskConflict,
+            Self::PathExists => KernelErrorCode::PathExists,
+            Self::PathTraversal => KernelErrorCode::PathTraversal,
         }
     }
 }
@@ -205,6 +221,10 @@ impl fmt::Display for KernelError {
             Self::InboxFull => write!(f, "kernel inbox queue is full"),
             Self::CommandNotFound(id) => write!(f, "command not found: {id}"),
             Self::TrustAuthorityUnavailable => write!(f, "trust authority unavailable"),
+            Self::InvalidRange => write!(f, "byte range is reversed or out of bounds"),
+            Self::DiskConflict => write!(f, "buffer has an unresolved external disk conflict"),
+            Self::PathExists => write!(f, "target path already exists"),
+            Self::PathTraversal => write!(f, "path escapes workspace root"),
         }
     }
 }

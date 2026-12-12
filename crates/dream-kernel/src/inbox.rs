@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 /// Maximum queued messages in a `KernelInbox` before backpressure returns [`KernelError::InboxFull`].
 pub const INBOX_CAPACITY: usize = 4096;
 
+/// Maximum total queued payload bytes in a `KernelInbox` (16 MiB) to prevent OOM floods.
+pub const INBOX_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Messages sent from background threads into [`KernelInbox`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -44,17 +47,49 @@ pub enum InboxMessage {
     },
 }
 
+impl InboxMessage {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::SetDecorations { items, .. } => {
+                items
+                    .iter()
+                    .map(|i| 48 + i.message.as_ref().map_or(0, String::len))
+                    .sum::<usize>()
+                    + 64
+            }
+            Self::ComponentEvent {
+                topic,
+                payload_json,
+                ..
+            } => topic.len() + payload_json.len() + 64,
+            Self::CommandResult { result_json, .. } => {
+                result_json.as_ref().map_or(0, String::len) + 64
+            }
+            #[cfg(feature = "workspace")]
+            Self::DiskChanged { new_bytes, .. } => new_bytes.len() + 64,
+        }
+    }
+}
+
 type WakerFn = Arc<dyn Fn() + Send + Sync>;
 
+struct InboxQueue {
+    messages: VecDeque<(InboxMessage, usize)>,
+    queued_bytes: usize,
+}
+
 pub(crate) struct InboxShared {
-    queue: Mutex<VecDeque<InboxMessage>>,
+    queue: Mutex<InboxQueue>,
     waker: Mutex<Option<WakerFn>>,
 }
 
 impl InboxShared {
     pub(crate) fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(InboxQueue {
+                messages: VecDeque::new(),
+                queued_bytes: 0,
+            }),
             waker: Mutex::new(None),
         }
     }
@@ -68,7 +103,7 @@ impl InboxShared {
     pub(crate) fn wake(&self) {
         let cb = self.waker.lock().ok().and_then(|g| g.clone());
         if let Some(f) = cb {
-            f();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f()));
         }
     }
 }
@@ -87,16 +122,20 @@ impl KernelInbox {
     /// Enqueues `msg` for main-thread processing via [`Kernel::pump_inbox`] and
     /// triggers the host's registered waker (cheap & idempotent).
     pub fn send(&self, msg: InboxMessage) -> Result<(), KernelError> {
+        let msg_bytes = msg.approx_bytes();
         {
             let mut q = self
                 .shared
                 .queue
                 .lock()
                 .map_err(|_| KernelError::Io("inbox lock poisoned".to_owned()))?;
-            if q.len() >= INBOX_CAPACITY {
+            if q.messages.len() >= INBOX_CAPACITY
+                || q.queued_bytes.saturating_add(msg_bytes) > INBOX_MAX_BYTES
+            {
                 return Err(KernelError::InboxFull);
             }
-            q.push_back(msg);
+            q.queued_bytes += msg_bytes;
+            q.messages.push_back((msg, msg_bytes));
         }
         self.shared.wake();
         Ok(())
@@ -123,7 +162,8 @@ impl Kernel {
             let Ok(mut q) = self.inbox_state.queue.lock() else {
                 return 0;
             };
-            q.drain(..).collect()
+            q.queued_bytes = 0;
+            q.messages.drain(..).map(|(m, _)| m).collect()
         };
         let count = drained.len();
         for msg in drained {

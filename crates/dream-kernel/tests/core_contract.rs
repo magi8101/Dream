@@ -86,6 +86,49 @@ fn test_core_marks_utf16_and_capabilities() {
 }
 
 #[test]
+fn test_core_boundary_validation_and_streaming_find_across_leaf_boundary() {
+    let mut k = Kernel::new();
+    let id = k
+        .open_buffer(BufferSource::from_bytes("a.txt", b"hello\n"))
+        .unwrap();
+
+    // Reversed & usize::MAX ranges must return InvalidRange, never panic or clamp
+    #[allow(clippy::reversed_empty_ranges)]
+    let reversed = 4..2;
+    assert!(matches!(
+        k.apply_edit(
+            id,
+            EditOp::ReplaceBytes {
+                range: reversed,
+                bytes: b"x".to_vec(),
+            }
+        ),
+        Err(KernelError::InvalidRange)
+    ));
+    assert!(matches!(
+        k.apply_edit(
+            id,
+            EditOp::ReplaceBytes {
+                range: usize::MAX..usize::MAX,
+                bytes: b"x".to_vec(),
+            }
+        ),
+        Err(KernelError::InvalidRange)
+    ));
+
+    // Streaming find across a 4 KiB ByteRope leaf boundary (offset 4094..4102)
+    let mut data = vec![b'a'; 8192];
+    data[4094..4102].copy_from_slice(b"NEEDLE42");
+    let big = k
+        .open_buffer(BufferSource::from_bytes("big.txt", &data))
+        .unwrap();
+    assert_eq!(k.find_bytes(big, 0, b"NEEDLE42", false).unwrap(), Some(4094));
+    assert_eq!(k.find_bytes(big, 4094, b"NEEDLE42", false).unwrap(), Some(4094));
+    assert_eq!(k.find_bytes(big, 4095, b"NEEDLE42", true).unwrap(), Some(4094));
+    assert_eq!(k.find_bytes(big, 4095, b"NEEDLE42", false).unwrap(), None);
+}
+
+#[test]
 fn test_kernel_serializable_types_match_json_golden() {
     let payload = serde_json::json!({
         "edit_op": EditOp::ReplaceBytes {

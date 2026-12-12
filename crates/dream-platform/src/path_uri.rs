@@ -30,13 +30,20 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> Cow<'_, Path> {
     let Some(s) = path.to_str() else {
         return Cow::Borrowed(path);
     };
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        Cow::Owned(PathBuf::from(format!(r"\\{unc}")))
+    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        let rest = &s[8..];
+        if !rest.is_empty() {
+            return Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
+        }
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        Cow::Owned(PathBuf::from(rest))
-    } else {
-        Cow::Borrowed(path)
+        // Only strip when followed by a drive letter (e.g. C:\...) to avoid turning
+        // \\?\Volume{guid}\ or bare \\?\ into invalid/relative paths.
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Cow::Owned(PathBuf::from(rest));
+        }
     }
+    Cow::Borrowed(path)
 }
 
 /// Normalized workspace path with Windows verbatim prefixes stripped.

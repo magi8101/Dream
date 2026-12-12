@@ -49,6 +49,9 @@ impl LineIndex {
     /// Converts a byte offset into `(line, col_utf8_bytes)`.
     #[must_use]
     pub fn byte_to_line_col(&self, bytes: &[u8], byte: usize) -> (usize, usize) {
+        if self.line_starts.is_empty() {
+            return (0, byte.min(bytes.len()));
+        }
         let clamped = byte.min(bytes.len());
         let line = match self.line_starts.binary_search(&clamped) {
             Ok(i) => i,

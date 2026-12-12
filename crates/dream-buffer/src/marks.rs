@@ -49,7 +49,7 @@ impl MarkStore {
     /// Updates all tracked marks after replacing `deleted_range` with `inserted_len` bytes.
     pub fn apply_edit(&mut self, deleted_range: Range<usize>, inserted_len: usize) {
         let start = deleted_range.start;
-        let end = deleted_range.end;
+        let end = deleted_range.end.max(start);
         let deleted_len = end - start;
 
         for entry in self.marks.values_mut() {

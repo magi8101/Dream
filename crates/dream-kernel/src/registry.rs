@@ -174,8 +174,16 @@ impl Kernel {
         Ok(())
     }
 
-    /// Declaratively registers a command owned by `comp_id`.
+    /// Declaratively registers a command owned by `comp_id` (ignored if `comp_id` is invalid).
     pub fn register_command_for(&mut self, comp_id: ComponentId, desc: CommandDescriptor) {
+        if self
+            .registry
+            .components
+            .get(comp_id.index(), comp_id.generation())
+            .is_none()
+        {
+            return;
+        }
         self.registry.commands.insert(
             desc.command_id.clone(),
             CommandEntry {
@@ -185,8 +193,16 @@ impl Kernel {
         );
     }
 
-    /// Declaratively registers a pane kind owned by `comp_id`.
+    /// Declaratively registers a pane kind owned by `comp_id` (ignored if `comp_id` is invalid).
     pub fn register_pane_kind_for(&mut self, comp_id: ComponentId, desc: PaneKindDescriptor) {
+        if self
+            .registry
+            .components
+            .get(comp_id.index(), comp_id.generation())
+            .is_none()
+        {
+            return;
+        }
         self.registry.pane_kinds.insert(
             desc.kind_id.clone(),
             PaneKindEntry {
@@ -196,8 +212,16 @@ impl Kernel {
         );
     }
 
-    /// Declaratively registers a slot owned by `comp_id`.
+    /// Declaratively registers a slot owned by `comp_id` (ignored if `comp_id` is invalid).
     pub fn register_slot_for(&mut self, comp_id: ComponentId, desc: SlotDescriptor) {
+        if self
+            .registry
+            .components
+            .get(comp_id.index(), comp_id.generation())
+            .is_none()
+        {
+            return;
+        }
         self.registry.slots.insert(
             desc.slot_id.clone(),
             SlotEntry {
@@ -207,13 +231,22 @@ impl Kernel {
         );
     }
 
-    /// Publishes a typed service into the kernel's `ServiceRegistry` owned by `comp_id`.
+    /// Publishes a typed service into the kernel's `ServiceRegistry` owned by `comp_id`
+    /// (ignored if `comp_id` is invalid).
     pub fn provide_service_for<T: Any>(
         &mut self,
         comp_id: ComponentId,
         name: impl Into<String>,
         service: T,
     ) {
+        if self
+            .registry
+            .components
+            .get(comp_id.index(), comp_id.generation())
+            .is_none()
+        {
+            return;
+        }
         self.registry.services.insert(
             name.into(),
             ServiceEntry {
@@ -293,21 +326,41 @@ impl Kernel {
 
     /// Sets semantic decorations for `buffer_id` owned by `component_id`.
     ///
-    /// Rejects stale revisions with [`KernelError::StaleRevision`] so slow background
-    /// analyzers never paint outdated ranges onto an edited buffer.
+    /// Validates `component_id`, rejects stale revisions with [`KernelError::StaleRevision`],
+    /// validates every decoration range against the buffer length, and caps items per component.
     pub fn set_decorations(
         &mut self,
         component_id: ComponentId,
         buffer_id: BufferId,
         rev: BufferRev,
-        items: Vec<DecorationItem>,
+        mut items: Vec<DecorationItem>,
     ) -> Result<(), KernelError> {
-        let actual = self.get_buffer(buffer_id)?.buffer.rev();
+        const MAX_DECORATIONS_PER_COMPONENT: usize = 10_000;
+        if self
+            .registry
+            .components
+            .get(component_id.index(), component_id.generation())
+            .is_none()
+        {
+            return Err(KernelError::InvalidHandle);
+        }
+        let (actual, buf_len) = {
+            let entry = self.get_buffer(buffer_id)?;
+            (entry.buffer.rev(), entry.buffer.len())
+        };
         if rev != actual {
             return Err(KernelError::StaleRevision {
                 expected: rev,
                 actual,
             });
+        }
+        for item in &items {
+            if item.range.start > item.range.end || item.range.end > buf_len {
+                return Err(KernelError::InvalidRange);
+            }
+        }
+        if items.len() > MAX_DECORATIONS_PER_COMPONENT {
+            items.truncate(MAX_DECORATIONS_PER_COMPONENT);
         }
         self.decorations.set(component_id, buffer_id, items);
         self.events.push(KernelEvent::DecorationsChanged {

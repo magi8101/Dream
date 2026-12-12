@@ -84,6 +84,21 @@ impl History {
         self.saved_state_id = self.current_state_id();
     }
 
+    /// Forces the buffer to report dirty (e.g. after restoring a crash-recovery snapshot).
+    pub fn force_dirty(&mut self) {
+        self.saved_state_id = u64::MAX;
+    }
+
+    /// Pops the most recent transaction WITHOUT pushing it onto the redo stack
+    /// (used for rolling back a failed multi-file workspace edit).
+    pub fn pop_rollback(&mut self) -> Option<HistoryNode> {
+        let idx = self.cursor?;
+        let node = self.nodes[idx].clone();
+        self.cursor = node.parent;
+        self.redo_stack.clear();
+        Some(node)
+    }
+
     /// Resets all history (e.g., after an external disk reload).
     pub fn clear(&mut self) {
         self.nodes.clear();

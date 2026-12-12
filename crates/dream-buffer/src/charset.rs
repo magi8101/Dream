@@ -86,17 +86,18 @@ pub fn detect_charset_and_editability(raw: &[u8]) -> (CharsetId, Editability) {
         };
     }
 
-    // Check UTF-16LE / UTF-16BE BOM
+    // Check UTF-16LE / UTF-16BE BOM: detected accurately, routed to read-only/Hex
+    // until full UTF-16 editing is wired so typing never corrupts UTF-16 byte encoding.
     if raw.starts_with(&[0xFF, 0xFE]) {
         return if is_lossless(CharsetId::Utf16Le, raw) {
-            (CharsetId::Utf16Le, Editability::EditableText)
+            (CharsetId::Utf16Le, Editability::InvalidBytesReadOnlyOrHex)
         } else {
             (CharsetId::RawBinary, Editability::InvalidBytesReadOnlyOrHex)
         };
     }
     if raw.starts_with(&[0xFE, 0xFF]) {
         return if is_lossless(CharsetId::Utf16Be, raw) {
-            (CharsetId::Utf16Be, Editability::EditableText)
+            (CharsetId::Utf16Be, Editability::InvalidBytesReadOnlyOrHex)
         } else {
             (CharsetId::RawBinary, Editability::InvalidBytesReadOnlyOrHex)
         };

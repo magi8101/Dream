@@ -148,16 +148,39 @@ impl EditBuffer {
         }
     }
 
-    /// Loads a file from disk and records its [`DiskFingerprint`].
+    /// Maximum file size loaded into heap memory by [`Self::load_path`] (256 MiB).
+    pub const MAX_LOAD_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Loads a regular file from disk and records its [`DiskFingerprint`].
     ///
-    /// Files larger than [`TIER_A_MAX_BYTES`] stream directly into 4 KiB `ByteRope`
-    /// leaves without allocating a contiguous full-file temporary `Vec<u8>`.
+    /// - Rejects special files (`/dev/zero`, FIFOs, sockets, devices) and files
+    ///   exceeding [`Self::MAX_LOAD_BYTES`] with `InvalidInput` so they cannot OOM
+    ///   or hang the process.
+    /// - Files larger than [`TIER_A_MAX_BYTES`] stream directly into 4 KiB `ByteRope`
+    ///   leaves via a 64 KiB `BufReader` without allocating a contiguous full-file `Vec<u8>`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_path(path: &Path) -> io::Result<Self> {
         let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a regular file: {}", path.display()),
+            ));
+        }
+        if meta.len() > Self::MAX_LOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "file size ({} bytes) exceeds maximum supported load cap ({} bytes)",
+                    meta.len(),
+                    Self::MAX_LOAD_BYTES
+                ),
+            ));
+        }
         if meta.len() as usize > TIER_A_MAX_BYTES {
             let file = std::fs::File::open(path)?;
-            let (rope, len, sha256) = ByteRope::from_reader(file)?;
+            let reader = io::BufReader::with_capacity(64 * 1024, file);
+            let (rope, len, sha256) = ByteRope::from_reader(reader)?;
             return Ok(Self {
                 rope,
                 charset: CharsetId::RawBinary,
@@ -264,6 +287,55 @@ impl EditBuffer {
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.history.is_dirty()
+    }
+
+    /// Returns the current undo-tree state identifier (for atomic multi-file group checks).
+    #[must_use]
+    pub fn current_state_id(&self) -> u64 {
+        self.history.current_state_id()
+    }
+
+    /// Marks the buffer dirty (e.g. after restoring a crash-recovery snapshot).
+    pub fn force_dirty(&mut self) {
+        self.history.force_dirty();
+    }
+
+    /// Streams over 4 KiB rope leaves to find `needle` at or after `start_offset`
+    /// with O(1) extra memory (never flattens the buffer).
+    #[must_use]
+    pub fn find_bytes(&self, start_offset: usize, needle: &[u8], wrap: bool) -> Option<usize> {
+        self.rope.find_bytes(start_offset, needle, wrap)
+    }
+
+    /// Replaces buffer contents from an external disk reload while keeping `rev`
+    /// strictly monotonic, clearing undo history, and updating `disk_fingerprint`.
+    pub fn reload_from_bytes_preserving_rev(&mut self, new_bytes: &[u8]) {
+        let (charset, editability) = detect_charset_and_editability(new_bytes);
+        let line_ending = if editability == Editability::EditableText {
+            decode_bytes_lossless(charset, new_bytes)
+                .map(|s| detect_line_ending(&s))
+                .unwrap_or(LineEnding::Lf)
+        } else {
+            LineEnding::Lf
+        };
+        self.rope = ByteRope::from_bytes(new_bytes);
+        self.charset = charset;
+        self.line_ending = line_ending;
+        self.editability = editability;
+        self.history.clear();
+        self.rev = self.rev.next();
+        self.disk_fingerprint = Some(DiskFingerprint::from_bytes(new_bytes));
+    }
+
+    /// Rolls back the last committed transaction WITHOUT arming the redo stack.
+    pub fn rollback_last_transaction(&mut self) -> bool {
+        let Some(node) = self.history.pop_rollback() else {
+            return false;
+        };
+        let inv_range = node.edit.deleted_range.start
+            ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
+        self.replace_raw_bytes(inv_range, &node.edit.deleted_bytes);
+        true
     }
 
     #[must_use]
@@ -389,6 +461,16 @@ impl EditBuffer {
         }
 
         let old_raw = self.rope.to_bytes();
+
+        // Preserve leading UTF-8 BOM if the original file had one and the UI omitted it
+        let has_utf8_bom = self.charset == CharsetId::Utf8 && old_raw.starts_with(&[0xEF, 0xBB, 0xBF]);
+        let effective_utf8: std::borrow::Cow<'_, str> =
+            if has_utf8_bom && !new_utf8.starts_with('\u{FEFF}') {
+                std::borrow::Cow::Owned(format!("\u{FEFF}{new_utf8}"))
+            } else {
+                std::borrow::Cow::Borrowed(new_utf8)
+            };
+        let new_utf8 = effective_utf8.as_ref();
 
         // Fast path: UTF-8 LF-only buffer where new_utf8 has no \r
         let new_raw = if self.charset == CharsetId::Utf8

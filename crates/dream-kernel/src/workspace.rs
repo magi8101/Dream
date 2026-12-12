@@ -4,7 +4,9 @@
 
 use crate::handles::{BufferId, KernelError, WorkspaceId};
 use crate::{EditOp, EditReceipt, Kernel};
-use dream_buffer::{DiskFingerprint, EditBuffer};
+use dream_buffer::DiskFingerprint;
+#[cfg(not(target_arch = "wasm32"))]
+use dream_buffer::EditBuffer;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -40,9 +42,12 @@ pub struct WorkspaceEditReceipt {
     pub receipts: Vec<EditReceipt>,
 }
 
+const MAX_WORKSPACE_EDIT_GROUPS: usize = 1024;
+
 pub(crate) struct WorkspaceEditGroup {
     pub(crate) id: WorkspaceEditGroupId,
-    pub(crate) buffers: Vec<BufferId>,
+    /// `(BufferId, state_id_after_group_edit)` for each buffer actually mutated by this group.
+    pub(crate) entries: Vec<(BufferId, u64)>,
     pub(crate) undone: bool,
 }
 
@@ -151,28 +156,37 @@ impl Kernel {
     /// single [`WorkspaceEditGroupId`] so [`Self::undo_workspace_group`] can revert
     /// every affected buffer together.
     ///
-    /// Validates every `BufferId` before mutating any buffer.
+    /// - Validates every `BufferId` before mutating any buffer.
+    /// - On mid-batch failure, rolls back ONLY buffers actually mutated by this batch
+    ///   without eating prior user edits or arming the redo stack.
     pub fn apply_workspace_edit(
         &mut self,
         edits: Vec<(BufferId, EditOp)>,
     ) -> Result<WorkspaceEditReceipt, KernelError> {
-        // Pre-validate all handles so partial failure cannot occur on invalid handles
         for &(id, _) in &edits {
             let _ = self.get_buffer(id)?;
         }
 
         let mut receipts = Vec::with_capacity(edits.len());
-        let mut touched = Vec::with_capacity(edits.len());
+        let mut applied: Vec<(BufferId, u64)> = Vec::with_capacity(edits.len());
+
         for (id, op) in edits {
+            let state_before = self.get_buffer(id)?.buffer.current_state_id();
             match self.apply_edit(id, op) {
                 Ok(receipt) => {
+                    let state_after = self.get_buffer(id)?.buffer.current_state_id();
+                    if state_after != state_before {
+                        applied.push((id, state_after));
+                    }
                     receipts.push(receipt);
-                    touched.push(id);
                 }
                 Err(err) => {
-                    // Roll back already-applied edits in reverse order
-                    for prev_id in touched.into_iter().rev() {
-                        let _ = self.undo(prev_id);
+                    // Roll back only actually-mutated buffers in reverse without arming redo
+                    for (prev_id, _) in applied.into_iter().rev() {
+                        if let Ok(entry) = self.get_buffer_mut(prev_id) {
+                            entry.buffer.rollback_last_transaction();
+                            entry.invalidate_snapshot_cache();
+                        }
                     }
                     return Err(err);
                 }
@@ -181,9 +195,12 @@ impl Kernel {
 
         let group_id = WorkspaceEditGroupId(self.next_group_id);
         self.next_group_id += 1;
+        if self.workspace_edit_groups.len() >= MAX_WORKSPACE_EDIT_GROUPS {
+            self.workspace_edit_groups.remove(0);
+        }
         self.workspace_edit_groups.push(WorkspaceEditGroup {
             id: group_id,
-            buffers: touched,
+            entries: applied,
             undone: false,
         });
 
@@ -191,29 +208,54 @@ impl Kernel {
     }
 
     /// Reverts all edits belonging to `group_id` in reverse order.
+    ///
+    /// Pre-validates that every affected buffer is still open and has no intervening
+    /// user edits before mutating any buffer or consuming `group_id`.
     pub fn undo_workspace_group(&mut self, group_id: WorkspaceEditGroupId) -> Result<(), KernelError> {
-        let group = self
+        let group_idx = self
             .workspace_edit_groups
-            .iter_mut()
-            .find(|g| g.id == group_id && !g.undone)
+            .iter()
+            .position(|g| g.id == group_id && !g.undone)
             .ok_or(KernelError::InvalidGroup)?;
-        group.undone = true;
-        let buffers = group.buffers.clone();
 
-        for id in buffers.into_iter().rev() {
+        let entries = self.workspace_edit_groups[group_idx].entries.clone();
+
+        // Pre-validate every buffer is still open and at the exact expected state
+        // (accounting for multiple edits to the same buffer within the same group by
+        // checking only the last recorded state per distinct BufferId).
+        let mut last_state_per_buf: std::collections::HashMap<BufferId, u64> =
+            std::collections::HashMap::new();
+        for &(id, state_after) in &entries {
+            last_state_per_buf.insert(id, state_after);
+        }
+        for (&id, &expected_state) in &last_state_per_buf {
+            let entry = self.get_buffer(id)?;
+            if entry.buffer.current_state_id() != expected_state {
+                return Err(KernelError::InvalidGroup);
+            }
+        }
+
+        self.workspace_edit_groups[group_idx].undone = true;
+        for (id, _) in entries.into_iter().rev() {
             let _ = self.undo(id)?;
         }
         Ok(())
     }
 
     /// Saves `id` to its assigned disk path using atomic write.
+    ///
+    /// Refuses with [`KernelError::DiskConflict`] if an unresolved external disk
+    /// conflict is flagged on `id` (caller must call [`Self::resolve_conflict`] first).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer(&mut self, id: BufferId) -> Result<(), KernelError> {
-        let path = self
-            .get_buffer(id)?
-            .path
-            .clone()
-            .ok_or(KernelError::NoPathAssigned)?;
+        let (path, conflict) = {
+            let entry = self.get_buffer(id)?;
+            (entry.path.clone(), entry.has_disk_conflict)
+        };
+        if conflict {
+            return Err(KernelError::DiskConflict);
+        }
+        let path = path.ok_or(KernelError::NoPathAssigned)?;
         self.save_buffer_as(id, path)
     }
 
@@ -281,12 +323,13 @@ impl Kernel {
                 .disk_fingerprint()
                 .unwrap_or_else(|| DiskFingerprint::from_bytes(&entry.buffer.raw_bytes()));
             if current_fp == new_fp {
+                entry.has_disk_conflict = false;
                 ExternalChangeOutcome::Unchanged
             } else if entry.buffer.is_dirty() {
                 entry.has_disk_conflict = true;
                 ExternalChangeOutcome::ConflictFlagged
             } else {
-                entry.buffer = EditBuffer::from_bytes(new_bytes);
+                entry.buffer.reload_from_bytes_preserving_rev(new_bytes);
                 entry.has_disk_conflict = false;
                 entry.invalidate_snapshot_cache();
                 ExternalChangeOutcome::Reloaded
@@ -422,9 +465,20 @@ impl Kernel {
         Ok(())
     }
 
-    /// Renames a file or directory from `from` to `to`.
+    /// Renames a file or directory from `from` to `to`, refusing to silently
+    /// overwrite an existing destination (`KernelError::PathExists`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn rename_path(&self, from: &Path, to: &Path) -> Result<(), KernelError> {
+        if to.exists() {
+            return Err(KernelError::PathExists);
+        }
+        std::fs::rename(from, to)?;
+        Ok(())
+    }
+
+    /// Renames `from` to `to`, explicitly allowing overwrite of an existing destination.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn rename_path_overwrite(&self, from: &Path, to: &Path) -> Result<(), KernelError> {
         std::fs::rename(from, to)?;
         Ok(())
     }
@@ -450,7 +504,8 @@ impl Kernel {
         Ok(dream_buffer::recovery::scan_pending_recoveries(recovery_dir)?)
     }
 
-    /// Restores a pending recovery snapshot into a new open buffer.
+    /// Restores a pending recovery snapshot into a new open buffer marked dirty
+    /// so the host knows it contains unsaved edits relative to disk.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn restore_recovery(
         &mut self,
@@ -464,6 +519,10 @@ impl Kernel {
             ),
             None => crate::BufferSource::from_bytes(recovery.doc_id.clone(), &recovery.bytes),
         };
-        self.open_buffer(source)
+        let id = self.open_buffer(source)?;
+        if let Ok(entry) = self.get_buffer_mut(id) {
+            entry.buffer.force_dirty();
+        }
+        Ok(id)
     }
 }

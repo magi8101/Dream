@@ -75,10 +75,11 @@ pub fn atomic_write_chunks<'a>(
     chunks: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<(), SaveError> {
     let resolved = resolve_symlink_if_present(target)?;
-    let parent = resolved
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| SaveError::InvalidTarget(resolved.clone()))?;
+    let parent = match resolved.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return Err(SaveError::InvalidTarget(resolved)),
+    };
 
     let _existing_meta = match fs::metadata(&resolved) {
         Ok(meta) => {
@@ -92,18 +93,54 @@ pub fn atomic_write_chunks<'a>(
     };
 
     let pid = std::process::id();
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = resolved
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("dream");
-    let tmp_path = parent.join(format!(".{file_name}.dream-tmp-{pid}-{seq}"));
+
+    // Create temp file with 0o600 permissions before writing any bytes, retrying
+    // with fresh entropy on AlreadyExists to prevent pre-planted temp-name DoS.
+    let (mut tmp, tmp_path) = {
+        let mut created = None;
+        let mut last_err = None;
+        for attempt in 0u64..64 {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let nonce = nanos.wrapping_mul(6364136223846793005).wrapping_add(seq ^ attempt);
+            let candidate = parent.join(format!(".{file_name}.dream-tmp-{pid}-{nonce:016x}"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    created = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(SaveError::Io(e)),
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(SaveError::Io(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate temp file")
+                })));
+            }
+        }
+    };
 
     let write_res = (|| -> io::Result<()> {
-        let mut tmp = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
         for chunk in chunks {
             tmp.write_all(chunk)?;
         }

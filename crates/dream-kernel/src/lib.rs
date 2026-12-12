@@ -415,21 +415,50 @@ impl Kernel {
     ) -> Result<Vec<u8>, KernelError> {
         let entry = self.get_buffer(id)?;
         Self::check_rev(entry.buffer.rev(), expected_rev)?;
+        if range.start > range.end || range.end > entry.buffer.len() {
+            return Err(KernelError::InvalidRange);
+        }
         Ok(entry.buffer.slice_bytes(range))
     }
 
+    /// Streams over 4 KiB rope leaves to find `needle` at or after `start_offset`
+    /// with O(1) extra memory (never flattens the buffer).
+    pub fn find_bytes(
+        &self,
+        id: BufferId,
+        start_offset: usize,
+        needle: &[u8],
+        wrap: bool,
+    ) -> Result<Option<usize>, KernelError> {
+        let entry = self.get_buffer(id)?;
+        Ok(entry.buffer.find_bytes(start_offset, needle, wrap))
+    }
+
     /// Applies a single [`EditOp`] to `id`, returning an [`EditReceipt`].
+    ///
+    /// Strictly validates byte ranges (never overflows or silently clamps) and
+    /// enforces `Editability::EditableText`.
     pub fn apply_edit(&mut self, id: BufferId, op: EditOp) -> Result<EditReceipt, KernelError> {
-        let receipt = {
+        let (receipt, mutated) = {
             let entry = self.get_buffer_mut(id)?;
-            entry.invalidate_snapshot_cache();
+            if entry.buffer.editability() != Editability::EditableText {
+                return Err(KernelError::NotEditableText);
+            }
+            let buf_len = entry.buffer.len();
+            let rev_before = entry.buffer.rev();
             let edit = match op {
                 EditOp::ReplaceBytes { range, bytes } => {
+                    if range.start > range.end || range.end > buf_len {
+                        return Err(KernelError::InvalidRange);
+                    }
+                    let after_pos = range
+                        .start
+                        .checked_add(bytes.len())
+                        .ok_or(KernelError::InvalidRange)?;
                     let before = CaretSnapshot {
                         anchor: range.start,
                         focus: range.end,
                     };
-                    let after_pos = range.start + bytes.len();
                     let after = CaretSnapshot {
                         anchor: after_pos,
                         focus: after_pos,
@@ -441,27 +470,46 @@ impl Kernel {
                     bytes,
                     caret_before,
                     caret_after,
-                } => entry
-                    .buffer
-                    .commit_transaction(range, &bytes, caret_before, caret_after),
+                } => {
+                    if range.start > range.end || range.end > buf_len {
+                        return Err(KernelError::InvalidRange);
+                    }
+                    let _ = range
+                        .start
+                        .checked_add(bytes.len())
+                        .ok_or(KernelError::InvalidRange)?;
+                    entry
+                        .buffer
+                        .commit_transaction(range, &bytes, caret_before, caret_after)
+                }
                 EditOp::PatchUtf8 { new_utf8 } => entry.buffer.patch_edited_utf8(&new_utf8)?,
             };
-            let inserted: Arc<[u8]> = Arc::from(edit.inserted_bytes);
-            EditReceipt {
-                buffer_id: id,
-                rev: entry.buffer.rev(),
-                deleted_range: edit.deleted_range,
-                inserted,
+            let mutated = entry.buffer.rev() != rev_before;
+            if mutated {
+                entry.invalidate_snapshot_cache();
             }
+            let inserted: Arc<[u8]> = Arc::from(edit.inserted_bytes);
+            (
+                EditReceipt {
+                    buffer_id: id,
+                    rev: entry.buffer.rev(),
+                    deleted_range: edit.deleted_range,
+                    inserted,
+                },
+                mutated,
+            )
         };
 
         #[cfg(feature = "extensibility")]
-        self.events.push(KernelEvent::BufferEdited {
-            buffer_id: receipt.buffer_id,
-            rev: receipt.rev,
-            deleted_range: receipt.deleted_range.clone(),
-            inserted: Arc::clone(&receipt.inserted),
-        });
+        if mutated {
+            self.events.push(KernelEvent::BufferEdited {
+                buffer_id: receipt.buffer_id,
+                rev: receipt.rev,
+                deleted_range: receipt.deleted_range.clone(),
+                inserted: Arc::clone(&receipt.inserted),
+            });
+        }
+        let _ = mutated;
 
         Ok(receipt)
     }
