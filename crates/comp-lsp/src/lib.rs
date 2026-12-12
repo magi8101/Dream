@@ -15,7 +15,9 @@ use dream_kernel::{
     BufferId, BufferRev, CommandDescriptor, ComponentContext, ComponentId, DecorationItem,
     DecorationKind, DreamComponent, InboxMessage, KernelInbox, KernelSnapshot,
 };
-use dream_platform::{TrustError, TrustToken, WorkspacePath, trusted_background_command};
+use dream_platform::{
+    TrustError, TrustStatus, TrustToken, WorkspacePath, trusted_background_command,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -26,6 +28,14 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Maximum diagnostics parsed per `publishDiagnostics` notification (applied *before*
+/// UTF-16 offset mapping to keep flood handling O(N) and memory-bounded).
+pub const MAX_LSP_DIAGNOSTICS: usize = 10_000;
+
+/// Maximum semantic tokens parsed per `semanticTokens/full` response.
+pub const MAX_LSP_SEMANTIC_TOKENS: usize = 10_000;
 
 /// Errors returned by [`LspClient`] operations.
 #[derive(Debug)]
@@ -115,16 +125,22 @@ const DEFAULT_TOKEN_LEGEND: &[&str] = &[
     "operator",
 ];
 
+enum Outbound {
+    Msg(Value),
+    ShutdownAndExit { shutdown: Value, exit: Value },
+}
+
 /// Background LSP client driving a language server over stdio (or any `Read`/`Write`
 /// transport for testing) and pushing diagnostics + semantic tokens into [`KernelInbox`].
 pub struct LspClient {
-    tx: mpsc::Sender<Value>,
+    tx: Mutex<Option<mpsc::Sender<Outbound>>>,
     next_id: AtomicU64,
     init_req_id: Arc<AtomicU64>,
+    trust_status: Option<TrustStatus>,
     docs: Arc<Mutex<HashMap<String, TrackedDoc>>>,
     pending_semantic_reqs: Arc<Mutex<HashMap<u64, String>>>,
-    child: Option<Child>,
-    _writer_thread: Option<JoinHandle<()>>,
+    child: Mutex<Option<Child>>,
+    writer_thread: Option<JoinHandle<()>>,
     _reader_thread: Option<JoinHandle<()>>,
 }
 
@@ -132,6 +148,8 @@ impl LspClient {
     /// Spawns a language server subprocess gated strictly by an active [`TrustToken`].
     ///
     /// Returns [`LspError::Trust`] immediately if workspace trust was revoked.
+    /// Also retains a read-only [`TrustStatus`] handle so revoking workspace trust
+    /// later immediately blocks further RPCs and terminates the running server.
     pub fn spawn<S, I>(
         token: &TrustToken,
         program: impl AsRef<OsStr>,
@@ -160,7 +178,10 @@ impl LspClient {
             .ok_or_else(|| io::Error::other("failed to capture LSP stdout"))?;
 
         let mut client = Self::from_transport(BufReader::new(stdout), stdin, component_id, inbox);
-        client.child = Some(child);
+        client.trust_status = Some(token.status_handle());
+        if let Ok(mut guard) = client.child.lock() {
+            *guard = Some(child);
+        }
 
         // Kick off LSP initialize handshake using the token's bound workspace root
         let root_uri = WorkspacePath::from_path(token.workspace_root())
@@ -183,7 +204,7 @@ impl LspClient {
         R: BufRead + Send + 'static,
         W: Write + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<Value>();
+        let (tx, rx) = mpsc::channel::<Outbound>();
         let init_req_id = Arc::new(AtomicU64::new(0));
         let token_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
             DEFAULT_TOKEN_LEGEND.iter().map(|&s| s.to_owned()).collect(),
@@ -193,9 +214,18 @@ impl LspClient {
             Arc::new(Mutex::new(HashMap::new()));
 
         let writer_thread = thread::spawn(move || {
-            while let Ok(msg) = rx.recv() {
-                if jsonrpc::write_message(&mut writer, &msg).is_err() {
-                    break;
+            while let Ok(item) = rx.recv() {
+                match item {
+                    Outbound::Msg(msg) => {
+                        if jsonrpc::write_message(&mut writer, &msg).is_err() {
+                            break;
+                        }
+                    }
+                    Outbound::ShutdownAndExit { shutdown, exit } => {
+                        let _ = jsonrpc::write_message(&mut writer, &shutdown);
+                        let _ = jsonrpc::write_message(&mut writer, &exit);
+                        break;
+                    }
                 }
             }
         });
@@ -220,8 +250,8 @@ impl LspClient {
                             &pending_reader,
                         );
                     }
-                    Ok(jsonrpc::FrameRead::MalformedJson) => {
-                        // Skip malformed JSON body and keep reading subsequent valid frames
+                    Ok(jsonrpc::FrameRead::Skipped) => {
+                        // Skip malformed or >16 MiB oversized frames and keep reading
                         continue;
                     }
                     Ok(jsonrpc::FrameRead::Eof) | Err(_) => break,
@@ -230,15 +260,40 @@ impl LspClient {
         });
 
         Self {
-            tx,
+            tx: Mutex::new(Some(tx)),
             next_id: AtomicU64::new(1),
             init_req_id,
+            trust_status: None,
             docs,
             pending_semantic_reqs,
-            child: None,
-            _writer_thread: Some(writer_thread),
+            child: Mutex::new(None),
+            writer_thread: Some(writer_thread),
             _reader_thread: Some(reader_thread),
         }
+    }
+
+    fn send_msg(&self, msg: Value) -> Result<(), LspError> {
+        if let Some(ref status) = self.trust_status
+            && !status.is_active()
+        {
+            // Workspace trust was revoked: stop the running server immediately
+            if let Ok(mut tx_guard) = self.tx.lock() {
+                let _ = tx_guard.take();
+            }
+            if let Ok(mut child_guard) = self.child.lock()
+                && let Some(ref mut child) = *child_guard
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(LspError::Trust(TrustError::TokenRevoked));
+        }
+        let guard = self.tx.lock().map_err(|_| LspError::ChannelClosed)?;
+        let Some(ref tx) = *guard else {
+            return Err(LspError::ChannelClosed);
+        };
+        tx.send(Outbound::Msg(msg))
+            .map_err(|_| LspError::ChannelClosed)
     }
 
     /// Sends the LSP `initialize` request (the reader thread automatically sends
@@ -266,7 +321,7 @@ impl LspClient {
                 }
             }
         });
-        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        self.send_msg(msg)?;
         Ok(id)
     }
 
@@ -309,7 +364,7 @@ impl LspClient {
                 }
             }
         });
-        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        self.send_msg(msg)?;
         Ok(uri)
     }
 
@@ -346,7 +401,7 @@ impl LspClient {
                 }]
             }
         });
-        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        self.send_msg(msg)?;
         Ok(())
     }
 
@@ -357,7 +412,7 @@ impl LspClient {
             "method": "textDocument/didSave",
             "params": { "textDocument": { "uri": uri } }
         });
-        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        self.send_msg(msg)?;
         Ok(())
     }
 
@@ -371,7 +426,7 @@ impl LspClient {
             "method": "textDocument/didClose",
             "params": { "textDocument": { "uri": uri } }
         });
-        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        self.send_msg(msg)?;
         Ok(())
     }
 
@@ -387,7 +442,7 @@ impl LspClient {
             "method": "textDocument/semanticTokens/full",
             "params": { "textDocument": { "uri": uri } }
         });
-        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        self.send_msg(msg)?;
         Ok(id)
     }
 }
@@ -395,20 +450,44 @@ impl LspClient {
 impl Drop for LspClient {
     fn drop(&mut self) {
         let shutdown_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(json!({
-            "jsonrpc": "2.0",
-            "id": shutdown_id,
-            "method": "shutdown",
-            "params": null
-        }));
-        let _ = self.tx.send(json!({
-            "jsonrpc": "2.0",
-            "method": "exit",
-            "params": null
-        }));
-        if let Some(ref mut child) = self.child {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Ok(mut tx_guard) = self.tx.lock()
+            && let Some(tx) = tx_guard.take()
+        {
+            let _ = tx.send(Outbound::ShutdownAndExit {
+                shutdown: json!({
+                    "jsonrpc": "2.0",
+                    "id": shutdown_id,
+                    "method": "shutdown",
+                    "params": null
+                }),
+                exit: json!({
+                    "jsonrpc": "2.0",
+                    "method": "exit",
+                    "params": null
+                }),
+            });
+        }
+        // Wait for writer_thread to flush shutdown + exit to stdin before waiting on child
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
+        }
+        // Give the server a brief grace window to exit cleanly before falling back to kill()
+        if let Ok(mut child_guard) = self.child.lock()
+            && let Some(ref mut child) = *child_guard
+        {
+            let deadline = Instant::now() + Duration::from_millis(80);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -418,7 +497,7 @@ fn handle_server_message(
     msg: &Value,
     component_id: ComponentId,
     inbox: &KernelInbox,
-    tx: &mpsc::Sender<Value>,
+    tx: &mpsc::Sender<Outbound>,
     init_req_id: &AtomicU64,
     token_legend: &Mutex<Vec<String>>,
     docs: &Mutex<HashMap<String, TrackedDoc>>,
@@ -427,11 +506,11 @@ fn handle_server_message(
     // 0. Server -> client request (has both `id` and `method`, e.g. `workspace/configuration`):
     // reply with `result: null` so real language servers (rust-analyzer, pyright) never stall.
     if let (Some(id), Some(_method)) = (msg.get("id"), msg.get("method").and_then(Value::as_str)) {
-        let _ = tx.send(json!({
+        let _ = tx.send(Outbound::Msg(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": null
-        }));
+        })));
         return;
     }
 
@@ -459,11 +538,11 @@ fn handle_server_message(
                 *guard = server_legend;
             }
         }
-        let _ = tx.send(json!({
+        let _ = tx.send(Outbound::Msg(json!({
             "jsonrpc": "2.0",
             "method": "initialized",
             "params": {}
-        }));
+        })));
         return;
     }
 
@@ -539,8 +618,12 @@ fn parse_diagnostics(params: &Value, bytes: &[u8]) -> Vec<DecorationItem> {
     let Some(arr) = params.get("diagnostics").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(arr.len());
-    for d in arr {
+    // Pre-index line starts once (O(N)) and cap before mapping so 100k-diagnostic
+    // floods stay O(N + MAX_LSP_DIAGNOSTICS) instead of O(D * N).
+    let line_index = utf16::LineOffsetIndex::build(bytes);
+    let count = arr.len().min(MAX_LSP_DIAGNOSTICS);
+    let mut out = Vec::with_capacity(count);
+    for d in arr.iter().take(MAX_LSP_DIAGNOSTICS) {
         let Some(range) = d.get("range") else {
             continue;
         };
@@ -548,8 +631,8 @@ fn parse_diagnostics(params: &Value, bytes: &[u8]) -> Vec<DecorationItem> {
         let s_char = range["start"]["character"].as_u64().unwrap_or(0) as u32;
         let e_line = range["end"]["line"].as_u64().unwrap_or(s_line as u64) as u32;
         let e_char = range["end"]["character"].as_u64().unwrap_or(s_char as u64) as u32;
-        let start = utf16::utf16_pos_to_byte(bytes, s_line, s_char);
-        let end = utf16::utf16_pos_to_byte(bytes, e_line, e_char).max(start);
+        let start = line_index.utf16_pos_to_byte(bytes, s_line, s_char);
+        let end = line_index.utf16_pos_to_byte(bytes, e_line, e_char).max(start);
         let kind = match d.get("severity").and_then(Value::as_u64) {
             Some(1) => DecorationKind::Error,
             Some(2) => DecorationKind::Warning,
@@ -567,11 +650,13 @@ fn parse_diagnostics(params: &Value, bytes: &[u8]) -> Vec<DecorationItem> {
 }
 
 fn parse_semantic_tokens(data: &[Value], bytes: &[u8], legend: &[String]) -> Vec<DecorationItem> {
-    let mut out = Vec::with_capacity(data.len() / 5);
+    let line_index = utf16::LineOffsetIndex::build(bytes);
+    let count = (data.len() / 5).min(MAX_LSP_SEMANTIC_TOKENS);
+    let mut out = Vec::with_capacity(count);
     let mut cur_line = 0u32;
     let mut cur_start = 0u32;
 
-    for chunk in data.chunks_exact(5) {
+    for chunk in data.chunks_exact(5).take(MAX_LSP_SEMANTIC_TOKENS) {
         let delta_line = chunk[0].as_u64().unwrap_or(0) as u32;
         let delta_start = chunk[1].as_u64().unwrap_or(0) as u32;
         let length = chunk[2].as_u64().unwrap_or(0) as u32;
@@ -584,8 +669,9 @@ fn parse_semantic_tokens(data: &[Value], bytes: &[u8], legend: &[String]) -> Vec
             cur_start = delta_start;
         }
 
-        let start = utf16::utf16_pos_to_byte(bytes, cur_line, cur_start);
-        let end = utf16::utf16_pos_to_byte(bytes, cur_line, cur_start.saturating_add(length))
+        let start = line_index.utf16_pos_to_byte(bytes, cur_line, cur_start);
+        let end = line_index
+            .utf16_pos_to_byte(bytes, cur_line, cur_start.saturating_add(length))
             .max(start);
         let name = legend
             .get(token_type_idx)

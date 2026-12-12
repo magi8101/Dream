@@ -2,6 +2,16 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.2.2] - 2026-12-12
+
+### Performance & Reliability
+- **Single-pass save hashing (`dream-buffer` + `dream-kernel`):** Fused SHA-256 fingerprinting into `atomic_write_chunks` (eliminating the second full-rope hash pass) and skipped redundant pre-save `DiskFingerprint::from_path` hashing when `stat()` `(len, mtime)` is unchanged and settled, cutting large-file save CPU by >2×.
+- **`comp-lsp` flood & lifecycle hardening:**
+  - Pre-indexed `LineOffsetIndex` + pre-parse `10,000` diagnostic/token cap eliminates quadratic O(D × N) diagnostic floods.
+  - Added read-only `TrustStatus` live revocation check on every outbound LSP call (immediately terminating the running server if workspace trust is revoked).
+  - Flushed `shutdown` + `exit` through the writer thread before child teardown in `Drop`.
+  - Drained oversized `>16 MiB` frames cleanly without killing the reader thread.
+
 ## [0.2.1] - 2026-12-12
 
 ### Fixed

@@ -302,12 +302,13 @@ impl Kernel {
     /// last loaded/saved (closing the polling window).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer(&mut self, id: BufferId) -> Result<(), KernelError> {
-        let (path, conflict, expected_fp) = {
+        let (path, conflict, expected_fp, prev_meta) = {
             let entry = self.get_buffer(id)?;
             (
                 entry.path.clone(),
                 entry.has_disk_conflict,
                 entry.buffer.disk_fingerprint(),
+                entry.last_disk_meta,
             )
         };
         if conflict {
@@ -315,15 +316,33 @@ impl Kernel {
         }
         let path = path.ok_or(KernelError::NoPathAssigned)?;
 
-        // Re-check disk fingerprint via streaming 64 KiB read (zero full-file allocation)
-        // to catch same-path sibling saves or external edits inside the poll window.
-        if let (Some(expected), Ok(on_disk_fp)) = (expected_fp, DiskFingerprint::from_path(&path)) {
-            if on_disk_fp != expected {
-                if let Ok(entry) = self.get_buffer_mut(id) {
-                    entry.has_disk_conflict = true;
+        // Skip redundant full-file pre-save hashing when stat() (len, mtime) matches
+        // and either the file is large (> 2 MiB) or mtime is settled (>= 2s old).
+        let cur_meta = crate::read_disk_meta(&path);
+        let stat_unchanged_and_safe =
+            if let (Some((cur_len, cur_mtime)), Some(prev)) = (cur_meta, prev_meta) {
+                if (cur_len, cur_mtime) == prev {
+                    let is_large = cur_len > 2 * 1024 * 1024;
+                    let is_settled = cur_mtime
+                        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                        .is_some_and(|age| age >= std::time::Duration::from_secs(2));
+                    is_large || is_settled
+                } else {
+                    false
                 }
-                return Err(KernelError::DiskConflict);
+            } else {
+                false
+            };
+
+        if !stat_unchanged_and_safe
+            && let (Some(expected), Ok(on_disk_fp)) =
+                (expected_fp, DiskFingerprint::from_path(&path))
+            && on_disk_fp != expected
+        {
+            if let Ok(entry) = self.get_buffer_mut(id) {
+                entry.has_disk_conflict = true;
             }
+            return Err(KernelError::DiskConflict);
         }
 
         self.save_buffer_as(id, path)

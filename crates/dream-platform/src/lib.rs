@@ -18,7 +18,8 @@ pub use fs_atomic::{
 pub use path_uri::{PathError, WorkspacePath, strip_windows_verbatim_prefix};
 #[cfg(not(target_arch = "wasm32"))]
 pub use process::{
-    TrustAuthority, TrustError, TrustToken, hydrate_macos_login_path, trusted_background_command,
+    TrustAuthority, TrustError, TrustStatus, TrustToken, hydrate_macos_login_path,
+    trusted_background_command,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use shell_detect::default_shell;

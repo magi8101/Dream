@@ -257,11 +257,20 @@ impl EditBuffer {
     }
 
     /// Atomically saves the buffer's raw bytes to `path` by streaming 4 KiB rope
-    /// chunks directly to the temp file (no full-buffer copy), updating the
-    /// save-point dirty state and [`DiskFingerprint`].
+    /// chunks directly to the temp file while fusing SHA-256 fingerprinting into
+    /// the same single pass (no full-buffer copy, no second hash traversal).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
-        dream_platform::atomic_write_chunks(path, self.rope.chunks()).map_err(|e| match e {
+        let mut hasher = hash::Sha256::new();
+        let mut total_len = 0u64;
+        dream_platform::atomic_write_chunks(
+            path,
+            self.rope.chunks().inspect(|chunk| {
+                hasher.update(chunk);
+                total_len += chunk.len() as u64;
+            }),
+        )
+        .map_err(|e| match e {
             dream_platform::SaveError::ReadOnlyTarget(p) => io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("read-only target: {}", p.display()),
@@ -274,7 +283,10 @@ impl EditBuffer {
             other => io::Error::other(other.to_string()),
         })?;
         self.history.mark_saved();
-        self.disk_fingerprint = Some(DiskFingerprint::from_rope(&self.rope));
+        self.disk_fingerprint = Some(DiskFingerprint {
+            len: total_len,
+            sha256: hasher.finalize(),
+        });
         self.pending_journal_edits.clear();
         self.journal_needs_reset = true;
         self.journal_force_snapshot = false;

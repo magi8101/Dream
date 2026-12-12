@@ -42,12 +42,38 @@ pub struct TrustToken {
     token_epoch: u64,
 }
 
+/// Read-only liveness handle for checking whether a [`TrustToken`]'s trust epoch
+/// is still active (cannot authorize new commands on its own).
+#[derive(Debug, Clone)]
+pub struct TrustStatus {
+    current_epoch: Arc<AtomicU64>,
+    token_epoch: u64,
+}
+
+impl TrustStatus {
+    /// Returns `true` while the originating workspace remains in the same trust epoch.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.token_epoch != 0 && self.current_epoch.load(Ordering::Acquire) == self.token_epoch
+    }
+}
+
 impl TrustToken {
     /// Returns `true` iff the bound workspace is still in the exact trust epoch
     /// during which this token was minted.
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.token_epoch != 0 && self.current_epoch.load(Ordering::Acquire) == self.token_epoch
+    }
+
+    /// Returns a read-only [`TrustStatus`] handle for live revocation checks on
+    /// long-running background workers (e.g. LSP servers).
+    #[must_use]
+    pub fn status_handle(&self) -> TrustStatus {
+        TrustStatus {
+            current_epoch: Arc::clone(&self.current_epoch),
+            token_epoch: self.token_epoch,
+        }
     }
 
     /// Returns the workspace root directory bound to this token.

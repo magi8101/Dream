@@ -15,8 +15,8 @@ pub enum FrameRead {
     /// Successfully parsed JSON-RPC message.
     Message(Value),
     /// Frame had valid `Content-Length` framing, but the JSON body was malformed
-    /// (reader remains synchronized and can safely continue reading subsequent frames).
-    MalformedJson,
+    /// or exceeded [`MAX_LSP_MESSAGE_BYTES`] and was drained safely (reader stays synchronized).
+    Skipped,
     /// Clean EOF on transport.
     Eof,
 }
@@ -57,12 +57,6 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<FrameRead> {
             let parsed = val.trim().parse::<usize>().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
             })?;
-            if parsed > MAX_LSP_MESSAGE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "LSP message exceeds 16 MiB limit",
-                ));
-            }
             content_length = Some(parsed);
         }
     }
@@ -70,11 +64,19 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<FrameRead> {
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        // Drain oversized frame without allocating and keep reader synchronized for later frames
+        let drained = io::copy(&mut reader.take(len as u64), &mut io::sink())?;
+        if drained < len as u64 {
+            return Ok(FrameRead::Eof);
+        }
+        return Ok(FrameRead::Skipped);
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     match serde_json::from_slice(&body) {
         Ok(val) => Ok(FrameRead::Message(val)),
-        Err(_) => Ok(FrameRead::MalformedJson),
+        Err(_) => Ok(FrameRead::Skipped),
     }
 }
 
@@ -83,9 +85,9 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     match read_frame(reader)? {
         FrameRead::Message(v) => Ok(Some(v)),
         FrameRead::Eof => Ok(None),
-        FrameRead::MalformedJson => Err(io::Error::new(
+        FrameRead::Skipped => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "malformed LSP JSON payload",
+            "malformed or oversized LSP frame",
         )),
     }
 }
