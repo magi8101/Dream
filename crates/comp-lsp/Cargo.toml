@@ -1,0 +1,18 @@
+[package]
+name = "comp-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+dream-kernel = { version = "0.1.6", path = "../dream-kernel" }
+dream-platform = { version = "0.1.6", path = "../dream-platform" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

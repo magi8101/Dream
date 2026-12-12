@@ -5,6 +5,7 @@ members = [
     "crates/dream-buffer",
     "crates/dream-kernel",
     "crates/dream-tui",
+    "crates/comp-lsp",
 ]
 
 [workspace.package]

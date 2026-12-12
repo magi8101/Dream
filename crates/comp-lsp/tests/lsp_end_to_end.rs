@@ -1,0 +1,160 @@
+use comp_lsp::{LspClient, LspComponent, LspError, jsonrpc};
+use dream_kernel::{BufferSource, DecorationKind, EditOp, Kernel};
+use serde_json::json;
+use std::io::{BufReader, Cursor};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+#[test]
+fn test_lsp_component_trust_gate_diagnostics_and_semantic_tokens_with_utf16_emoji() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs");
+    // Line 0 has a 4-byte emoji ("🦀" = 2 UTF-16 code units), so "bad" starts at UTF-16 col 11
+    let src = "let x = \"🦀\"; bad();\n";
+    std::fs::write(&file, src).unwrap();
+
+    let mut k = Kernel::new();
+    let ws = k.open_workspace(dir.path().to_path_buf());
+    let comp_id = k.register_component(LspComponent);
+    assert!(k.list_commands().iter().any(|c| c.command_id == "lsp.restart"));
+
+    // 1. Revoked TrustToken must refuse spawning a language server
+    k.set_workspace_trusted(ws, true).unwrap();
+    let token = k.mint_trust_token(ws).unwrap();
+    k.set_workspace_trusted(ws, false).unwrap();
+    let err = LspClient::spawn(&token, "rust-analyzer", [""; 0], comp_id, k.inbox())
+        .err()
+        .expect("revoked token must fail");
+    assert!(matches!(err, LspError::Trust(_)));
+
+    // 2. End-to-end JSON-RPC framing -> background reader thread -> KernelInbox -> waker -> DecorationStore
+    let buf_id = k.open_buffer(BufferSource::FilePath(file.clone())).unwrap();
+    let snap = k.snapshot_buffer(buf_id).unwrap();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    k.set_waker(Arc::new(move || {
+        wakes_clone.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    // Build a framed mock server response stream containing:
+    // (a) textDocument/publishDiagnostics pointing at "bad" (UTF-16 col 14..17)
+    // (b) textDocument/semanticTokens/full (id=1) marking "let" (col 0, len 3, keyword=15)
+    let uri = dream_platform::WorkspacePath::from_path(&file)
+        .to_file_url()
+        .unwrap()
+        .to_string();
+    let mut server_wire = Vec::new();
+    jsonrpc::write_message(
+        &mut server_wire,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [{
+                    "range": {
+                        "start": { "line": 0, "character": 14 },
+                        "end": { "line": 0, "character": 17 }
+                    },
+                    "severity": 1,
+                    "message": "cannot find function `bad`"
+                }]
+            }
+        }),
+    )
+    .unwrap();
+    jsonrpc::write_message(
+        &mut server_wire,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "data": [0, 0, 3, 15, 0] }
+        }),
+    )
+    .unwrap();
+
+    // Feed a delayed reader via a channel-backed pipe so did_open + request_semantic_tokens
+    // register before the mock server messages arrive.
+    let (wire_tx, wire_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    struct ChanReader {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        cur: Cursor<Vec<u8>>,
+    }
+    impl std::io::Read for ChanReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.cur.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.cur = Cursor::new(chunk);
+                    self.cur.read(buf)
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+
+    let client = LspClient::from_transport(
+        BufReader::new(ChanReader {
+            rx: wire_rx,
+            cur: Cursor::new(Vec::new()),
+        }),
+        std::io::sink(),
+        comp_id,
+        k.inbox(),
+    );
+
+    let opened_uri = client.did_open(&file, "rust", buf_id, snap).unwrap();
+    assert_eq!(opened_uri, uri);
+    let req_id = client.request_semantic_tokens(&uri).unwrap();
+    assert_eq!(req_id, 1);
+
+    // Deliver mock server messages and close the stream
+    wire_tx.send(server_wire).unwrap();
+    drop(wire_tx);
+
+    // Wait for background reader thread to fire waker for both messages
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(wakes.load(Ordering::Relaxed) >= 2);
+    assert!(k.pump_inbox() >= 2);
+
+    // Verify UTF-16 -> UTF-8 byte mapping across the 4-byte emoji ("bad" is at bytes 16..19!)
+    let decs = k.decorations_for(buf_id).unwrap();
+    assert_eq!(decs.len(), 2);
+    assert_eq!(decs[0].kind, DecorationKind::Error);
+    assert_eq!(&src.as_bytes()[decs[0].range.clone()], b"bad");
+    assert_eq!(
+        decs[0].message.as_deref(),
+        Some("cannot find function `bad`")
+    );
+    assert_eq!(
+        decs[1].kind,
+        DecorationKind::Custom("syntax.keyword".to_owned())
+    );
+    assert_eq!(&src.as_bytes()[decs[1].range.clone()], b"let");
+
+    // Verify editing the buffer shifts both LSP diagnostics and semantic tokens automatically
+    k.apply_edit(
+        buf_id,
+        EditOp::ReplaceBytes {
+            range: 0..0,
+            bytes: b"// ".to_vec(),
+        },
+    )
+    .unwrap();
+    let shifted = k.decorations_for(buf_id).unwrap();
+    assert_eq!(shifted[0].range, 19..22);
+    assert_eq!(shifted[1].range, 3..6);
+
+    // Unregistering comp-lsp cleans up its commands and all LSP decorations automatically
+    k.unregister_component(comp_id).unwrap();
+    assert!(k.decorations_for(buf_id).unwrap().is_empty());
+    assert!(k.list_commands().is_empty());
+}

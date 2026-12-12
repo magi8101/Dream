@@ -2,6 +2,14 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Input coalescing (`dream-tui`):** Bounded event batching (up to 128 events / 8 ms per frame) plus plain-character run coalescing into single atomic rope edits before redrawing.
+- **Incremental crash-recovery journal (`DRMJRN01`):** Append-only, per-record SHA-256 checksummed delta journal (`flush_incremental_journal`) writing bytes instead of megabytes on large files, with clean truncated-tail crash replay.
+- **64 MiB streaming editable files:** Files between 2 MiB and 64 MiB now stream-validate UTF-8 directly over 4 KiB `ByteRope` leaves (zero full-file allocation) and open directly as `EditableText`.
+- **`comp-lsp` component crate:** Pure-Rust, `#![forbid(unsafe_code)]`, zero-`cc` background LSP client (`DreamComponent`) with `TrustToken`-gated spawning, `Content-Length` JSON-RPC framing, UTF-16 surrogate-pair mapping, and off-thread delivery of diagnostics + semantic tokens into `KernelInbox::SetDecorations`.
+
 ## [0.1.6] - 2026-12-12
 
 ### Fixed

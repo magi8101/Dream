@@ -1,0 +1,477 @@
+#![forbid(unsafe_code)]
+
+//! Background Language Server Protocol (LSP) component for Dream.
+//!
+//! - Implements [`DreamComponent`] so any host (`dream-tui`, `dream-ui`, or a
+//!   custom embedder) can plug LSP in without coupling the microkernel to LSP.
+//! - Enforces workspace trust strictly via [`dream_platform::trusted_background_command`].
+//! - Runs JSON-RPC I/O on background worker threads and delivers UTF-16-mapped
+//!   diagnostics and semantic tokens via [`KernelInbox::SetDecorations`].
+
+pub mod jsonrpc;
+pub mod utf16;
+
+use dream_kernel::{
+    BufferId, BufferRev, CommandDescriptor, ComponentContext, ComponentId, DecorationItem,
+    DecorationKind, DreamComponent, InboxMessage, KernelInbox, KernelSnapshot,
+};
+use dream_platform::{TrustError, TrustToken, WorkspacePath, trusted_background_command};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+
+/// Errors returned by [`LspClient`] operations.
+#[derive(Debug)]
+pub enum LspError {
+    Trust(TrustError),
+    Io(io::Error),
+    ChannelClosed,
+}
+
+impl fmt::Display for LspError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Trust(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "LSP I/O error: {e}"),
+            Self::ChannelClosed => write!(f, "LSP worker channel closed"),
+        }
+    }
+}
+
+impl std::error::Error for LspError {}
+
+impl From<TrustError> for LspError {
+    fn from(err: TrustError) -> Self {
+        Self::Trust(err)
+    }
+}
+
+impl From<io::Error> for LspError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Pluggable [`DreamComponent`] registering LSP commands in `dream-kernel`.
+#[derive(Debug, Default)]
+pub struct LspComponent;
+
+impl DreamComponent for LspComponent {
+    fn id(&self) -> &'static str {
+        "comp-lsp"
+    }
+
+    fn on_register(&mut self, ctx: &mut ComponentContext<'_>) {
+        ctx.register_command(CommandDescriptor {
+            command_id: "lsp.restart".to_owned(),
+            title: "LSP: Restart Language Server".to_owned(),
+        });
+        ctx.register_command(CommandDescriptor {
+            command_id: "lsp.diagnostics".to_owned(),
+            title: "LSP: Show Buffer Diagnostics".to_owned(),
+        });
+    }
+}
+
+/// Tracked open document state shared between the main thread and the LSP reader thread.
+#[derive(Clone)]
+struct TrackedDoc {
+    buffer_id: BufferId,
+    snapshot: KernelSnapshot,
+    diagnostics: Vec<DecorationItem>,
+    semantic_tokens: Vec<DecorationItem>,
+}
+
+/// Standard LSP semantic token legend types mapped to `DecorationKind::Custom("syntax.<type>")`.
+const DEFAULT_TOKEN_LEGEND: &[&str] = &[
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "event",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "modifier",
+    "comment",
+    "string",
+    "number",
+    "regexp",
+    "operator",
+];
+
+/// Background LSP client driving a language server over stdio (or any `Read`/`Write`
+/// transport for testing) and pushing diagnostics + semantic tokens into [`KernelInbox`].
+pub struct LspClient {
+    tx: mpsc::Sender<Value>,
+    next_id: AtomicU64,
+    docs: Arc<Mutex<HashMap<String, TrackedDoc>>>,
+    pending_semantic_reqs: Arc<Mutex<HashMap<u64, String>>>,
+    child: Option<Child>,
+    _writer_thread: Option<JoinHandle<()>>,
+    _reader_thread: Option<JoinHandle<()>>,
+}
+
+impl LspClient {
+    /// Spawns a language server subprocess gated strictly by an active [`TrustToken`].
+    ///
+    /// Returns [`LspError::Trust`] immediately if workspace trust was revoked.
+    pub fn spawn<S, I>(
+        token: &TrustToken,
+        program: impl AsRef<OsStr>,
+        args: I,
+        component_id: ComponentId,
+        inbox: KernelInbox,
+    ) -> Result<Self, LspError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut cmd = trusted_background_command(token, program)?;
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("failed to capture LSP stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("failed to capture LSP stdout"))?;
+
+        let mut client = Self::from_transport(BufReader::new(stdout), stdin, component_id, inbox);
+        client.child = Some(child);
+
+        // Kick off LSP initialize handshake using the token's bound workspace root
+        let root_uri = WorkspacePath::from_path(token.workspace_root())
+            .to_file_url()
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| "file:///".to_owned());
+        client.send_initialize(&root_uri)?;
+        Ok(client)
+    }
+
+    /// Creates an [`LspClient`] over any `BufRead` + `Write` transport (used by both
+    /// stdio subprocesses and deterministic in-memory integration tests).
+    pub fn from_transport<R, W>(
+        mut reader: R,
+        mut writer: W,
+        component_id: ComponentId,
+        inbox: KernelInbox,
+    ) -> Self
+    where
+        R: BufRead + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<Value>();
+        let docs: Arc<Mutex<HashMap<String, TrackedDoc>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_semantic_reqs: Arc<Mutex<HashMap<u64, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let writer_thread = thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if jsonrpc::write_message(&mut writer, &msg).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let docs_reader = Arc::clone(&docs);
+        let pending_reader = Arc::clone(&pending_semantic_reqs);
+        let reader_thread = thread::spawn(move || {
+            while let Ok(Some(msg)) = jsonrpc::read_message(&mut reader) {
+                handle_server_message(&msg, component_id, &inbox, &docs_reader, &pending_reader);
+            }
+        });
+
+        Self {
+            tx,
+            next_id: AtomicU64::new(1),
+            docs,
+            pending_semantic_reqs,
+            child: None,
+            _writer_thread: Some(writer_thread),
+            _reader_thread: Some(reader_thread),
+        }
+    }
+
+    /// Sends the LSP `initialize` request.
+    pub fn send_initialize(&self, root_uri: &str) -> Result<u64, LspError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "capabilities": {
+                    "textDocument": {
+                        "publishDiagnostics": {},
+                        "semanticTokens": {
+                            "requests": { "full": true },
+                            "tokenTypes": DEFAULT_TOKEN_LEGEND,
+                            "tokenModifiers": [],
+                            "formats": ["relative"]
+                        }
+                    }
+                }
+            }
+        });
+        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        Ok(id)
+    }
+
+    /// Notifies the language server of an opened buffer using its O(1) [`KernelSnapshot`].
+    pub fn did_open(
+        &self,
+        path: &Path,
+        language_id: &str,
+        buffer_id: BufferId,
+        snapshot: KernelSnapshot,
+    ) -> Result<String, LspError> {
+        let uri = WorkspacePath::from_path(path)
+            .to_file_url()
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("file://{}", path.display()));
+        let text = String::from_utf8_lossy(&snapshot.bytes).into_owned();
+        let version = snapshot.rev.0;
+
+        if let Ok(mut map) = self.docs.lock() {
+            map.insert(
+                uri.clone(),
+                TrackedDoc {
+                    buffer_id,
+                    snapshot,
+                    diagnostics: Vec::new(),
+                    semantic_tokens: Vec::new(),
+                },
+            );
+        }
+
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": version,
+                    "text": text,
+                }
+            }
+        });
+        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        Ok(uri)
+    }
+
+    /// Sends an incremental `textDocument/didChange` notification with UTF-16 range
+    /// coordinates and updates the tracked [`KernelSnapshot`] for future decorations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn did_change_incremental(
+        &self,
+        uri: &str,
+        start_line: u32,
+        start_utf16: u32,
+        end_line: u32,
+        end_utf16: u32,
+        inserted_text: &str,
+        new_snapshot: KernelSnapshot,
+    ) -> Result<(), LspError> {
+        let version = new_snapshot.rev.0;
+        if let Ok(mut map) = self.docs.lock()
+            && let Some(doc) = map.get_mut(uri)
+        {
+            doc.snapshot = new_snapshot;
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{
+                    "range": {
+                        "start": { "line": start_line, "character": start_utf16 },
+                        "end": { "line": end_line, "character": end_utf16 }
+                    },
+                    "text": inserted_text
+                }]
+            }
+        });
+        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        Ok(())
+    }
+
+    /// Requests `textDocument/semanticTokens/full` for `uri`.
+    pub fn request_semantic_tokens(&self, uri: &str) -> Result<u64, LspError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut pending) = self.pending_semantic_reqs.lock() {
+            pending.insert(id, uri.to_owned());
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/semanticTokens/full",
+            "params": { "textDocument": { "uri": uri } }
+        });
+        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        Ok(id)
+    }
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        if let Some(ref mut child) = self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn handle_server_message(
+    msg: &Value,
+    component_id: ComponentId,
+    inbox: &KernelInbox,
+    docs: &Mutex<HashMap<String, TrackedDoc>>,
+    pending_semantic_reqs: &Mutex<HashMap<u64, String>>,
+) {
+    // 1. Handle `textDocument/publishDiagnostics` notifications
+    if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+        && let Some(params) = msg.get("params")
+        && let Some(uri) = params.get("uri").and_then(Value::as_str)
+    {
+        let mut payload: Option<(BufferId, BufferRev, Vec<DecorationItem>)> = None;
+        if let Ok(mut map) = docs.lock()
+            && let Some(doc) = map.get_mut(uri)
+        {
+            let diags = parse_diagnostics(params, &doc.snapshot.bytes);
+            doc.diagnostics = diags;
+            let mut combined = doc.diagnostics.clone();
+            combined.extend(doc.semantic_tokens.iter().cloned());
+            payload = Some((doc.buffer_id, doc.snapshot.rev, combined));
+        }
+        if let Some((buffer_id, rev, items)) = payload {
+            let _ = inbox.send(InboxMessage::SetDecorations {
+                component_id,
+                buffer_id,
+                rev,
+                items,
+            });
+        }
+        return;
+    }
+
+    // 2. Handle `textDocument/semanticTokens/full` responses
+    if let Some(id) = msg.get("id").and_then(Value::as_u64)
+        && let Some(uri) = pending_semantic_reqs
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&id))
+        && let Some(data) = msg
+            .get("result")
+            .and_then(|r| r.get("data"))
+            .and_then(Value::as_array)
+    {
+        let mut payload: Option<(BufferId, BufferRev, Vec<DecorationItem>)> = None;
+        if let Ok(mut map) = docs.lock()
+            && let Some(doc) = map.get_mut(&uri)
+        {
+            doc.semantic_tokens = parse_semantic_tokens(data, &doc.snapshot.bytes);
+            let mut combined = doc.diagnostics.clone();
+            combined.extend(doc.semantic_tokens.iter().cloned());
+            payload = Some((doc.buffer_id, doc.snapshot.rev, combined));
+        }
+        if let Some((buffer_id, rev, items)) = payload {
+            let _ = inbox.send(InboxMessage::SetDecorations {
+                component_id,
+                buffer_id,
+                rev,
+                items,
+            });
+        }
+    }
+}
+
+fn parse_diagnostics(params: &Value, bytes: &[u8]) -> Vec<DecorationItem> {
+    let Some(arr) = params.get("diagnostics").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for d in arr {
+        let Some(range) = d.get("range") else {
+            continue;
+        };
+        let s_line = range["start"]["line"].as_u64().unwrap_or(0) as u32;
+        let s_char = range["start"]["character"].as_u64().unwrap_or(0) as u32;
+        let e_line = range["end"]["line"].as_u64().unwrap_or(s_line as u64) as u32;
+        let e_char = range["end"]["character"].as_u64().unwrap_or(s_char as u64) as u32;
+        let start = utf16::utf16_pos_to_byte(bytes, s_line, s_char);
+        let end = utf16::utf16_pos_to_byte(bytes, e_line, e_char).max(start);
+        let kind = match d.get("severity").and_then(Value::as_u64) {
+            Some(1) => DecorationKind::Error,
+            Some(2) => DecorationKind::Warning,
+            Some(3) => DecorationKind::Info,
+            _ => DecorationKind::Hint,
+        };
+        let message = d.get("message").and_then(Value::as_str).map(str::to_owned);
+        out.push(DecorationItem {
+            range: start..end,
+            kind,
+            message,
+        });
+    }
+    out
+}
+
+fn parse_semantic_tokens(data: &[Value], bytes: &[u8]) -> Vec<DecorationItem> {
+    let mut out = Vec::with_capacity(data.len() / 5);
+    let mut cur_line = 0u32;
+    let mut cur_start = 0u32;
+
+    for chunk in data.chunks_exact(5) {
+        let delta_line = chunk[0].as_u64().unwrap_or(0) as u32;
+        let delta_start = chunk[1].as_u64().unwrap_or(0) as u32;
+        let length = chunk[2].as_u64().unwrap_or(0) as u32;
+        let token_type_idx = chunk[3].as_u64().unwrap_or(0) as usize;
+
+        cur_line = cur_line.saturating_add(delta_line);
+        if delta_line == 0 {
+            cur_start = cur_start.saturating_add(delta_start);
+        } else {
+            cur_start = delta_start;
+        }
+
+        let start = utf16::utf16_pos_to_byte(bytes, cur_line, cur_start);
+        let end = utf16::utf16_pos_to_byte(bytes, cur_line, cur_start.saturating_add(length))
+            .max(start);
+        let name = DEFAULT_TOKEN_LEGEND
+            .get(token_type_idx)
+            .copied()
+            .unwrap_or("unknown");
+        out.push(DecorationItem {
+            range: start..end,
+            kind: DecorationKind::Custom(format!("syntax.{name}")),
+            message: None,
+        });
+    }
+    out
+}
