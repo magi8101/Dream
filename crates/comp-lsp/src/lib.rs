@@ -120,6 +120,7 @@ const DEFAULT_TOKEN_LEGEND: &[&str] = &[
 pub struct LspClient {
     tx: mpsc::Sender<Value>,
     next_id: AtomicU64,
+    init_req_id: Arc<AtomicU64>,
     docs: Arc<Mutex<HashMap<String, TrackedDoc>>>,
     pending_semantic_reqs: Arc<Mutex<HashMap<u64, String>>>,
     child: Option<Child>,
@@ -183,6 +184,10 @@ impl LspClient {
         W: Write + Send + 'static,
     {
         let (tx, rx) = mpsc::channel::<Value>();
+        let init_req_id = Arc::new(AtomicU64::new(0));
+        let token_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
+            DEFAULT_TOKEN_LEGEND.iter().map(|&s| s.to_owned()).collect(),
+        ));
         let docs: Arc<Mutex<HashMap<String, TrackedDoc>>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_semantic_reqs: Arc<Mutex<HashMap<u64, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -195,17 +200,39 @@ impl LspClient {
             }
         });
 
+        let tx_reader = tx.clone();
+        let init_id_reader = Arc::clone(&init_req_id);
+        let legend_reader = Arc::clone(&token_legend);
         let docs_reader = Arc::clone(&docs);
         let pending_reader = Arc::clone(&pending_semantic_reqs);
         let reader_thread = thread::spawn(move || {
-            while let Ok(Some(msg)) = jsonrpc::read_message(&mut reader) {
-                handle_server_message(&msg, component_id, &inbox, &docs_reader, &pending_reader);
+            loop {
+                match jsonrpc::read_frame(&mut reader) {
+                    Ok(jsonrpc::FrameRead::Message(msg)) => {
+                        handle_server_message(
+                            &msg,
+                            component_id,
+                            &inbox,
+                            &tx_reader,
+                            &init_id_reader,
+                            &legend_reader,
+                            &docs_reader,
+                            &pending_reader,
+                        );
+                    }
+                    Ok(jsonrpc::FrameRead::MalformedJson) => {
+                        // Skip malformed JSON body and keep reading subsequent valid frames
+                        continue;
+                    }
+                    Ok(jsonrpc::FrameRead::Eof) | Err(_) => break,
+                }
             }
         });
 
         Self {
             tx,
             next_id: AtomicU64::new(1),
+            init_req_id,
             docs,
             pending_semantic_reqs,
             child: None,
@@ -214,9 +241,11 @@ impl LspClient {
         }
     }
 
-    /// Sends the LSP `initialize` request.
+    /// Sends the LSP `initialize` request (the reader thread automatically sends
+    /// `initialized` and captures the server's semantic-token legend on response).
     pub fn send_initialize(&self, root_uri: &str) -> Result<u64, LspError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.init_req_id.store(id, Ordering::Release);
         let msg = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -321,6 +350,31 @@ impl LspClient {
         Ok(())
     }
 
+    /// Notifies the language server that `uri` was saved on disk.
+    pub fn did_save(&self, uri: &str) -> Result<(), LspError> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": { "textDocument": { "uri": uri } }
+        });
+        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        Ok(())
+    }
+
+    /// Notifies the language server that `uri` was closed and stops tracking it.
+    pub fn did_close(&self, uri: &str) -> Result<(), LspError> {
+        if let Ok(mut map) = self.docs.lock() {
+            map.remove(uri);
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": { "textDocument": { "uri": uri } }
+        });
+        self.tx.send(msg).map_err(|_| LspError::ChannelClosed)?;
+        Ok(())
+    }
+
     /// Requests `textDocument/semanticTokens/full` for `uri`.
     pub fn request_semantic_tokens(&self, uri: &str) -> Result<u64, LspError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -340,6 +394,18 @@ impl LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
+        let shutdown_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(json!({
+            "jsonrpc": "2.0",
+            "id": shutdown_id,
+            "method": "shutdown",
+            "params": null
+        }));
+        let _ = self.tx.send(json!({
+            "jsonrpc": "2.0",
+            "method": "exit",
+            "params": null
+        }));
         if let Some(ref mut child) = self.child {
             let _ = child.kill();
             let _ = child.wait();
@@ -347,22 +413,76 @@ impl Drop for LspClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_server_message(
     msg: &Value,
     component_id: ComponentId,
     inbox: &KernelInbox,
+    tx: &mpsc::Sender<Value>,
+    init_req_id: &AtomicU64,
+    token_legend: &Mutex<Vec<String>>,
     docs: &Mutex<HashMap<String, TrackedDoc>>,
     pending_semantic_reqs: &Mutex<HashMap<u64, String>>,
 ) {
-    // 1. Handle `textDocument/publishDiagnostics` notifications
+    // 0. Server -> client request (has both `id` and `method`, e.g. `workspace/configuration`):
+    // reply with `result: null` so real language servers (rust-analyzer, pyright) never stall.
+    if let (Some(id), Some(_method)) = (msg.get("id"), msg.get("method").and_then(Value::as_str)) {
+        let _ = tx.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": null
+        }));
+        return;
+    }
+
+    // 1. Handle `initialize` response: capture server's semantic token legend + send `initialized`
+    let expected_init = init_req_id.load(Ordering::Acquire);
+    if expected_init != 0
+        && msg.get("id").and_then(Value::as_u64) == Some(expected_init)
+        && msg.get("result").is_some()
+    {
+        if let Some(types) = msg
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("semanticTokensProvider"))
+            .and_then(|p| p.get("legend"))
+            .and_then(|l| l.get("tokenTypes"))
+            .and_then(Value::as_array)
+        {
+            let server_legend: Vec<String> = types
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !server_legend.is_empty()
+                && let Ok(mut guard) = token_legend.lock()
+            {
+                *guard = server_legend;
+            }
+        }
+        let _ = tx.send(json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        }));
+        return;
+    }
+
+    // 2. Handle `textDocument/publishDiagnostics` notifications (dropping stale versions)
     if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
         && let Some(params) = msg.get("params")
         && let Some(uri) = params.get("uri").and_then(Value::as_str)
     {
+        let diag_version = params.get("version").and_then(Value::as_u64);
         let mut payload: Option<(BufferId, BufferRev, Vec<DecorationItem>)> = None;
         if let Ok(mut map) = docs.lock()
             && let Some(doc) = map.get_mut(uri)
         {
+            if let Some(v) = diag_version
+                && v != doc.snapshot.rev.0
+            {
+                // Drop diagnostics tagged with an older document revision
+                return;
+            }
             let diags = parse_diagnostics(params, &doc.snapshot.bytes);
             doc.diagnostics = diags;
             let mut combined = doc.diagnostics.clone();
@@ -380,7 +500,7 @@ fn handle_server_message(
         return;
     }
 
-    // 2. Handle `textDocument/semanticTokens/full` responses
+    // 3. Handle `textDocument/semanticTokens/full` responses
     if let Some(id) = msg.get("id").and_then(Value::as_u64)
         && let Some(uri) = pending_semantic_reqs
             .lock()
@@ -391,11 +511,15 @@ fn handle_server_message(
             .and_then(|r| r.get("data"))
             .and_then(Value::as_array)
     {
+        let legend_snapshot: Vec<String> = token_legend
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| DEFAULT_TOKEN_LEGEND.iter().map(|&s| s.to_owned()).collect());
         let mut payload: Option<(BufferId, BufferRev, Vec<DecorationItem>)> = None;
         if let Ok(mut map) = docs.lock()
             && let Some(doc) = map.get_mut(&uri)
         {
-            doc.semantic_tokens = parse_semantic_tokens(data, &doc.snapshot.bytes);
+            doc.semantic_tokens = parse_semantic_tokens(data, &doc.snapshot.bytes, &legend_snapshot);
             let mut combined = doc.diagnostics.clone();
             combined.extend(doc.semantic_tokens.iter().cloned());
             payload = Some((doc.buffer_id, doc.snapshot.rev, combined));
@@ -442,7 +566,7 @@ fn parse_diagnostics(params: &Value, bytes: &[u8]) -> Vec<DecorationItem> {
     out
 }
 
-fn parse_semantic_tokens(data: &[Value], bytes: &[u8]) -> Vec<DecorationItem> {
+fn parse_semantic_tokens(data: &[Value], bytes: &[u8], legend: &[String]) -> Vec<DecorationItem> {
     let mut out = Vec::with_capacity(data.len() / 5);
     let mut cur_line = 0u32;
     let mut cur_start = 0u32;
@@ -463,9 +587,9 @@ fn parse_semantic_tokens(data: &[Value], bytes: &[u8]) -> Vec<DecorationItem> {
         let start = utf16::utf16_pos_to_byte(bytes, cur_line, cur_start);
         let end = utf16::utf16_pos_to_byte(bytes, cur_line, cur_start.saturating_add(length))
             .max(start);
-        let name = DEFAULT_TOKEN_LEGEND
+        let name = legend
             .get(token_type_idx)
-            .copied()
+            .map(String::as_str)
             .unwrap_or("unknown");
         out.push(DecorationItem {
             range: start..end,

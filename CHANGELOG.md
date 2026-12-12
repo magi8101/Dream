@@ -2,6 +2,13 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.2.1] - 2026-12-12
+
+### Fixed
+- **Recovery journal after `KeepInMemory` conflict:** Updating `disk_fingerprint` on a dirty buffer now forces full-snapshot fallback (`DRMRCV01`) and clears any stale delta journal until the next clean save, preventing wrong-base delta replay.
+- **Consistent 64 MiB UTF-8 editability:** `detect_charset_and_editability` now stream-validates UTF-8 up to 64 MiB, preventing `>2 MiB` files from dropping to `LargeFileReadOnly` on external disk reload or crash recovery.
+- **`comp-lsp` real-server lifecycle & resilience:** Captures the server's `semanticTokensProvider.legend.tokenTypes` and sends `initialized` on `initialize` response, replies `result: null` to server→client requests (`workspace/configuration`, etc.), sends `shutdown`/`exit` on drop, drops stale `publishDiagnostics` by `params.version`, survives malformed JSON frames with bounded 8 KiB header lines, and clamps mid-surrogate UTF-16 columns to the character start boundary.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

@@ -157,4 +157,128 @@ fn test_lsp_component_trust_gate_diagnostics_and_semantic_tokens_with_utf16_emoj
     k.unregister_component(comp_id).unwrap();
     assert!(k.decorations_for(buf_id).unwrap().is_empty());
     assert!(k.list_commands().is_empty());
+
+    // Mid-surrogate UTF-16 column clamps cleanly to char start (not EOL)
+    let emoji = "a🦀b";
+    assert_eq!(comp_lsp::utf16::utf16_pos_to_byte(emoji.as_bytes(), 0, 1), 1);
+    assert_eq!(comp_lsp::utf16::utf16_pos_to_byte(emoji.as_bytes(), 0, 2), 1);
+    assert_eq!(comp_lsp::utf16::utf16_pos_to_byte(emoji.as_bytes(), 0, 3), 5);
+}
+
+#[test]
+fn test_lsp_resilient_reader_and_stale_diagnostic_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("resilient.rs");
+    std::fs::write(&file, "let a = 1;\n").unwrap();
+
+    let mut k = Kernel::new();
+    let comp_id = k.register_component(LspComponent);
+    let buf_id = k.open_buffer(BufferSource::FilePath(file.clone())).unwrap();
+    // Bump buffer rev to 1 so version=0 diagnostics are stale
+    k.apply_edit(
+        buf_id,
+        EditOp::ReplaceBytes {
+            range: 0..0,
+            bytes: b" ".to_vec(),
+        },
+    )
+    .unwrap();
+    let snap = k.snapshot_buffer(buf_id).unwrap();
+    assert_eq!(snap.rev.0, 1);
+
+    let uri = dream_platform::WorkspacePath::from_path(&file)
+        .to_file_url()
+        .unwrap()
+        .to_string();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    k.set_waker(Arc::new(move || {
+        wakes_clone.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    // Build wire stream with:
+    // 1. Malformed JSON frame (must NOT kill reader thread)
+    // 2. Stale publishDiagnostics (version=0 != rev 1 -> must be dropped)
+    // 3. Valid publishDiagnostics (version=1 -> must be delivered!)
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"Content-Length: 9\r\n\r\n{bad json");
+    jsonrpc::write_message(
+        &mut wire,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "version": 0,
+                "diagnostics": [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                    "severity": 1,
+                    "message": "stale"
+                }]
+            }
+        }),
+    )
+    .unwrap();
+    jsonrpc::write_message(
+        &mut wire,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "version": 1,
+                "diagnostics": [{
+                    "range": { "start": { "line": 0, "character": 1 }, "end": { "line": 0, "character": 4 } },
+                    "severity": 2,
+                    "message": "fresh"
+                }]
+            }
+        }),
+    )
+    .unwrap();
+
+    let (wire_tx, wire_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    struct Pipe {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        cur: Cursor<Vec<u8>>,
+    }
+    impl std::io::Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.cur.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(c) => {
+                    self.cur = Cursor::new(c);
+                    self.cur.read(buf)
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+
+    let client = LspClient::from_transport(
+        BufReader::new(Pipe {
+            rx: wire_rx,
+            cur: Cursor::new(Vec::new()),
+        }),
+        std::io::sink(),
+        comp_id,
+        k.inbox(),
+    );
+    client.did_open(&file, "rust", buf_id, snap).unwrap();
+    wire_tx.send(wire).unwrap();
+    drop(wire_tx);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::Relaxed) < 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(k.pump_inbox(), 1);
+    let decs = k.decorations_for(buf_id).unwrap();
+    assert_eq!(decs.len(), 1);
+    assert_eq!(decs[0].message.as_deref(), Some("fresh"));
 }

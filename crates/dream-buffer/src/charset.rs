@@ -176,8 +176,14 @@ impl std::error::Error for BufferError {}
 /// passes strict lossless decode -> encode byte equality.
 #[must_use]
 pub fn detect_charset_and_editability(raw: &[u8]) -> (CharsetId, Editability) {
-    if raw.len() > TIER_A_MAX_BYTES {
+    if raw.len() > SOFT_HEAP_WARN_BYTES {
         return (CharsetId::RawBinary, Editability::LargeFileReadOnly);
+    }
+    if raw.len() > TIER_A_MAX_BYTES {
+        return match validate_utf8_and_line_ending_chunks([raw]) {
+            Some(_) => (CharsetId::Utf8, Editability::EditableText),
+            None => (CharsetId::RawBinary, Editability::InvalidBytesReadOnlyOrHex),
+        };
     }
 
     // Check UTF-8 BOM

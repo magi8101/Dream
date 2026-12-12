@@ -47,6 +47,14 @@ pub fn flush_incremental_journal(
         let _ = buf.take_pending_journal_edits();
         return write_snapshot(recovery_dir, doc_id, original_path, buf);
     };
+    if buf.journal_force_snapshot() {
+        // Base file on disk diverged (e.g. KeepInMemory conflict resolution): remove any
+        // stale delta journal and write a full checksummed snapshot instead.
+        let stale_jrn = recovery_dir.join(expected_journal_filename(doc_id));
+        let _ = clear_snapshot(&stale_jrn);
+        let _ = buf.take_pending_journal_edits();
+        return write_snapshot(recovery_dir, doc_id, original_path, buf);
+    }
 
     if let Ok(meta) = fs::symlink_metadata(recovery_dir)
         && meta.file_type().is_symlink()

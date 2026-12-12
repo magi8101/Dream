@@ -37,10 +37,13 @@ pub fn utf16_pos_to_byte(bytes: &[u8], target_line: u32, target_col_utf16: u32) 
 
     let mut utf16_units = 0u32;
     for (byte_rel, ch) in text.char_indices() {
-        if utf16_units >= target_col_utf16 {
+        let ch_units = ch.len_utf16() as u32;
+        if utf16_units >= target_col_utf16 || utf16_units.saturating_add(ch_units) > target_col_utf16
+        {
+            // Clamp mid-surrogate UTF-16 columns cleanly to the char start boundary
             return line_start + byte_rel;
         }
-        utf16_units = utf16_units.saturating_add(ch.len_utf16() as u32);
+        utf16_units = utf16_units.saturating_add(ch_units);
     }
     line_end
 }

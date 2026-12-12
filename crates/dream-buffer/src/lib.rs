@@ -150,6 +150,9 @@ pub struct EditBuffer {
     pending_journal_edits: Vec<ByteEdit>,
     /// True if an unrecorded raw edit or reload requires a full snapshot/journal reset.
     journal_needs_reset: bool,
+    /// True when the on-disk base diverged (e.g. `KeepInMemory` conflict resolution),
+    /// forcing full-snapshot fallback until the next clean save.
+    journal_force_snapshot: bool,
 }
 
 impl EditBuffer {
@@ -176,6 +179,7 @@ impl EditBuffer {
             disk_fingerprint: None,
             pending_journal_edits: Vec::new(),
             journal_needs_reset: true,
+            journal_force_snapshot: false,
         }
     }
 
@@ -242,6 +246,7 @@ impl EditBuffer {
                 disk_fingerprint: Some(DiskFingerprint { len, sha256 }),
                 pending_journal_edits: Vec::new(),
                 journal_needs_reset: true,
+                journal_force_snapshot: false,
             });
         }
         let raw = std::fs::read(path)?;
@@ -272,6 +277,7 @@ impl EditBuffer {
         self.disk_fingerprint = Some(DiskFingerprint::from_rope(&self.rope));
         self.pending_journal_edits.clear();
         self.journal_needs_reset = true;
+        self.journal_force_snapshot = false;
         Ok(())
     }
 
@@ -381,6 +387,14 @@ impl EditBuffer {
         self.disk_fingerprint = Some(DiskFingerprint::from_bytes(new_bytes));
         self.pending_journal_edits.clear();
         self.journal_needs_reset = true;
+        self.journal_force_snapshot = false;
+    }
+
+    /// Returns `true` when incremental journaling must fall back to a full snapshot
+    /// (e.g. after `KeepInMemory` conflict resolution changed the on-disk base).
+    #[must_use]
+    pub const fn journal_force_snapshot(&self) -> bool {
+        self.journal_force_snapshot
     }
 
     /// Drains unflushed byte-edit deltas for incremental crash-recovery journaling,
@@ -421,7 +435,15 @@ impl EditBuffer {
 
     /// Updates the expected on-disk fingerprint (e.g. after explicitly resolving a disk conflict
     /// with `KeepInMemory` so subsequent saves acknowledge the current disk state).
+    ///
+    /// If the buffer is dirty and its on-disk base changed, forces full-snapshot recovery
+    /// fallback until the next clean save so incremental deltas never replay against a mismatched base.
     pub fn set_disk_fingerprint(&mut self, fp: Option<DiskFingerprint>) {
+        if self.is_dirty() && self.disk_fingerprint != fp {
+            self.journal_force_snapshot = true;
+            self.journal_needs_reset = true;
+            self.pending_journal_edits.clear();
+        }
         self.disk_fingerprint = fp;
     }
 
@@ -1268,6 +1290,26 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(pending[0].bytes.starts_with(b"HEADER\nSECOND\n000000 "));
         assert_eq!(pending[0].bytes.len(), raw.len() + 14);
+
+        // KeepInMemory conflict path: on-disk file changes externally, set_disk_fingerprint
+        // acknowledges new disk state -> journal must fall back to full snapshot so recovery
+        // restores the exact in-memory buffer rather than replaying deltas onto the wrong base.
+        std::fs::write(&file, b"EXTERNAL LONGER CONTENT\n").unwrap();
+        buf.set_disk_fingerprint(Some(DiskFingerprint::from_path(&file).unwrap()));
+        let fallback_snap =
+            recovery::flush_incremental_journal(&rec_dir, "big4m", Some(&file), &mut buf).unwrap();
+        assert_eq!(
+            fallback_snap.extension().and_then(|e| e.to_str()),
+            Some("dream-recovery")
+        );
+        let pending2 = recovery::scan_pending_recoveries(&rec_dir).unwrap();
+        assert_eq!(pending2.len(), 1);
+        assert!(pending2[0].bytes.starts_with(b"HEADER\nSECOND\n000000 "));
+
+        // External reload of a 3 MiB UTF-8 buffer must stay EditableText (not drop to LargeFileReadOnly)
+        let three_mib = vec![b'a'; 3 * 1024 * 1024];
+        buf.reload_from_bytes_preserving_rev(&three_mib);
+        assert_eq!(buf.editability(), Editability::EditableText);
     }
 
     #[test]
