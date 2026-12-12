@@ -441,8 +441,19 @@ impl Kernel {
             (path, entry.last_disk_meta)
         };
         let cur_meta = crate::read_disk_meta(&path);
-        if cur_meta.is_some() && cur_meta == prev_meta {
-            return Ok(ExternalChangeOutcome::Unchanged);
+        if let (Some((cur_len, cur_mtime)), Some(prev)) = (cur_meta, prev_meta) {
+            if (cur_len, cur_mtime) == prev {
+                // Racy-mtime guard (Windows 15.6ms timer tick / FAT 2s tick):
+                // Only skip reading on matching (len, mtime) if the file is large (> 2 MiB)
+                // or its mtime is settled (>= 2s old), preventing same-length same-tick misses.
+                let is_large = cur_len > 2 * 1024 * 1024;
+                let is_settled = cur_mtime
+                    .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age >= std::time::Duration::from_secs(2));
+                if is_large || is_settled {
+                    return Ok(ExternalChangeOutcome::Unchanged);
+                }
+            }
         }
         let new_bytes = std::fs::read(&path)?;
         if let Ok(entry) = self.get_buffer_mut(id) {
