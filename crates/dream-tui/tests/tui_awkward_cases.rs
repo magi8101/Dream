@@ -118,6 +118,13 @@ fn test_tui_awkward_huge_10mib_file_viewport_render() {
     app.scroll_top = 150_000;
     let frame = render_to_string(&mut app, 80, 10);
     assert!(frame.contains("150001 2026-12-12 INFO dream log entry 00"));
+
+    // 10 MiB UTF-8 file is now directly editable (under 64 MiB streaming cutoff) + coalesced typing works
+    assert_eq!(info.editability, dream_kernel::Editability::EditableText);
+    assert!(app.can_coalesce_plain_char());
+    app.insert_coalesced_chars("COALESCED ");
+    let head = app.kernel.read_bytes(app.buffer_id, None, 0..16).unwrap();
+    assert!(head.starts_with(b"COALESCED "));
 }
 
 #[test]

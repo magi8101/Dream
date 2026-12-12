@@ -212,21 +212,69 @@ fn run_loop(
         }
 
         if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if app.handle_key(key) {
-                        break;
+            // Bounded input coalescing (Vim/Helix event batching + Emacs input-pending-p):
+            // drain immediately ready events (up to 128 events or 8 ms) before redrawing,
+            // and coalesce runs of plain editor characters into a single rope edit.
+            const MAX_BATCH_EVENTS: usize = 128;
+            let batch_start = Instant::now();
+            let mut batch_count = 0usize;
+            let mut pending_chars = String::new();
+            let mut should_quit = false;
+
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        let is_plain_char = matches!(key.code, crossterm::event::KeyCode::Char(_))
+                            && !key.modifiers.intersects(
+                                crossterm::event::KeyModifiers::CONTROL
+                                    | crossterm::event::KeyModifiers::ALT,
+                            );
+                        if is_plain_char && app.can_coalesce_plain_char() {
+                            if let crossterm::event::KeyCode::Char(ch) = key.code {
+                                pending_chars.push(ch);
+                                needs_redraw = true;
+                            }
+                        } else {
+                            if !pending_chars.is_empty() {
+                                app.insert_coalesced_chars(&pending_chars);
+                                pending_chars.clear();
+                            }
+                            if app.handle_key(key) {
+                                should_quit = true;
+                                break;
+                            }
+                            needs_redraw = true;
+                        }
                     }
-                    needs_redraw = true;
+                    Event::Paste(text) => {
+                        if !pending_chars.is_empty() {
+                            app.insert_coalesced_chars(&pending_chars);
+                            pending_chars.clear();
+                        }
+                        app.handle_paste(&text);
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    _ => {}
                 }
-                Event::Paste(text) => {
-                    app.handle_paste(&text);
-                    needs_redraw = true;
+
+                batch_count += 1;
+                if batch_count >= MAX_BATCH_EVENTS
+                    || batch_start.elapsed() >= Duration::from_millis(8)
+                    || !event::poll(Duration::ZERO)?
+                {
+                    break;
                 }
-                Event::Resize(_, _) => {
-                    needs_redraw = true;
-                }
-                _ => {}
+            }
+
+            if !pending_chars.is_empty() {
+                app.insert_coalesced_chars(&pending_chars);
+                pending_chars.clear();
+            }
+            if should_quit {
+                break;
             }
         }
 

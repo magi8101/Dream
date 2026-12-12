@@ -214,7 +214,7 @@ impl TuiApp {
             ),
             Editability::LargeFileReadOnly => (
                 ViewMode::Text,
-                "Large file (>2 MiB) — read-only viewport mode".to_owned(),
+                "Large file (>64 MiB) — read-only viewport mode".to_owned(),
             ),
             _ => (
                 ViewMode::Text,
@@ -291,11 +291,12 @@ impl TuiApp {
         Ok(outcome)
     }
 
-    /// Writes a checksummed crash-recovery snapshot for the active buffer immediately.
+    /// Flushes unflushed byte deltas to the incremental crash-recovery journal
+    /// (writing bytes instead of megabytes on large files).
     pub fn write_recovery_snapshot(&mut self) -> Result<PathBuf, KernelError> {
         let snap =
             self.kernel
-                .write_recovery_snapshot(self.buffer_id, &self.recovery_dir, &self.doc_id)?;
+                .flush_recovery_journal(self.buffer_id, &self.recovery_dir, &self.doc_id)?;
         self.last_recovery_path = Some(snap.clone());
         self.recovery_dirty = false;
         Ok(snap)
@@ -308,6 +309,29 @@ impl TuiApp {
         if self.recovery_dirty {
             let _ = self.write_recovery_snapshot();
         }
+    }
+
+    /// Returns `true` when plain printable keystrokes can be batched directly into
+    /// a single rope insertion (Editor text mode, no active prompt or help overlay).
+    #[must_use]
+    pub fn can_coalesce_plain_char(&self) -> bool {
+        !self.show_help
+            && self.prompt == PromptState::None
+            && self.focus == FocusPane::Editor
+            && self.view_mode == ViewMode::Text
+            && self
+                .buffer_info()
+                .is_ok_and(|i| i.editability == Editability::EditableText)
+    }
+
+    /// Inserts a coalesced run of plain printable characters as one atomic edit.
+    pub fn insert_coalesced_chars(&mut self, text: &str) {
+        if text.is_empty() || !self.can_coalesce_plain_char() {
+            return;
+        }
+        self.quit_armed = false;
+        self.pending_crlf_lf = false;
+        self.insert_bytes(text.as_bytes());
     }
 
     /// Handles a bracketed-paste payload as a single atomic edit (never interpreting

@@ -2,11 +2,105 @@ use encoding_rs::{EUC_JP, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Default Tier A editable file-size cutoff (2 MiB, tunable via Spike 0.1).
+/// Default Tier A full-charset-detection file-size cutoff (2 MiB).
 pub const TIER_A_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Soft warning threshold for loading files into heap memory (64 MiB).
+/// Soft warning threshold and streaming UTF-8 editable cutoff (64 MiB).
+///
+/// Files between [`TIER_A_MAX_BYTES`] and `SOFT_HEAP_WARN_BYTES` stream directly
+/// into 4 KiB `ByteRope` leaves without allocating a contiguous buffer; valid
+/// NUL-free UTF-8 files open directly as [`Editability::EditableText`].
 pub const SOFT_HEAP_WARN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Streaming UTF-8 + NUL + line-ending validator over arbitrary byte chunks (zero
+/// full-file allocation). Returns `Some(LineEnding)` if all chunks form valid
+/// NUL-free UTF-8, or `None` if binary/invalid UTF-8 is encountered.
+pub fn validate_utf8_and_line_ending_chunks<'a, I>(chunks: I) -> Option<LineEnding>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+    let mut prev_cr = false;
+    let mut saw_lf = false;
+    let mut saw_crlf = false;
+
+    for chunk in chunks {
+        if chunk.contains(&0) {
+            return None;
+        }
+        // Scan line endings across chunk boundaries
+        for &b in chunk {
+            if b == b'\n' {
+                if prev_cr {
+                    saw_crlf = true;
+                } else {
+                    saw_lf = true;
+                }
+                prev_cr = false;
+            } else {
+                prev_cr = b == b'\r';
+            }
+        }
+
+        // Incremental UTF-8 validation with up to 3-byte carry across 4 KiB leaf boundaries
+        let mut slice = chunk;
+        if carry_len > 0 {
+            let need = (4 - carry_len).min(slice.len());
+            carry[carry_len..carry_len + need].copy_from_slice(&slice[..need]);
+            let combined = &carry[..carry_len + need];
+            match std::str::from_utf8(combined) {
+                Ok(_) => {
+                    slice = &slice[need..];
+                    carry_len = 0;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let consumed_from_slice = valid.saturating_sub(carry_len);
+                        if valid < carry_len {
+                            return None;
+                        }
+                        slice = &slice[consumed_from_slice..];
+                        carry_len = 0;
+                    } else if e.error_len().is_none() {
+                        // Incomplete multi-byte sequence still fits in carry
+                        carry_len += need;
+                        continue;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        match std::str::from_utf8(slice) {
+            Ok(_) => {}
+            Err(e) => {
+                if e.error_len().is_some() {
+                    return None;
+                }
+                let rem = &slice[e.valid_up_to()..];
+                if rem.len() > 3 {
+                    return None;
+                }
+                carry[..rem.len()].copy_from_slice(rem);
+                carry_len = rem.len();
+            }
+        }
+    }
+
+    if carry_len != 0 {
+        return None;
+    }
+
+    let eol = match (saw_lf, saw_crlf) {
+        (true, true) => LineEnding::Mixed,
+        (false, true) => LineEnding::CrLf,
+        _ => LineEnding::Lf,
+    };
+    Some(eol)
+}
 
 /// Detected or selected character encoding for a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

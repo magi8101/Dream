@@ -17,6 +17,7 @@ pub mod rope;
 pub use charset::{
     BufferError, CharsetId, Editability, LineEnding, SOFT_HEAP_WARN_BYTES, TIER_A_MAX_BYTES,
     decode_bytes_lossless, detect_charset_and_editability, detect_line_ending, encode_str_lossless,
+    validate_utf8_and_line_ending_chunks,
 };
 pub use history::{BufferRev, ByteEdit, CaretSnapshot, History};
 pub use line_index::LineIndex;
@@ -145,6 +146,10 @@ pub struct EditBuffer {
     history: History,
     rev: BufferRev,
     disk_fingerprint: Option<DiskFingerprint>,
+    /// Unflushed byte-edit deltas awaiting incremental crash-recovery journal append.
+    pending_journal_edits: Vec<ByteEdit>,
+    /// True if an unrecorded raw edit or reload requires a full snapshot/journal reset.
+    journal_needs_reset: bool,
 }
 
 impl EditBuffer {
@@ -169,6 +174,8 @@ impl EditBuffer {
             history: History::new(),
             rev: BufferRev(0),
             disk_fingerprint: None,
+            pending_journal_edits: Vec::new(),
+            journal_needs_reset: true,
         }
     }
 
@@ -205,15 +212,36 @@ impl EditBuffer {
             let file = std::fs::File::open(path)?;
             let reader = io::BufReader::with_capacity(64 * 1024, file);
             let (rope, len, sha256) = ByteRope::from_reader(reader)?;
+            // Files up to SOFT_HEAP_WARN_BYTES (64 MiB) stream-validate UTF-8 with
+            // zero full-file allocation so large UTF-8 text files are directly editable
+            // in O(log N) backed by incremental crash-recovery journaling.
+            let (charset, line_ending, editability) = if (len as usize) <= SOFT_HEAP_WARN_BYTES {
+                match validate_utf8_and_line_ending_chunks(rope.chunks()) {
+                    Some(eol) => (CharsetId::Utf8, eol, Editability::EditableText),
+                    None => (
+                        CharsetId::RawBinary,
+                        LineEnding::Lf,
+                        Editability::InvalidBytesReadOnlyOrHex,
+                    ),
+                }
+            } else {
+                (
+                    CharsetId::RawBinary,
+                    LineEnding::Lf,
+                    Editability::LargeFileReadOnly,
+                )
+            };
             return Ok(Self {
                 rope,
-                charset: CharsetId::RawBinary,
-                line_ending: LineEnding::Lf,
-                editability: Editability::LargeFileReadOnly,
+                charset,
+                line_ending,
+                editability,
                 marks: MarkStore::default(),
                 history: History::new(),
                 rev: BufferRev(0),
                 disk_fingerprint: Some(DiskFingerprint { len, sha256 }),
+                pending_journal_edits: Vec::new(),
+                journal_needs_reset: true,
             });
         }
         let raw = std::fs::read(path)?;
@@ -242,6 +270,8 @@ impl EditBuffer {
         })?;
         self.history.mark_saved();
         self.disk_fingerprint = Some(DiskFingerprint::from_rope(&self.rope));
+        self.pending_journal_edits.clear();
+        self.journal_needs_reset = true;
         Ok(())
     }
 
@@ -349,6 +379,17 @@ impl EditBuffer {
         self.history.clear();
         self.rev = self.rev.next();
         self.disk_fingerprint = Some(DiskFingerprint::from_bytes(new_bytes));
+        self.pending_journal_edits.clear();
+        self.journal_needs_reset = true;
+    }
+
+    /// Drains unflushed byte-edit deltas for incremental crash-recovery journaling,
+    /// returning `(needs_header_reset, deltas)`.
+    pub fn take_pending_journal_edits(&mut self) -> (bool, Vec<ByteEdit>) {
+        let reset = self.journal_needs_reset;
+        self.journal_needs_reset = false;
+        let edits = std::mem::take(&mut self.pending_journal_edits);
+        (reset, edits)
     }
 
     /// Explicitly upgrades a `LargeFileReadOnly` buffer into `EditableText`
@@ -448,11 +489,13 @@ impl EditBuffer {
         self.marks.apply_edit(start..end, inserted.len());
         self.rev = self.rev.next();
 
-        ByteEdit {
+        let edit = ByteEdit {
             deleted_range: start..end,
             deleted_bytes,
             inserted_bytes: inserted.to_vec(),
-        }
+        };
+        self.pending_journal_edits.push(edit.clone());
+        edit
     }
 
     /// Applies an unrecorded raw-byte replacement.
@@ -1168,6 +1211,63 @@ mod tests {
         assert_eq!(buf.rev(), r0);
         assert!(!buf.is_dirty());
         assert!(buf.undo().is_none());
+    }
+
+    #[test]
+    fn test_streaming_4mib_editable_and_incremental_journal_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big4m.txt");
+        let rec_dir = dir.path().join("rec");
+
+        // 4 MiB UTF-8 file (above the old 2 MiB limit, below the 64 MiB streaming cutoff)
+        let mut raw = Vec::with_capacity(4 * 1024 * 1024 + 64);
+        for i in 0..65_536u32 {
+            raw.extend_from_slice(format!("{i:06} hello dream streaming rope line 0123456789abcdef\n").as_bytes());
+        }
+        std::fs::write(&file, &raw).unwrap();
+
+        let mut buf = EditBuffer::load_path(&file).unwrap();
+        assert_eq!(buf.editability(), Editability::EditableText);
+        assert_eq!(buf.charset(), CharsetId::Utf8);
+
+        // Apply two edits separated by two incremental journal flushes
+        buf.commit_transaction(
+            0..0,
+            b"HEADER\n",
+            CaretSnapshot::default(),
+            CaretSnapshot::default(),
+        )
+        .unwrap();
+        let jrn_path = recovery::flush_incremental_journal(&rec_dir, "big4m", Some(&file), &mut buf)
+            .unwrap();
+        buf.commit_transaction(
+            7..7,
+            b"SECOND\n",
+            CaretSnapshot::default(),
+            CaretSnapshot::default(),
+        )
+        .unwrap();
+        recovery::flush_incremental_journal(&rec_dir, "big4m", Some(&file), &mut buf).unwrap();
+
+        // Journal must be tiny (bytes, not megabytes!)
+        let jrn_size = std::fs::metadata(&jrn_path).unwrap().len();
+        assert!(
+            jrn_size < 4096,
+            "incremental journal should be < 4 KiB for 2 small edits on a 4 MiB file, got {jrn_size}"
+        );
+
+        // Simulate a partial crash tail appended to the journal
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&jrn_path).unwrap();
+            f.write_all(&[0xFF, 0x00, 0x00, 0x00, 1, 2, 3]).unwrap();
+        }
+
+        // Scan and replay must recover both committed flushes cleanly
+        let pending = recovery::scan_pending_recoveries(&rec_dir).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].bytes.starts_with(b"HEADER\nSECOND\n000000 "));
+        assert_eq!(pending[0].bytes.len(), raw.len() + 14);
     }
 
     #[test]

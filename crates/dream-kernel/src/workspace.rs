@@ -595,7 +595,7 @@ impl Kernel {
         self.apply_disk_change(id, &new_bytes)
     }
 
-    /// Atomically writes a checksummed crash-recovery snapshot for `id` in `recovery_dir`.
+    /// Atomically writes a full checksummed crash-recovery snapshot for `id` in `recovery_dir`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_recovery_snapshot(
         &self,
@@ -609,6 +609,27 @@ impl Kernel {
             doc_id,
             entry.path.as_deref(),
             &entry.buffer,
+        )?;
+        Ok(snap)
+    }
+
+    /// Appends only unflushed byte deltas for `id` to an incremental checksummed
+    /// crash-recovery journal (`DRMJRN01`), falling back to a full snapshot for
+    /// untitled buffers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn flush_recovery_journal(
+        &mut self,
+        id: BufferId,
+        recovery_dir: &Path,
+        doc_id: &str,
+    ) -> Result<PathBuf, KernelError> {
+        let entry = self.get_buffer_mut(id)?;
+        let path = entry.path.clone();
+        let snap = dream_buffer::recovery::flush_incremental_journal(
+            recovery_dir,
+            doc_id,
+            path.as_deref(),
+            &mut entry.buffer,
         )?;
         Ok(snap)
     }
