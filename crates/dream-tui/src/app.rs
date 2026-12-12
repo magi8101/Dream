@@ -885,18 +885,34 @@ impl TuiApp {
                     || (key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('j'));
                 if is_submit {
-                    self.prompt = PromptState::None;
+                    // Stay in Find mode on Enter so repeated Enter steps matches instead
+                    // of leaking newlines into the document (Esc exits Find mode cleanly).
                     if !input.is_empty() {
+                        let start = if self.last_search == input
+                            && self
+                                .kernel
+                                .read_bytes(
+                                    self.buffer_id,
+                                    None,
+                                    self.cursor_byte
+                                        ..self.cursor_byte.saturating_add(input.len()),
+                                )
+                                .is_ok_and(|b| b == input.as_bytes())
+                        {
+                            self.cursor_byte.saturating_add(1)
+                        } else {
+                            self.cursor_byte
+                        };
                         self.last_search = input.clone();
-                        // Start from current cursor so matches at cursor are found
-                        self.find_from(&input, self.cursor_byte);
+                        self.find_from(&input, start);
                     }
+                    self.prompt = PromptState::Find { input };
                     return Some(false);
                 }
                 match key.code {
                     KeyCode::Esc => {
                         self.prompt = PromptState::None;
-                        self.status_message = "Search cancelled".to_owned();
+                        self.status_message = "Search closed".to_owned();
                     }
                     KeyCode::Backspace => {
                         input.pop();

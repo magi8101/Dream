@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to **Dream** are documented in this file.
+
+## [0.1.6] - 2026-12-12
+
+### Fixed
+- **TUI Find mode:** Pressing `Enter` inside `Ctrl+F` Find now stays in Find mode and steps through matches instead of exiting and inserting newlines into the buffer (`Esc` closes Find cleanly).
+- **Kernel workspace-edit rollback:** `apply_workspace_edit` now snapshots and restores buffer decorations verbatim on rollback, preserving overlapping and fully swallowed decoration spans with 100% fidelity.
+- **Cross-platform builds:** Silenced a Windows-only unused-variable test warning and gated `dream-buffer`'s `dream-platform` / `serde_json` dependencies to non-`wasm32` targets.
+
+## [0.1.5] - 2026-12-12
+
+### Security & Hardening
+- **Recovery snapshot hardening:** Enforced owner-only (`0600`) snapshot permissions on Unix, verified `rec-<sha256(doc_id)>.dream-recovery` filenames, strictly bound recovery matching to canonical `original_path` (closing cross-path redirect attacks), displayed `original_path` in the recovery banner, and switched the 128 MiB aggregate scan cap to `continue` so large files cannot starve genuine snapshots.
+- **Parent-directory TOCTOU guard:** Recorded each opened buffer's canonical parent directory and refused `Ctrl+S` if the parent directory changed or became a symlink.
+- **Symlink visibility (`dired`-style):** `Kernel::list_directory` classifies all symlinks (including symlinks-to-directories) as `FsEntryKind::Symlink` (`@` marker in Explorer), and opening a symlink resolving outside the workspace notes `(outside workspace)`.
+- **Clean `Ctrl+S` no-op & eager `TrustAuthority`:** `Ctrl+S` on an unmodified buffer is a zero-I/O no-op (`"No changes need to be saved"`), and `Kernel::new()` claims `TrustAuthority` eagerly at startup.
+
+## [0.1.4] - 2026-12-12
+
+### Added & Fixed
+- **Epoch-stamped `TrustToken` revocation:** Replaced boolean trust flags with monotonic `AtomicU64` trust epochs so revoking and re-trusting a workspace never resurrects previously minted tokens.
+- **Symlink truename open:** Opening a symlink resolves to its canonical target (Emacs `find-file-visit-truename` behavior) so legitimate symlinked files save cleanly while keeping write-time symlink swap refusal intact.
+- **Stateful split-delivery CRLF coalescing:** Coalesces `\r` + `\n` across separate PTY read batches into a single newline.
+- **Decoration rollback/reload & `file_id` refresh:** Cleared stale decorations on disk reload and refreshed Unix `(dev, ino)` file identity on rename/reload.
+
+## [0.1.3] - 2026-12-12
+
+### Added & Fixed
+- **Streaming pre-save fingerprint:** Replaced full-file `fs::read` with 64 KiB streaming `DiskFingerprint::from_path`, cutting 100 MB save peak RSS from ~206 MB back to ~101.5 MB.
+- **Emacs-grade buffer & kernel invariants:** Strict range validation (`BufferError::InvalidRange`), O(replacement) zero-flatten no-op edits, decoration tracking across edits/undo/redo, hardlink alias detection (`open_aliases` + `(dev, ino)` save conflict flagging), cross-component hijack protection, panic-safe component lifecycle (`catch_unwind` rollback), and `KernelInbox` sender/request validation.
+- **TUI hardening:** Workspace-confined Save-As + TOCTOU symlink refusal, honest `(64+ items)` / `(1000+ items)` recursive delete counts, `SIGQUIT` terminal restore + recovery flush, and Windows racy-mtime guard in `check_disk_change`.
+
+## [0.1.2] - 2026-12-12
+
+### Added & Fixed
+- **Core safety:** Enforced `Editability::EditableText` in `commit_transaction`, prevented `replace_raw_bytes` + `undo` corruption, added 128 MiB recovery scan cap and symlinked recovery-dir rejection, and added same-path sibling `DiskConflict` detection.
+- **TUI polish:** Added Unix `SIGTERM`/`SIGINT`/`SIGHUP` clean terminal restore, canonicalized Explorer symlink confinement, `Ctrl+J` newline support, UTF-8 BOM cursor floor, Explorer rename/delete open-buffer path sync, and true 2-second post-edit recovery debounce.
+- Added Dream logo to `assets/` and `README.md`.
+
+## [0.1.1] - 2026-12-11
+
+### Added & Fixed
+- **Zero-copy streaming search:** Added `ByteRope::find_bytes` (~6× faster than Vim at 100 MB with ~0 MB retained RSS).
+- **Zero-CVE pure-Rust dependency tree:** Upgraded `ratatui 0.30.2` / `lru 0.18.5` (0 OSV advisories, 0 `cc` build dependencies, `#![forbid(unsafe_code)]`).
+- **TUI security & usability:** Added terminal escape-sequence sanitization, strict Ctrl/Alt modifier guards, bracketed paste atomicity, `/dev/zero`/FIFO rejection + 256 MiB cap, and signed cross-platform release binaries (Sigstore/SLSA provenance).
+
+## [0.1.0] - 2026-12-11
+
+### Added
+- Initial release of Dream's 4-crate pure-Rust workspace:
+  - `dream-platform`: Cross-OS paths/URIs, atomic chunked writes, shared positional reads, `TrustAuthority`/`TrustToken`, and `wasm32` `PlatformFs`.
+  - `dream-buffer`: 4 KiB-paged Copy-on-Write B-tree (`ByteRope`), O(1) snapshots, O(log N) edits & UTF-8/UTF-16 line indexing, lossless `LF`/`CRLF`/`Mixed` patching, undo/redo tree, and checksummed crash-recovery snapshots.
+  - `dream-kernel`: In-process FFI-ready editor microkernel (`core`, `workspace`, `extensibility` features) with generational handles, multi-workspace trust, atomic cross-file edits, `KernelInbox`, decorations, and `ServiceRegistry`.
+  - `dream-tui`: Cross-platform terminal editor (`ratatui` + `crossterm`) with Folder Explorer, Text/Hex views, QEmacs-style bindings, Help overlay, external disk-change conflict prompts, and crash-recovery prompts.

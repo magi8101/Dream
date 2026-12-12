@@ -377,15 +377,21 @@ fn test_tui_help_panel_find_goto_kill_yank_and_save_as() {
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.cursor_line_col(), (2, 0));
 
-    // Ctrl+F -> Find "one" -> wraps to line 1, then F3 jumps to line 3
+    // Ctrl+F -> Find "one" -> Enter stays in Find mode and steps matches without editing; Esc closes
     app.handle_key(ctrl('f'));
     for ch in "one".chars() {
         app.handle_key(key(KeyCode::Char(ch)));
     }
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.cursor_line_col().0, 2); // "gamma one"
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.cursor_line_col().0, 0); // wrapped to "alpha one" on repeated Enter
+    assert!(!app.buffer_info().unwrap().is_dirty, "repeated Find Enter must not edit buffer");
+    app.handle_key(key(KeyCode::Esc));
     app.handle_key(key(KeyCode::F(3)));
-    assert_eq!(app.cursor_line_col().0, 0); // wrapped to "alpha one"
+    assert_eq!(app.cursor_line_col().0, 2); // F3 jumps back to "gamma one"
+    app.handle_key(key(KeyCode::F(3)));
+    assert_eq!(app.cursor_line_col().0, 0); // wrapped back to "alpha one"
 
     // Ctrl+A, Ctrl+K (kill line), Ctrl+U (yank back)
     app.handle_key(ctrl('a'));

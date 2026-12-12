@@ -204,6 +204,20 @@ impl Kernel {
         let mut receipts = Vec::with_capacity(edits.len());
         let mut applied: Vec<(BufferId, u64)> = Vec::with_capacity(edits.len());
 
+        // Snapshot pre-batch decorations for every touched buffer so rollback restores
+        // overlapping or swallowed decorations with 100% fidelity.
+        #[cfg(feature = "extensibility")]
+        let mut saved_decorations: std::collections::HashMap<
+            BufferId,
+            Option<std::collections::HashMap<crate::handles::ComponentId, Vec<crate::DecorationItem>>>,
+        > = std::collections::HashMap::new();
+        #[cfg(feature = "extensibility")]
+        for &(id, _) in &edits {
+            saved_decorations
+                .entry(id)
+                .or_insert_with(|| self.decorations.snapshot_buffer(id));
+        }
+
         for (id, op) in edits {
             let state_before = self.get_buffer(id)?.buffer.current_state_id();
             match self.apply_edit(id, op) {
@@ -216,25 +230,16 @@ impl Kernel {
                 }
                 Err(err) => {
                     // Roll back only actually-mutated buffers in reverse without arming redo
-                    // and unwind decoration adjustments atomically with the buffer.
+                    // and restore pre-batch decorations verbatim.
                     for (prev_id, _) in applied.into_iter().rev() {
-                        let rolled_back = if let Ok(entry) = self.get_buffer_mut(prev_id) {
-                            let res = entry.buffer.rollback_last_transaction_with_edit();
+                        if let Ok(entry) = self.get_buffer_mut(prev_id) {
+                            let _ = entry.buffer.rollback_last_transaction_with_edit();
                             entry.invalidate_snapshot_cache();
-                            res
-                        } else {
-                            None
-                        };
-                        #[cfg(feature = "extensibility")]
-                        if let Some(applied_inv) = rolled_back {
-                            self.decorations.adjust_for_edit(
-                                prev_id,
-                                applied_inv.deleted_range,
-                                applied_inv.inserted_bytes.len(),
-                            );
                         }
-                        #[cfg(not(feature = "extensibility"))]
-                        let _ = rolled_back;
+                    }
+                    #[cfg(feature = "extensibility")]
+                    for (buf_id, snap) in saved_decorations {
+                        self.decorations.restore_buffer(buf_id, snap);
                     }
                     return Err(err);
                 }

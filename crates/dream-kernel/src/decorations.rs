@@ -68,6 +68,28 @@ impl DecorationStore {
         self.by_buffer.remove(&buffer);
     }
 
+    pub(crate) fn snapshot_buffer(
+        &self,
+        buffer: BufferId,
+    ) -> Option<HashMap<ComponentId, Vec<DecorationItem>>> {
+        self.by_buffer.get(&buffer).cloned()
+    }
+
+    pub(crate) fn restore_buffer(
+        &mut self,
+        buffer: BufferId,
+        saved: Option<HashMap<ComponentId, Vec<DecorationItem>>>,
+    ) {
+        match saved {
+            Some(map) => {
+                self.by_buffer.insert(buffer, map);
+            }
+            None => {
+                self.by_buffer.remove(&buffer);
+            }
+        }
+    }
+
     /// Shifts/trims all decorations on `buffer` when bytes in `deleted_range` are
     /// replaced with `inserted_len` bytes (Emacs-style overlay tracking).
     ///

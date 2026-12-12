@@ -117,7 +117,7 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 }
             }
             PromptState::Find { input } => format!(
-                " FIND: {}_ (Enter to search, Esc to cancel) ",
+                " FIND: {}_ (Enter next match, Esc done) ",
                 sanitize_for_terminal(input)
             ),
             PromptState::GotoLine { input } => format!(

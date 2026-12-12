@@ -215,19 +215,26 @@ fn test_trust_token_revocation_and_hardlink_alias_detection() {
             comp,
             a,
             rev_a,
-            vec![dream_kernel::DecorationItem {
-                range: 6..11,
-                kind: dream_kernel::DecorationKind::Warning,
-                message: Some("world".to_owned()),
-            }],
+            vec![
+                dream_kernel::DecorationItem {
+                    range: 0..11,
+                    kind: dream_kernel::DecorationKind::Info,
+                    message: Some("overlap".to_owned()),
+                },
+                dream_kernel::DecorationItem {
+                    range: 6..11,
+                    kind: dream_kernel::DecorationKind::Warning,
+                    message: Some("swallowed".to_owned()),
+                },
+            ],
         )
         .unwrap();
         let fail = k.apply_workspace_edit(vec![
             (
                 a,
                 EditOp::ReplaceBytes {
-                    range: 0..0,
-                    bytes: b">>> ".to_vec(),
+                    range: 0..11,
+                    bytes: b"HI".to_vec(),
                 },
             ),
             (
@@ -239,8 +246,11 @@ fn test_trust_token_revocation_and_hardlink_alias_detection() {
             ),
         ]);
         assert!(matches!(fail, Err(KernelError::NotEditableText)));
-        // Decoration must be rolled back to 6..11, not drifted to 10..15
-        assert_eq!(k.decorations_for(a).unwrap()[0].range, 6..11);
+        // Both overlapping (0..11) and fully swallowed (6..11) decorations must restore verbatim
+        let decs = k.decorations_for(a).unwrap();
+        assert_eq!(decs.len(), 2);
+        assert_eq!(decs[0].range, 0..11);
+        assert_eq!(decs[1].range, 6..11);
         // Clean disk reload shrinking buffer must clear stale OOB decorations
         assert_eq!(
             k.apply_disk_change(a, b"hi").unwrap(),
