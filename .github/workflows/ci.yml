@@ -30,9 +30,15 @@ jobs:
             exit 1
           fi
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: |
+          cargo test -p dream-kernel --no-default-features --features core
+          cargo test -p dream-kernel --no-default-features --features core,workspace
+          cargo test --workspace --all-features
       - name: Check wasm32-unknown-unknown for core crates
-        run: cargo check --target wasm32-unknown-unknown -p dream-platform -p dream-buffer
+        run: |
+          cargo check --target wasm32-unknown-unknown -p dream-platform -p dream-buffer
+          cargo check --target wasm32-unknown-unknown -p dream-kernel --no-default-features --features core
+          cargo check --target wasm32-unknown-unknown -p dream-kernel --all-features
 
   deny:
     name: License & Dependency Policy

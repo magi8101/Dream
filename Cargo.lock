@@ -179,6 +179,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dream-kernel"
+version = "0.1.0"
+dependencies = [
+ "dream-buffer",
+ "dream-platform",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "dream-platform"
 version = "0.1.0"
 dependencies = [

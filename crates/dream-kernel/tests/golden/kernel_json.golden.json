@@ -1,0 +1,28 @@
+{
+  "edit_op": {
+    "ReplaceBytes": {
+      "bytes": [
+        104,
+        101,
+        108,
+        108,
+        111
+      ],
+      "range": {
+        "end": 5,
+        "start": 0
+      }
+    }
+  },
+  "error": {
+    "StaleRevision": {
+      "actual": 2,
+      "expected": 1
+    }
+  },
+  "error_code": "StaleRevision",
+  "position": {
+    "col": 12,
+    "line": 3
+  }
+}
