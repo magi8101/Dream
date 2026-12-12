@@ -100,7 +100,7 @@ fn test_kernel_serializable_types_match_json_golden() {
         "position": TextPosition { line: 3, col: 12 },
     });
     let actual = serde_json::to_string_pretty(&payload).unwrap() + "\n";
-    let golden = include_str!("golden/kernel_json.golden.json");
+    let golden = include_str!("golden/kernel_json.golden.json").replace("\r\n", "\n");
     assert_eq!(actual, golden);
 }
 
