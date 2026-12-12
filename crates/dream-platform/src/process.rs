@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
@@ -30,19 +30,24 @@ impl std::error::Error for TrustError {}
 #[derive(Debug)]
 pub struct TrustAuthority(());
 
-/// Unforgeable, revocable token proving a specific workspace has been explicitly
-/// trusted by the user.
+/// Unforgeable, epoch-stamped revocable token proving a specific workspace was
+/// explicitly trusted by the user during `token_epoch`.
+///
+/// Revoking trust resets the workspace epoch to `0`; re-trusting mints a new
+/// epoch, so previously revoked tokens stay permanently dead.
 #[derive(Debug)]
 pub struct TrustToken {
     workspace_root: PathBuf,
-    active: Arc<AtomicBool>,
+    current_epoch: Arc<AtomicU64>,
+    token_epoch: u64,
 }
 
 impl TrustToken {
-    /// Returns `true` while the bound workspace remains trusted.
+    /// Returns `true` iff the bound workspace is still in the exact trust epoch
+    /// during which this token was minted.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.token_epoch != 0 && self.current_epoch.load(Ordering::Acquire) == self.token_epoch
     }
 
     /// Returns the workspace root directory bound to this token.
@@ -69,12 +74,18 @@ impl TrustAuthority {
         }
     }
 
-    /// Mints a revocable [`TrustToken`] bound to `workspace_root` and its live trust flag.
+    /// Mints a revocable [`TrustToken`] bound to `workspace_root` and `token_epoch`.
     #[must_use]
-    pub fn mint(&self, workspace_root: PathBuf, active: Arc<AtomicBool>) -> TrustToken {
+    pub fn mint(
+        &self,
+        workspace_root: PathBuf,
+        current_epoch: Arc<AtomicU64>,
+        token_epoch: u64,
+    ) -> TrustToken {
         TrustToken {
             workspace_root,
-            active,
+            current_epoch,
+            token_epoch,
         }
     }
 }

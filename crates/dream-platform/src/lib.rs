@@ -137,17 +137,23 @@ mod tests {
     #[test]
     fn test_trust_authority_take_once() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         let auth = TrustAuthority::take_once().expect("first claim succeeds");
         assert!(TrustAuthority::take_once().is_none(), "second claim fails");
-        let active = Arc::new(AtomicBool::new(true));
+        let epoch = Arc::new(AtomicU64::new(1));
         let root = std::env::temp_dir();
-        let token = auth.mint(root.clone(), Arc::clone(&active));
+        let token = auth.mint(root.clone(), Arc::clone(&epoch), 1);
         let cmd = trusted_background_command(&token, "echo").unwrap();
         assert_eq!(cmd.get_program(), "echo");
         assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
-        // Revoking trust immediately invalidates previously minted tokens
-        active.store(false, Ordering::Release);
+        // Revoking trust (epoch -> 0) invalidates previously minted tokens
+        epoch.store(0, Ordering::Release);
+        assert_eq!(
+            trusted_background_command(&token, "echo").unwrap_err(),
+            TrustError::TokenRevoked
+        );
+        // Re-trusting under a new epoch (epoch -> 2) must NOT resurrect old token
+        epoch.store(2, Ordering::Release);
         assert_eq!(
             trusted_background_command(&token, "echo").unwrap_err(),
             TrustError::TokenRevoked

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 crossterm.workspace = true
-dream-kernel = { version = "0.1.3", path = "../dream-kernel" }
+dream-kernel = { version = "0.1.4", path = "../dream-kernel" }
 ratatui.workspace = true
 
 [target.'cfg(unix)'.dependencies]

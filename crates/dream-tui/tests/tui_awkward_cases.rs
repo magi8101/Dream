@@ -480,5 +480,17 @@ fn test_tui_unbracketed_crlf_coalescing_and_save_as_confinement_toctou() {
         app.handle_key(key(KeyCode::Char('y')));
         assert!(app.status_message.contains("refused") || app.status_message.contains("blocked"));
         assert_eq!(std::fs::read(&precious).unwrap(), b"PRECIOUS\n");
+
+        // Opening a legit symlinked file resolves truename on open (Emacs behavior) and saves cleanly
+        let real_file = dir.path().join("real.txt");
+        let link_file = dir.path().join("link.txt");
+        std::fs::write(&real_file, b"hello\n").unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+        let mut link_app = TuiApp::open(Some(link_file), dir.path().join("rec2")).unwrap();
+        assert!(link_app.status_message.contains("symlink target"));
+        link_app.handle_key(key(KeyCode::Char('!')));
+        link_app.handle_key(ctrl('s'));
+        assert_eq!(link_app.status_message, "Saved");
+        assert_eq!(std::fs::read(&real_file).unwrap(), b"!hello\n");
     }
 }

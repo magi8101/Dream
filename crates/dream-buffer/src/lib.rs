@@ -359,15 +359,18 @@ impl EditBuffer {
         }
     }
 
-    /// Rolls back the last committed transaction WITHOUT arming the redo stack.
-    pub fn rollback_last_transaction(&mut self) -> bool {
-        let Some(node) = self.history.pop_rollback() else {
-            return false;
-        };
+    /// Rolls back the last committed transaction WITHOUT arming the redo stack,
+    /// returning the inverse [`ByteEdit`] applied.
+    pub fn rollback_last_transaction_with_edit(&mut self) -> Option<ByteEdit> {
+        let node = self.history.pop_rollback()?;
         let inv_range = node.edit.deleted_range.start
             ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
-        self.apply_raw_splice(inv_range, &node.edit.deleted_bytes);
-        true
+        Some(self.apply_raw_splice(inv_range, &node.edit.deleted_bytes))
+    }
+
+    /// Rolls back the last committed transaction WITHOUT arming the redo stack.
+    pub fn rollback_last_transaction(&mut self) -> bool {
+        self.rollback_last_transaction_with_edit().is_some()
     }
 
     #[must_use]

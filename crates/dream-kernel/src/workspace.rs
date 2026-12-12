@@ -10,7 +10,7 @@ use dream_buffer::EditBuffer;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use dream_platform::{TrustAuthority, TrustToken};
@@ -30,7 +30,9 @@ fn kernel_trust_authority() -> Result<&'static TrustAuthority, KernelError> {
 
 pub(crate) struct WorkspaceEntry {
     pub(crate) root: PathBuf,
-    pub(crate) trusted: Arc<AtomicBool>,
+    /// `0` = untrusted; `>= 1` = active monotonic trust epoch (re-trusting never resurrects revoked tokens).
+    pub(crate) trust_epoch: Arc<AtomicU64>,
+    pub(crate) next_trust_epoch: u64,
 }
 
 /// Identifier for a cross-file atomic edit transaction group.
@@ -99,19 +101,20 @@ impl Kernel {
     pub fn open_workspace(&mut self, root: PathBuf) -> WorkspaceId {
         let (idx, generation) = self.workspaces.insert(WorkspaceEntry {
             root,
-            trusted: Arc::new(AtomicBool::new(false)),
+            trust_epoch: Arc::new(AtomicU64::new(0)),
+            next_trust_epoch: 1,
         });
         WorkspaceId::from_parts(idx, generation)
     }
 
-    /// Closes a workspace handle, invalidating future uses of `ws` and revoking
-    /// any previously minted [`TrustToken`]s bound to it.
+    /// Closes a workspace handle, invalidating future uses of `ws` and permanently
+    /// revoking any previously minted [`TrustToken`]s bound to it.
     pub fn close_workspace(&mut self, ws: WorkspaceId) -> Result<(), KernelError> {
         let entry = self
             .workspaces
             .remove(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
-        entry.trusted.store(false, Ordering::Release);
+        entry.trust_epoch.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -130,13 +133,14 @@ impl Kernel {
             .workspaces
             .get(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
-        Ok(entry.trusted.load(Ordering::Acquire))
+        Ok(entry.trust_epoch.load(Ordering::Acquire) != 0)
     }
 
     /// Sets the trust state of `ws`.
     ///
-    /// Revoking trust (`trusted = false`) immediately invalidates all previously
-    /// minted [`TrustToken`]s for this workspace.
+    /// Revoking trust (`trusted = false`) resets the workspace epoch to `0`,
+    /// permanently invalidating all previously minted [`TrustToken`]s. Re-trusting
+    /// assigns a fresh monotonic epoch so revoked tokens are never resurrected.
     pub fn set_workspace_trusted(
         &mut self,
         ws: WorkspaceId,
@@ -146,22 +150,35 @@ impl Kernel {
             .workspaces
             .get_mut(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
-        entry.trusted.store(trusted, Ordering::Release);
+        if trusted {
+            if entry.trust_epoch.load(Ordering::Acquire) == 0 {
+                let epoch = entry.next_trust_epoch;
+                entry.next_trust_epoch = entry.next_trust_epoch.saturating_add(1).max(1);
+                entry.trust_epoch.store(epoch, Ordering::Release);
+            }
+        } else {
+            entry.trust_epoch.store(0, Ordering::Release);
+        }
         Ok(())
     }
 
-    /// Mints an unforgeable, revocable [`TrustToken`] bound to `ws` if and only if
-    /// `ws` is explicitly trusted.
+    /// Mints an unforgeable, epoch-stamped revocable [`TrustToken`] bound to `ws`
+    /// if and only if `ws` is explicitly trusted.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn mint_trust_token(&self, ws: WorkspaceId) -> Result<TrustToken, KernelError> {
         let entry = self
             .workspaces
             .get(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
-        if !entry.trusted.load(Ordering::Acquire) {
+        let epoch = entry.trust_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
             return Err(KernelError::UntrustedWorkspace);
         }
-        Ok(kernel_trust_authority()?.mint(entry.root.clone(), Arc::clone(&entry.trusted)))
+        Ok(kernel_trust_authority()?.mint(
+            entry.root.clone(),
+            Arc::clone(&entry.trust_epoch),
+            epoch,
+        ))
     }
 
     /// Applies an atomic cross-file edit across one or more buffers, recording a
@@ -194,11 +211,25 @@ impl Kernel {
                 }
                 Err(err) => {
                     // Roll back only actually-mutated buffers in reverse without arming redo
+                    // and unwind decoration adjustments atomically with the buffer.
                     for (prev_id, _) in applied.into_iter().rev() {
-                        if let Ok(entry) = self.get_buffer_mut(prev_id) {
-                            entry.buffer.rollback_last_transaction();
+                        let rolled_back = if let Ok(entry) = self.get_buffer_mut(prev_id) {
+                            let res = entry.buffer.rollback_last_transaction_with_edit();
                             entry.invalidate_snapshot_cache();
+                            res
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "extensibility")]
+                        if let Some(applied_inv) = rolled_back {
+                            self.decorations.adjust_for_edit(
+                                prev_id,
+                                applied_inv.deleted_range,
+                                applied_inv.inserted_bytes.len(),
+                            );
                         }
+                        #[cfg(not(feature = "extensibility"))]
+                        let _ = rolled_back;
                     }
                     return Err(err);
                 }
@@ -394,6 +425,10 @@ impl Kernel {
                 {
                     entry.last_disk_meta = crate::read_disk_meta(&path);
                 }
+                #[cfg(unix)]
+                {
+                    entry.file_id = crate::read_disk_file_id(&path);
+                }
                 entry.path = Some(path);
             }
             None => {
@@ -402,13 +437,18 @@ impl Kernel {
                 {
                     entry.last_disk_meta = None;
                 }
+                #[cfg(unix)]
+                {
+                    entry.file_id = None;
+                }
                 entry.buffer.force_dirty();
             }
         }
         Ok(())
     }
 
-    /// Reloads `id` from its assigned disk path, resetting undo history and clearing conflicts.
+    /// Reloads `id` from its assigned disk path, resetting undo history, clearing
+    /// stale decorations and conflicts, and refreshing disk metadata/inode identity.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn reload_buffer(&mut self, id: BufferId) -> Result<(), KernelError> {
         let path = self
@@ -418,11 +458,21 @@ impl Kernel {
             .ok_or(KernelError::NoPathAssigned)?;
         let fresh = EditBuffer::load_path(&path)?;
         let meta = crate::read_disk_meta(&path);
-        let entry = self.get_buffer_mut(id)?;
-        entry.buffer = fresh;
-        entry.last_disk_meta = meta;
-        entry.has_disk_conflict = false;
-        entry.invalidate_snapshot_cache();
+        #[cfg(unix)]
+        let file_id = crate::read_disk_file_id(&path);
+        {
+            let entry = self.get_buffer_mut(id)?;
+            entry.buffer = fresh;
+            entry.last_disk_meta = meta;
+            #[cfg(unix)]
+            {
+                entry.file_id = file_id;
+            }
+            entry.has_disk_conflict = false;
+            entry.invalidate_snapshot_cache();
+        }
+        #[cfg(feature = "extensibility")]
+        self.decorations.clear_buffer(id);
         Ok(())
     }
 
@@ -484,6 +534,11 @@ impl Kernel {
                 ExternalChangeOutcome::Reloaded
             }
         };
+
+        #[cfg(feature = "extensibility")]
+        if outcome == ExternalChangeOutcome::Reloaded {
+            self.decorations.clear_buffer(id);
+        }
 
         #[cfg(feature = "extensibility")]
         if outcome != ExternalChangeOutcome::Unchanged {

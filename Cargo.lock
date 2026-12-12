@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "dream-buffer"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "criterion",
  "dream-platform",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "dream-kernel"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "dream-buffer",
  "dream-platform",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "dream-platform"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "tempfile",
  "url",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "dream-tui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "crossterm",
  "dream-kernel",

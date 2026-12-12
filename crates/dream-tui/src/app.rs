@@ -66,7 +66,7 @@ pub struct TuiApp {
     pub kill_ring: Vec<u8>,
     pub last_search: String,
     quit_armed: bool,
-    last_cr_at: Option<Instant>,
+    pending_crlf_lf: bool,
     pub viewport_height: usize,
 }
 
@@ -81,8 +81,8 @@ impl TuiApp {
     pub fn open(path: Option<PathBuf>, recovery_dir: PathBuf) -> Result<Self, KernelError> {
         let mut kernel = Kernel::new();
 
-        let (initial_file, explorer_root, open_in_explorer) = match path {
-            Some(p) if p.is_dir() => (None, p, true),
+        let (initial_file, symlink_resolved_note, explorer_root, open_in_explorer) = match path {
+            Some(p) if p.is_dir() => (None, None, p, true),
             Some(p) => {
                 let root = p
                     .parent()
@@ -91,11 +91,12 @@ impl TuiApp {
                     .unwrap_or_else(|| {
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                     });
-                (Some(p), root, false)
+                let (resolved, note) = resolve_symlink_truename(&p);
+                (Some(resolved), note, root, false)
             }
             None => {
                 let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                (None, root, false)
+                (None, None, root, false)
             }
         };
 
@@ -132,11 +133,14 @@ impl TuiApp {
             kill_ring: Vec::new(),
             last_search: String::new(),
             quit_armed: false,
-            last_cr_at: None,
+            pending_crlf_lf: false,
             viewport_height: 20,
         };
 
         app.sync_mode_and_recovery(initial_file.as_deref())?;
+        if let Some(note) = symlink_resolved_note {
+            app.status_message = note;
+        }
         Ok(app)
     }
 
@@ -159,13 +163,18 @@ impl TuiApp {
     }
 
     /// Unconditionally opens `path` in the active editor buffer.
+    ///
+    /// Resolves symlinks to their real truename on open (Emacs `find-file-visit-truename`
+    /// behavior) so legitimate symlinked files can be edited and saved cleanly, while
+    /// keeping the write-time symlink guard active against unexpected external swaps.
     pub fn open_file_in_editor(&mut self, path: &Path) -> Result<(), KernelError> {
+        let (resolved, symlink_note) = resolve_symlink_truename(path);
         let old_id = self.buffer_id;
-        let new_id = self.kernel.open_buffer(file_or_new_source(path))?;
+        let new_id = self.kernel.open_buffer(file_or_new_source(&resolved))?;
         let _ = self.kernel.close_buffer(old_id);
 
         self.buffer_id = new_id;
-        self.doc_id = doc_id_for_path(path);
+        self.doc_id = doc_id_for_path(&resolved);
         self.cursor_byte = 0;
         self.scroll_top = 0;
         self.hex_scroll_row = 0;
@@ -173,8 +182,13 @@ impl TuiApp {
         self.recovery_dirty = false;
         self.last_edit_at = None;
         self.quit_armed = false;
+        self.pending_crlf_lf = false;
         self.focus = FocusPane::Editor;
-        self.sync_mode_and_recovery(Some(path))
+        self.sync_mode_and_recovery(Some(&resolved))?;
+        if let Some(note) = symlink_note {
+            self.status_message = note;
+        }
+        Ok(())
     }
 
     /// Returns 3 if the active buffer starts with a UTF-8 BOM (`EF BB BF`), else 0.
@@ -303,6 +317,7 @@ impl TuiApp {
         } else {
             normalized
         };
+        self.pending_crlf_lf = false;
         self.insert_bytes(payload.as_bytes());
         self.status_message = format!("Pasted {} bytes", payload.len());
     }
@@ -511,12 +526,10 @@ impl TuiApp {
                     }
                 }
                 KeyCode::Char('j') if self.focus == FocusPane::Editor && self.is_editable_text() => {
-                    // Coalesce unbracketed CRLF (\r followed immediately by \n) into one newline
-                    if self
-                        .last_cr_at
-                        .take()
-                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
-                    {
+                    // Stateful CRLF coalescing across split PTY read batches:
+                    // swallow one trailing \n immediately following an unbracketed \r.
+                    if self.pending_crlf_lf {
+                        self.pending_crlf_lf = false;
                         return false;
                     }
                     let (line, _) = self.cursor_line_col();
@@ -906,19 +919,26 @@ impl TuiApp {
                         if !trimmed.is_empty() {
                             match confine_save_as_path(&self.explorer.root, trimmed) {
                                 Ok(target) => {
-                                    let current_path = self.buffer_info().ok().and_then(|i| i.path);
-                                    let exists_or_symlink =
-                                        std::fs::symlink_metadata(&target).is_ok();
-                                    if exists_or_symlink
-                                        && current_path.as_deref() != Some(target.as_path())
-                                    {
-                                        self.prompt =
-                                            PromptState::ConfirmOverwriteSaveAs { path: target };
+                                    if target.is_dir() {
                                         self.status_message =
-                                            "Target file already exists — overwrite? [y/N]"
-                                                .to_owned();
+                                            "Save As failed: target is a directory".to_owned();
                                     } else {
-                                        self.perform_save_as(target);
+                                        let current_path =
+                                            self.buffer_info().ok().and_then(|i| i.path);
+                                        let exists_or_symlink =
+                                            std::fs::symlink_metadata(&target).is_ok();
+                                        if exists_or_symlink
+                                            && current_path.as_deref() != Some(target.as_path())
+                                        {
+                                            self.prompt = PromptState::ConfirmOverwriteSaveAs {
+                                                path: target,
+                                            };
+                                            self.status_message =
+                                                "Target file already exists — overwrite? [y/N]"
+                                                    .to_owned();
+                                        } else {
+                                            self.perform_save_as(target);
+                                        }
                                     }
                                 }
                                 Err(msg) => {
@@ -973,7 +993,7 @@ impl TuiApp {
     fn handle_explorer_key(&mut self, key: KeyEvent) {
         let plain = no_ctrl_alt(key.modifiers);
         if key.code != KeyCode::Enter {
-            self.last_cr_at = None;
+            self.pending_crlf_lf = false;
         }
         match key.code {
             KeyCode::Up => {
@@ -1096,7 +1116,7 @@ impl TuiApp {
 
         let plain = no_ctrl_alt(key.modifiers);
         if key.code != KeyCode::Enter {
-            self.last_cr_at = None;
+            self.pending_crlf_lf = false;
         }
         match key.code {
             KeyCode::Left => {
@@ -1164,7 +1184,7 @@ impl TuiApp {
                     .line_ending_at(self.buffer_id, line)
                     .unwrap_or("\n");
                 self.insert_bytes(nl.as_bytes());
-                self.last_cr_at = Some(Instant::now());
+                self.pending_crlf_lf = true;
             }
             KeyCode::Backspace => {
                 let floor = self.bom_floor();
@@ -1445,6 +1465,18 @@ fn count_dir_items_capped(kernel: &Kernel, dir: &Path, depth: usize, cap: usize)
         }
     }
     (total, truncated)
+}
+
+fn resolve_symlink_truename(path: &Path) -> (PathBuf, Option<String>) {
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+        && let Ok(canon) = std::fs::canonicalize(path)
+    {
+        let note = format!("Opened symlink target {}", canon.display());
+        return (canon, Some(note));
+    }
+    (path.to_path_buf(), None)
 }
 
 fn file_or_new_source(p: &Path) -> BufferSource {
