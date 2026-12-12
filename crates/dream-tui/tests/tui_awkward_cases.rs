@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dream_kernel::ExternalChangeOutcome;
-use dream_tui::{PromptState, TuiApp, ViewMode, ui};
+use dream_tui::{FocusPane, PromptState, TuiApp, ViewMode, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -188,4 +188,78 @@ fn test_tui_simulated_crash_shows_recovery_prompt_and_restores_edits() {
         &*reopened.kernel.snapshot_buffer(reopened.buffer_id).unwrap().bytes,
         b"original + unsaved"
     );
+}
+
+#[test]
+fn test_tui_folder_explorer_expand_open_create_rename_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.rs"), b"fn main() {}\n").unwrap();
+    std::fs::write(dir.path().join("README.md"), b"# Dream\n").unwrap();
+
+    // Open directory directly -> Explorer is focused, dirs sorted before files
+    let mut app = TuiApp::open(Some(dir.path().to_path_buf()), rec_dir).unwrap();
+    assert_eq!(app.focus, FocusPane::Explorer);
+    assert_eq!(app.explorer.rows[0].entry.name, "src");
+    assert_eq!(app.explorer.rows[1].entry.name, "README.md");
+
+    // Expand 'src/', move down to 'main.rs', and press Enter to open it in Editor
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.explorer.rows[1].entry.name, "main.rs");
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus, FocusPane::Editor);
+    assert_eq!(app.buffer_info().unwrap().name, "main.rs");
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"fn main() {}\n"
+    );
+
+    let frame = render_to_string(&mut app, 100, 12);
+    assert!(frame.contains("src/"));
+    assert!(frame.contains("fn main() {}"));
+
+    // Switch back to Explorer with Tab, create a new file 'hello.txt' via 'n'
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.focus, FocusPane::Explorer);
+    app.handle_key(key(KeyCode::Char('n')));
+    for ch in "hello.txt".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(dir.path().join("src/hello.txt").exists());
+    assert_eq!(app.buffer_info().unwrap().name, "hello.txt");
+
+    // Switch to Explorer, create a new folder 'utils' via 'm'
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Char('m')));
+    for ch in "utils".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(dir.path().join("src/utils").is_dir());
+
+    // Rename 'utils' -> 'helpers' via 'r'
+    app.handle_key(key(KeyCode::Char('r')));
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Backspace));
+    }
+    for ch in "helpers".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(dir.path().join("src/helpers").is_dir());
+    assert!(!dir.path().join("src/utils").exists());
+
+    // Delete 'helpers' via 'd' + 'y'
+    app.handle_key(key(KeyCode::Char('d')));
+    assert!(matches!(app.prompt, PromptState::ConfirmDelete { .. }));
+    app.handle_key(key(KeyCode::Char('y')));
+    assert!(!dir.path().join("src/helpers").exists());
+
+    // Toggle Explorer visibility with Ctrl+B
+    app.handle_key(ctrl('b'));
+    assert!(!app.show_explorer);
+    assert_eq!(app.focus, FocusPane::Editor);
 }

@@ -1,3 +1,4 @@
+use crate::explorer::FolderExplorer;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dream_kernel::{
     BufferId, BufferInfo, BufferSource, CaretSnapshot, ConflictResolution, EditOp, Editability,
@@ -12,12 +13,23 @@ pub enum ViewMode {
     Hex,
 }
 
-/// Non-modal banner prompt requiring a single-key user choice.
+/// Which pane currently receives keyboard input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Explorer,
+    Editor,
+}
+
+/// Interactive banner prompt requiring user input or confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptState {
     None,
     PendingRecovery(PendingRecovery),
     DiskConflict,
+    NewFile { base_dir: PathBuf, input: String },
+    NewFolder { base_dir: PathBuf, input: String },
+    Rename { from: PathBuf, input: String },
+    ConfirmDelete { target: PathBuf, name: String },
 }
 
 /// Pure, terminal-independent TUI application state driven strictly through `dream-kernel`.
@@ -33,36 +45,91 @@ pub struct TuiApp {
     pub recovery_dir: PathBuf,
     pub doc_id: String,
     pub last_recovery_path: Option<PathBuf>,
+    pub explorer: FolderExplorer,
+    pub show_explorer: bool,
+    pub focus: FocusPane,
     quit_armed: bool,
     pub viewport_height: usize,
 }
 
 impl TuiApp {
-    /// Opens `path` (or an empty scratch buffer if `None`) and checks `recovery_dir`
-    /// for any matching crash-recovery snapshot.
+    /// Opens `path` (file, directory, or empty scratch buffer if `None`) and checks
+    /// `recovery_dir` for any matching crash-recovery snapshot.
     pub fn open(path: Option<PathBuf>, recovery_dir: PathBuf) -> Result<Self, KernelError> {
         let mut kernel = Kernel::new();
-        let (source, doc_id) = match &path {
+
+        let (initial_file, explorer_root, open_in_explorer) = match path {
+            Some(p) if p.is_dir() => (None, p, true),
             Some(p) => {
-                let id = doc_id_for_path(p);
-                let src = if p.exists() {
-                    BufferSource::FilePath(p.clone())
-                } else {
-                    let name = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("untitled")
-                        .to_owned();
-                    BufferSource::from_bytes_with_path(name, p.clone(), b"")
-                };
-                (src, id)
+                let root = p
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    });
+                (Some(p), root, false)
             }
+            None => {
+                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                (None, root, false)
+            }
+        };
+
+        let explorer = FolderExplorer::new(explorer_root, &kernel);
+
+        let (source, doc_id) = match &initial_file {
+            Some(p) => (file_or_new_source(p), doc_id_for_path(p)),
             None => (BufferSource::from_bytes("untitled", b""), "untitled".to_owned()),
         };
 
         let buffer_id = kernel.open_buffer(source)?;
-        let info = kernel.buffer_info(buffer_id)?;
+        let mut app = Self {
+            kernel,
+            buffer_id,
+            cursor_byte: 0,
+            scroll_top: 0,
+            hex_scroll_row: 0,
+            view_mode: ViewMode::Text,
+            prompt: PromptState::None,
+            status_message: String::new(),
+            recovery_dir,
+            doc_id,
+            last_recovery_path: None,
+            explorer,
+            show_explorer: true,
+            focus: if open_in_explorer {
+                FocusPane::Explorer
+            } else {
+                FocusPane::Editor
+            },
+            quit_armed: false,
+            viewport_height: 20,
+        };
 
+        app.sync_mode_and_recovery(initial_file.as_deref())?;
+        Ok(app)
+    }
+
+    /// Opens a file from the folder explorer into the active editor buffer.
+    pub fn open_file_in_editor(&mut self, path: &Path) -> Result<(), KernelError> {
+        let old_id = self.buffer_id;
+        let new_id = self.kernel.open_buffer(file_or_new_source(path))?;
+        let _ = self.kernel.close_buffer(old_id);
+
+        self.buffer_id = new_id;
+        self.doc_id = doc_id_for_path(path);
+        self.cursor_byte = 0;
+        self.scroll_top = 0;
+        self.hex_scroll_row = 0;
+        self.last_recovery_path = None;
+        self.quit_armed = false;
+        self.focus = FocusPane::Editor;
+        self.sync_mode_and_recovery(Some(path))
+    }
+
+    fn sync_mode_and_recovery(&mut self, path: Option<&Path>) -> Result<(), KernelError> {
+        let info = self.kernel.buffer_info(self.buffer_id)?;
         let (view_mode, mut status_message) = match info.editability {
             Editability::InvalidBytesReadOnlyOrHex => (
                 ViewMode::Hex,
@@ -75,15 +142,16 @@ impl TuiApp {
             ),
             _ => (
                 ViewMode::Text,
-                "Ctrl+S Save | Ctrl+Z Undo | Ctrl+Y Redo | Ctrl+H Hex | Ctrl+Q Quit".to_owned(),
+                "Ctrl+B Explorer | Tab Focus | Ctrl+S Save | Ctrl+Z/Y Undo/Redo | Ctrl+H Hex | Ctrl+Q Quit"
+                    .to_owned(),
             ),
         };
 
         let mut prompt = PromptState::None;
-        if let Ok(pending) = kernel.scan_recoveries(&recovery_dir) {
+        if let Ok(pending) = self.kernel.scan_recoveries(&self.recovery_dir) {
             if let Some(rec) = pending.into_iter().find(|r| {
-                r.doc_id == doc_id
-                    || (path.is_some() && r.original_path.as_deref() == path.as_deref())
+                r.doc_id == self.doc_id
+                    || (path.is_some() && r.original_path.as_deref() == path)
             }) {
                 status_message =
                     "Crash recovery snapshot found — press [R] to recover or [D] to discard"
@@ -92,21 +160,10 @@ impl TuiApp {
             }
         }
 
-        Ok(Self {
-            kernel,
-            buffer_id,
-            cursor_byte: 0,
-            scroll_top: 0,
-            hex_scroll_row: 0,
-            view_mode,
-            prompt,
-            status_message,
-            recovery_dir,
-            doc_id,
-            last_recovery_path: None,
-            quit_armed: false,
-            viewport_height: 20,
-        })
+        self.view_mode = view_mode;
+        self.status_message = status_message;
+        self.prompt = prompt;
+        Ok(())
     }
 
     /// Returns current metadata for the active buffer.
@@ -156,77 +213,11 @@ impl TuiApp {
 
     /// Handles a single keyboard event. Returns `true` when the app should exit.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
-        // Handle modal banner prompts first
-        match self.prompt.clone() {
-            PromptState::PendingRecovery(rec) => {
-                match key.code {
-                    KeyCode::Char('r' | 'R') => {
-                        match self.kernel.restore_recovery(&rec) {
-                            Ok(new_id) => {
-                                let _ = self.kernel.close_buffer(self.buffer_id);
-                                self.buffer_id = new_id;
-                                self.cursor_byte = 0;
-                                self.scroll_top = 0;
-                                let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
-                                self.prompt = PromptState::None;
-                                self.status_message =
-                                    "Recovered unsaved edits from snapshot".to_owned();
-                            }
-                            Err(e) => {
-                                self.status_message = format!("Recovery failed: {e}");
-                            }
-                        }
-                        return false;
-                    }
-                    KeyCode::Char('d' | 'D') => {
-                        let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
-                        self.prompt = PromptState::None;
-                        self.status_message = "Discarded crash-recovery snapshot".to_owned();
-                        return false;
-                    }
-                    KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return true;
-                    }
-                    _ => return false,
-                }
-            }
-            PromptState::DiskConflict => {
-                match key.code {
-                    KeyCode::Char('r' | 'R') => {
-                        match self
-                            .kernel
-                            .resolve_conflict(self.buffer_id, ConflictResolution::ReloadFromDisk)
-                        {
-                            Ok(()) => {
-                                self.cursor_byte = 0;
-                                self.scroll_top = 0;
-                                self.prompt = PromptState::None;
-                                self.status_message = "Reloaded file from disk".to_owned();
-                            }
-                            Err(e) => {
-                                self.status_message = format!("Reload failed: {e}");
-                            }
-                        }
-                        return false;
-                    }
-                    KeyCode::Char('k' | 'K') => {
-                        let _ = self
-                            .kernel
-                            .resolve_conflict(self.buffer_id, ConflictResolution::KeepInMemory);
-                        self.prompt = PromptState::None;
-                        self.status_message = "Kept in-memory edits".to_owned();
-                        return false;
-                    }
-                    KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return true;
-                    }
-                    _ => return false,
-                }
-            }
-            PromptState::None => {}
+        if let Some(should_quit) = self.handle_prompt_key(key) {
+            return should_quit;
         }
 
-        // Ctrl shortcuts
+        // Global Ctrl shortcuts
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('q') => {
@@ -244,6 +235,16 @@ impl TuiApp {
                     }
                     return true;
                 }
+                KeyCode::Char('b') => {
+                    self.quit_armed = false;
+                    self.show_explorer = !self.show_explorer;
+                    if !self.show_explorer {
+                        self.focus = FocusPane::Editor;
+                    } else {
+                        self.explorer.refresh(&self.kernel);
+                    }
+                    return false;
+                }
                 KeyCode::Char('s') => {
                     self.quit_armed = false;
                     match self.kernel.save_buffer(self.buffer_id) {
@@ -251,6 +252,7 @@ impl TuiApp {
                             if let Some(p) = self.last_recovery_path.take() {
                                 let _ = self.kernel.clear_recovery_snapshot(&p);
                             }
+                            self.explorer.refresh(&self.kernel);
                             self.status_message = "Saved".to_owned();
                         }
                         Err(e) => {
@@ -303,9 +305,297 @@ impl TuiApp {
             }
         }
 
+        // Switch focus between Explorer and Editor with Tab
+        if key.code == KeyCode::Tab && self.show_explorer {
+            self.quit_armed = false;
+            self.focus = match self.focus {
+                FocusPane::Explorer => FocusPane::Editor,
+                FocusPane::Editor => {
+                    self.explorer.refresh(&self.kernel);
+                    FocusPane::Explorer
+                }
+            };
+            return false;
+        }
+
         self.quit_armed = false;
 
-        // Hex view navigation
+        match self.focus {
+            FocusPane::Explorer => self.handle_explorer_key(key),
+            FocusPane::Editor => self.handle_editor_key(key),
+        }
+
+        false
+    }
+
+    fn handle_prompt_key(&mut self, key: KeyEvent) -> Option<bool> {
+        match self.prompt.clone() {
+            PromptState::None => None,
+            PromptState::PendingRecovery(rec) => {
+                match key.code {
+                    KeyCode::Char('r' | 'R') => match self.kernel.restore_recovery(&rec) {
+                        Ok(new_id) => {
+                            let _ = self.kernel.close_buffer(self.buffer_id);
+                            self.buffer_id = new_id;
+                            self.cursor_byte = 0;
+                            self.scroll_top = 0;
+                            let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
+                            self.prompt = PromptState::None;
+                            self.status_message =
+                                "Recovered unsaved edits from snapshot".to_owned();
+                        }
+                        Err(e) => self.status_message = format!("Recovery failed: {e}"),
+                    },
+                    KeyCode::Char('d' | 'D') => {
+                        let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
+                        self.prompt = PromptState::None;
+                        self.status_message = "Discarded crash-recovery snapshot".to_owned();
+                    }
+                    KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Some(true);
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            PromptState::DiskConflict => {
+                match key.code {
+                    KeyCode::Char('r' | 'R') => match self
+                        .kernel
+                        .resolve_conflict(self.buffer_id, ConflictResolution::ReloadFromDisk)
+                    {
+                        Ok(()) => {
+                            self.cursor_byte = 0;
+                            self.scroll_top = 0;
+                            self.prompt = PromptState::None;
+                            self.status_message = "Reloaded file from disk".to_owned();
+                        }
+                        Err(e) => self.status_message = format!("Reload failed: {e}"),
+                    },
+                    KeyCode::Char('k' | 'K') => {
+                        let _ = self
+                            .kernel
+                            .resolve_conflict(self.buffer_id, ConflictResolution::KeepInMemory);
+                        self.prompt = PromptState::None;
+                        self.status_message = "Kept in-memory edits".to_owned();
+                    }
+                    KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Some(true);
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            PromptState::NewFile { base_dir, mut input } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.prompt = PromptState::None;
+                        self.status_message = "Cancelled".to_owned();
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = input.trim();
+                        if !trimmed.is_empty() {
+                            let target = base_dir.join(trimmed);
+                            match self.kernel.create_file(&target) {
+                                Ok(()) => {
+                                    self.explorer.expanded.insert(base_dir);
+                                    self.explorer.refresh(&self.kernel);
+                                    self.explorer.select_path(&target);
+                                    self.prompt = PromptState::None;
+                                    if let Err(e) = self.open_file_in_editor(&target) {
+                                        self.status_message = format!("Created, open failed: {e}");
+                                    } else {
+                                        self.status_message =
+                                            format!("Created {}", target.display());
+                                    }
+                                }
+                                Err(e) => {
+                                    self.prompt = PromptState::None;
+                                    self.status_message = format!("Create file failed: {e}");
+                                }
+                            }
+                        } else {
+                            self.prompt = PromptState::None;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.prompt = PromptState::NewFile { base_dir, input };
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                        self.prompt = PromptState::NewFile { base_dir, input };
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            PromptState::NewFolder { base_dir, mut input } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.prompt = PromptState::None;
+                        self.status_message = "Cancelled".to_owned();
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = input.trim();
+                        if !trimmed.is_empty() {
+                            let target = base_dir.join(trimmed);
+                            match self.kernel.create_dir(&target) {
+                                Ok(()) => {
+                                    self.explorer.expanded.insert(base_dir);
+                                    self.explorer.refresh(&self.kernel);
+                                    self.explorer.select_path(&target);
+                                    self.status_message =
+                                        format!("Created folder {}", target.display());
+                                }
+                                Err(e) => {
+                                    self.status_message = format!("Create folder failed: {e}");
+                                }
+                            }
+                        }
+                        self.prompt = PromptState::None;
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.prompt = PromptState::NewFolder { base_dir, input };
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                        self.prompt = PromptState::NewFolder { base_dir, input };
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            PromptState::Rename { from, mut input } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.prompt = PromptState::None;
+                        self.status_message = "Rename cancelled".to_owned();
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = input.trim();
+                        if !trimmed.is_empty() {
+                            let to = from
+                                .parent()
+                                .map(|p| p.join(trimmed))
+                                .unwrap_or_else(|| PathBuf::from(trimmed));
+                            match self.kernel.rename_path(&from, &to) {
+                                Ok(()) => {
+                                    self.explorer.refresh(&self.kernel);
+                                    self.explorer.select_path(&to);
+                                    self.status_message = format!("Renamed to {trimmed}");
+                                }
+                                Err(e) => self.status_message = format!("Rename failed: {e}"),
+                            }
+                        }
+                        self.prompt = PromptState::None;
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.prompt = PromptState::Rename { from, input };
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                        self.prompt = PromptState::Rename { from, input };
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            PromptState::ConfirmDelete { target, name } => {
+                match key.code {
+                    KeyCode::Char('y' | 'Y') => match self.kernel.delete_path(&target) {
+                        Ok(()) => {
+                            self.explorer.refresh(&self.kernel);
+                            self.prompt = PromptState::None;
+                            self.status_message = format!("Deleted {name}");
+                        }
+                        Err(e) => {
+                            self.prompt = PromptState::None;
+                            self.status_message = format!("Delete failed: {e}");
+                        }
+                    },
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                        self.prompt = PromptState::None;
+                        self.status_message = "Delete cancelled".to_owned();
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn handle_explorer_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.explorer.move_up();
+                self.explorer.ensure_visible(self.viewport_height);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.explorer.move_down();
+                self.explorer.ensure_visible(self.viewport_height);
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(file_path) = self.explorer.activate_selected(&self.kernel) {
+                    if let Err(e) = self.open_file_in_editor(&file_path) {
+                        self.status_message = format!("Open failed: {e}");
+                    }
+                }
+                self.explorer.ensure_visible(self.viewport_height);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.explorer.collapse_or_parent(&self.kernel);
+                self.explorer.ensure_visible(self.viewport_height);
+            }
+            KeyCode::Backspace => {
+                self.explorer.go_up_root(&self.kernel);
+                self.status_message = format!("Explorer root: {}", self.explorer.root.display());
+            }
+            KeyCode::Char('.') => {
+                self.explorer.toggle_hidden(&self.kernel);
+                self.status_message = if self.explorer.show_hidden {
+                    "Showing hidden files".to_owned()
+                } else {
+                    "Hiding dotfiles".to_owned()
+                };
+            }
+            KeyCode::Char('n') => {
+                let base_dir = self.explorer.target_dir_for_create();
+                self.prompt = PromptState::NewFile {
+                    base_dir,
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('m') => {
+                let base_dir = self.explorer.target_dir_for_create();
+                self.prompt = PromptState::NewFolder {
+                    base_dir,
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('r') => {
+                if let Some(row) = self.explorer.selected_row().cloned() {
+                    self.prompt = PromptState::Rename {
+                        from: row.entry.path,
+                        input: row.entry.name,
+                    };
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(row) = self.explorer.selected_row().cloned() {
+                    self.prompt = PromptState::ConfirmDelete {
+                        target: row.entry.path,
+                        name: row.entry.name,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_editor_key(&mut self, key: KeyEvent) {
         if self.view_mode == ViewMode::Hex {
             match key.code {
                 KeyCode::Down => self.hex_scroll_row = self.hex_scroll_row.saturating_add(1),
@@ -321,10 +611,9 @@ impl TuiApp {
                 KeyCode::Home => self.hex_scroll_row = 0,
                 _ => {}
             }
-            return false;
+            return;
         }
 
-        // Text view navigation & editing
         match key.code {
             KeyCode::Left => {
                 if let Ok(prev) = self.kernel.prev_char_boundary(self.buffer_id, self.cursor_byte) {
@@ -418,8 +707,6 @@ impl TuiApp {
             }
             _ => {}
         }
-
-        false
     }
 
     fn is_editable_text(&mut self) -> bool {
@@ -508,6 +795,19 @@ impl TuiApp {
         } else if line >= self.scroll_top + h {
             self.scroll_top = line + 1 - h;
         }
+    }
+}
+
+fn file_or_new_source(p: &Path) -> BufferSource {
+    if p.exists() {
+        BufferSource::FilePath(p.to_path_buf())
+    } else {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled")
+            .to_owned();
+        BufferSource::from_bytes_with_path(name, p.to_path_buf(), b"")
     }
 }
 

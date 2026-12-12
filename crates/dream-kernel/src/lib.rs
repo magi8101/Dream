@@ -31,7 +31,8 @@ pub use handles::{BufferId, ComponentId, KernelError, KernelErrorCode, Workspace
 
 #[cfg(feature = "workspace")]
 pub use workspace::{
-    ConflictResolution, ExternalChangeOutcome, WorkspaceEditGroupId, WorkspaceEditReceipt,
+    ConflictResolution, ExternalChangeOutcome, FsEntry, FsEntryKind, WorkspaceEditGroupId,
+    WorkspaceEditReceipt,
 };
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
 pub use dream_buffer::recovery::PendingRecovery;

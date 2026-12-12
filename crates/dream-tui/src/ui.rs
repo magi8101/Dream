@@ -1,18 +1,18 @@
-use crate::app::{PromptState, TuiApp, ViewMode};
-use dream_kernel::{LineEnding, LineText};
+use crate::app::{FocusPane, PromptState, TuiApp, ViewMode};
+use dream_kernel::{FsEntryKind, LineEnding, LineText};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Paragraph};
 
-/// Renders the active `TuiApp` state into a `ratatui::Frame` using only
-/// `dream-kernel`'s viewport read APIs (`read_lines` / `read_bytes`).
+/// Renders the active `TuiApp` state (optional banner, folder explorer sidebar,
+/// text/hex editor viewport, and status bar) into a `ratatui::Frame`.
 pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
     let area = frame.area();
     let has_banner = !matches!(app.prompt, PromptState::None);
 
-    let chunks = if has_banner {
+    let vertical = if has_banner {
         Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -28,13 +28,11 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
             .split(area)
     };
 
-    let (banner_area, editor_area, status_area) = if has_banner {
-        (Some(chunks[0]), chunks[1], chunks[2])
+    let (banner_area, body_area, status_area) = if has_banner {
+        (Some(vertical[0]), vertical[1], vertical[2])
     } else {
-        (None, chunks[0], chunks[1])
+        (None, vertical[0], vertical[1])
     };
-
-    app.viewport_height = usize::from(editor_area.height).max(1);
 
     if let Some(b_area) = banner_area {
         let banner_text = match &app.prompt {
@@ -47,6 +45,22 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
                     .to_owned()
             }
+            PromptState::NewFile { base_dir, input } => {
+                format!(" NEW FILE in {}: {}_ (Enter/Esc) ", base_dir.display(), input)
+            }
+            PromptState::NewFolder { base_dir, input } => {
+                format!(
+                    " NEW FOLDER in {}: {}_ (Enter/Esc) ",
+                    base_dir.display(),
+                    input
+                )
+            }
+            PromptState::Rename { input, .. } => {
+                format!(" RENAME TO: {}_ (Enter/Esc) ", input)
+            }
+            PromptState::ConfirmDelete { name, .. } => {
+                format!(" DELETE '{}'? Press [y] to confirm or [n]/Esc to cancel ", name)
+            }
             PromptState::None => String::new(),
         };
         let banner = Paragraph::new(banner_text).style(
@@ -57,6 +71,102 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
         );
         frame.render_widget(banner, b_area);
     }
+
+    let (explorer_area, editor_area) = if app.show_explorer && body_area.width >= 40 {
+        let sidebar_width = (body_area.width / 4).clamp(22, 34);
+        let horiz = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(sidebar_width), Constraint::Min(10)])
+            .split(body_area);
+        (Some(horiz[0]), horiz[1])
+    } else {
+        (None, body_area)
+    };
+
+    if let Some(exp_area) = explorer_area {
+        render_explorer(app, frame, exp_area);
+    }
+
+    render_editor(app, frame, editor_area);
+    render_status_bar(app, frame, status_area);
+}
+
+fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
+    let focused = app.focus == FocusPane::Explorer;
+    let border_style = if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let root_label = app
+        .explorer
+        .root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| app.explorer.root.display().to_string());
+
+    let block = Block::default()
+        .title(format!(" {root_label} "))
+        .borders(Borders::RIGHT)
+        .border_style(border_style);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let visible_height = usize::from(inner.height).max(1);
+    app.explorer.ensure_visible(visible_height);
+
+    let mut lines = Vec::with_capacity(visible_height);
+    let end = (app.explorer.scroll_top + visible_height).min(app.explorer.rows.len());
+    for idx in app.explorer.scroll_top..end {
+        let row = &app.explorer.rows[idx];
+        let indent = "  ".repeat(row.depth);
+        let icon = match row.entry.kind {
+            FsEntryKind::Directory if row.expanded => "▾ ",
+            FsEntryKind::Directory => "▸ ",
+            FsEntryKind::Symlink => "@ ",
+            _ => "  ",
+        };
+        let suffix = if row.entry.kind == FsEntryKind::Directory {
+            "/"
+        } else {
+            ""
+        };
+        let text = format!("{indent}{icon}{}{suffix}", row.entry.name);
+
+        let style = if idx == app.explorer.selected {
+            if focused {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White).bg(Color::DarkGray)
+            }
+        } else if row.entry.kind == FsEntryKind::Directory {
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (empty folder)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_editor(app: &mut TuiApp, frame: &mut Frame<'_>, editor_area: Rect) {
+    app.viewport_height = usize::from(editor_area.height).max(1);
 
     let Ok(info) = app.buffer_info() else {
         return;
@@ -94,29 +204,30 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
 
             frame.render_widget(Paragraph::new(rendered), editor_area);
 
-            // Place terminal cursor inside editor viewport
-            let (cur_line, cur_col_bytes) = app.cursor_line_col();
-            if cur_line >= app.scroll_top && cur_line < app.scroll_top + app.viewport_height {
-                let rel_y = (cur_line - app.scroll_top) as u16;
-                let col_chars = app
-                    .kernel
-                    .line_content_range(app.buffer_id, cur_line)
-                    .ok()
-                    .and_then(|r| {
-                        let slice_end = (r.start + cur_col_bytes).min(r.end);
-                        let bytes = app
-                            .kernel
-                            .read_bytes(app.buffer_id, Some(info.rev), r.start..slice_end)
-                            .ok()?;
-                        Some(String::from_utf8_lossy(&bytes).chars().count())
-                    })
-                    .unwrap_or(0);
-                let x = editor_area
-                    .x
-                    .saturating_add((gutter_width + 1 + col_chars) as u16)
-                    .min(editor_area.x + editor_area.width.saturating_sub(1));
-                let y = editor_area.y.saturating_add(rel_y);
-                frame.set_cursor_position((x, y));
+            if app.focus == FocusPane::Editor {
+                let (cur_line, cur_col_bytes) = app.cursor_line_col();
+                if cur_line >= app.scroll_top && cur_line < app.scroll_top + app.viewport_height {
+                    let rel_y = (cur_line - app.scroll_top) as u16;
+                    let col_chars = app
+                        .kernel
+                        .line_content_range(app.buffer_id, cur_line)
+                        .ok()
+                        .and_then(|r| {
+                            let slice_end = (r.start + cur_col_bytes).min(r.end);
+                            let bytes = app
+                                .kernel
+                                .read_bytes(app.buffer_id, Some(info.rev), r.start..slice_end)
+                                .ok()?;
+                            Some(String::from_utf8_lossy(&bytes).chars().count())
+                        })
+                        .unwrap_or(0);
+                    let x = editor_area
+                        .x
+                        .saturating_add((gutter_width + 1 + col_chars) as u16)
+                        .min(editor_area.x + editor_area.width.saturating_sub(1));
+                    let y = editor_area.y.saturating_add(rel_y);
+                    frame.set_cursor_position((x, y));
+                }
             }
         }
         ViewMode::Hex => {
@@ -166,8 +277,12 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
             frame.render_widget(Paragraph::new(rendered), editor_area);
         }
     }
+}
 
-    // Status bar
+fn render_status_bar(app: &TuiApp, frame: &mut Frame<'_>, status_area: Rect) {
+    let Ok(info) = app.buffer_info() else {
+        return;
+    };
     let dirty_mark = if info.is_dirty { "*" } else { "" };
     let eol = match info.line_ending {
         LineEnding::Lf => "LF",
@@ -178,9 +293,13 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
         ViewMode::Text => "TEXT",
         ViewMode::Hex => "HEX",
     };
+    let pane = match app.focus {
+        FocusPane::Explorer => "EXPLORER (n:file m:dir r:rename d:del .:hidden)",
+        FocusPane::Editor => "EDITOR",
+    };
     let (ln, col) = app.cursor_line_col();
     let status = format!(
-        " {}{} | Ln {}, Col {} | {:?} {} | {} | {} ",
+        " {}{} | Ln {}, Col {} | {:?} {} | {} | {} | {} ",
         info.name,
         dirty_mark,
         ln + 1,
@@ -188,6 +307,7 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
         info.charset,
         eol,
         mode,
+        pane,
         app.status_message
     );
     let bar = Paragraph::new(status).style(Style::default().fg(Color::Black).bg(Color::Gray));

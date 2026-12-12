@@ -58,6 +58,25 @@ pub enum ExternalChangeOutcome {
     ConflictFlagged,
 }
 
+/// Kind of filesystem entry returned by [`Kernel::list_directory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum FsEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+/// Single directory entry returned by [`Kernel::list_directory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: FsEntryKind,
+    pub size: u64,
+}
+
 /// How the user chooses to resolve an external on-disk conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -317,6 +336,95 @@ impl Kernel {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_recovery_snapshot(&self, snapshot_path: &Path) -> Result<(), KernelError> {
         dream_buffer::recovery::clear_snapshot(snapshot_path)?;
+        Ok(())
+    }
+
+    /// Lists entries in `dir`, sorted with directories first and then case-insensitively by name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn list_directory(&self, dir: &Path) -> Result<Vec<FsEntry>, KernelError> {
+        let mut entries = Vec::new();
+        for item in std::fs::read_dir(dir)? {
+            let item = item?;
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            let meta = std::fs::symlink_metadata(&path).ok();
+            let (kind, size) = match meta {
+                Some(m) => {
+                    let ft = m.file_type();
+                    let kind = if ft.is_dir() {
+                        FsEntryKind::Directory
+                    } else if ft.is_file() {
+                        FsEntryKind::File
+                    } else if ft.is_symlink() {
+                        // Follow symlink target to see if it points to a directory
+                        if std::fs::metadata(&path).map(|t| t.is_dir()).unwrap_or(false) {
+                            FsEntryKind::Directory
+                        } else {
+                            FsEntryKind::Symlink
+                        }
+                    } else {
+                        FsEntryKind::Other
+                    };
+                    (kind, m.len())
+                }
+                None => (FsEntryKind::Other, 0),
+            };
+            entries.push(FsEntry {
+                name,
+                path,
+                kind,
+                size,
+            });
+        }
+        entries.sort_by(|a, b| {
+            let a_dir = a.kind == FsEntryKind::Directory;
+            let b_dir = b.kind == FsEntryKind::Directory;
+            b_dir
+                .cmp(&a_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(entries)
+    }
+
+    /// Creates a new empty file at `path`, failing if it already exists.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn create_file(&self, path: &Path) -> Result<(), KernelError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(())
+    }
+
+    /// Creates a directory (and any missing parent directories) at `path`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn create_dir(&self, path: &Path) -> Result<(), KernelError> {
+        std::fs::create_dir_all(path)?;
+        Ok(())
+    }
+
+    /// Renames a file or directory from `from` to `to`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn rename_path(&self, from: &Path, to: &Path) -> Result<(), KernelError> {
+        std::fs::rename(from, to)?;
+        Ok(())
+    }
+
+    /// Deletes a file or directory at `path`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn delete_path(&self, path: &Path) -> Result<(), KernelError> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
         Ok(())
     }
 
