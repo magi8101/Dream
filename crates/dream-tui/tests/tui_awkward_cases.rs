@@ -420,7 +420,6 @@ fn test_tui_help_panel_find_goto_kill_yank_and_save_as() {
 #[test]
 fn test_tui_unbracketed_crlf_coalescing_and_save_as_confinement_toctou() {
     let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
     let rec_dir = dir.path().join("rec");
     let file = dir.path().join("work.txt");
     std::fs::write(&file, b"ab").unwrap();
@@ -452,6 +451,7 @@ fn test_tui_unbracketed_crlf_coalescing_and_save_as_confinement_toctou() {
     // Save As TOCTOU symlink swap during overwrite confirmation must be refused
     #[cfg(unix)]
     {
+        let outside = tempfile::tempdir().unwrap();
         let existing = dir.path().join("existing.txt");
         let precious = outside.path().join("precious.txt");
         std::fs::write(&existing, b"old\n").unwrap();
