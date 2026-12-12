@@ -201,50 +201,53 @@ fn test_trust_token_revocation_and_hardlink_alias_detection() {
     assert!(token2.is_active());
 
     // Decoration rollback on failed workspace edit + clear on disk reload shrink
-    let comp = k.register_declarative_component("diag");
-    let a = k
-        .open_buffer(BufferSource::from_bytes("a.txt", b"hello world"))
-        .unwrap();
-    let bin = k
-        .open_buffer(BufferSource::from_bytes("b.bin", b"\x00\xff"))
-        .unwrap();
-    let rev_a = k.buffer_info(a).unwrap().rev;
-    k.set_decorations(
-        comp,
-        a,
-        rev_a,
-        vec![dream_kernel::DecorationItem {
-            range: 6..11,
-            kind: dream_kernel::DecorationKind::Warning,
-            message: Some("world".to_owned()),
-        }],
-    )
-    .unwrap();
-    let fail = k.apply_workspace_edit(vec![
-        (
+    #[cfg(feature = "extensibility")]
+    {
+        let comp = k.register_declarative_component("diag");
+        let a = k
+            .open_buffer(BufferSource::from_bytes("a.txt", b"hello world"))
+            .unwrap();
+        let bin = k
+            .open_buffer(BufferSource::from_bytes("b.bin", b"\x00\xff"))
+            .unwrap();
+        let rev_a = k.buffer_info(a).unwrap().rev;
+        k.set_decorations(
+            comp,
             a,
-            EditOp::ReplaceBytes {
-                range: 0..0,
-                bytes: b">>> ".to_vec(),
-            },
-        ),
-        (
-            bin,
-            EditOp::ReplaceBytes {
-                range: 0..0,
-                bytes: b"X".to_vec(),
-            },
-        ),
-    ]);
-    assert!(matches!(fail, Err(KernelError::NotEditableText)));
-    // Decoration must be rolled back to 6..11, not drifted to 10..15
-    assert_eq!(k.decorations_for(a).unwrap()[0].range, 6..11);
-    // Clean disk reload shrinking buffer must clear stale OOB decorations
-    assert_eq!(
-        k.apply_disk_change(a, b"hi").unwrap(),
-        ExternalChangeOutcome::Reloaded
-    );
-    assert!(k.decorations_for(a).unwrap().is_empty());
+            rev_a,
+            vec![dream_kernel::DecorationItem {
+                range: 6..11,
+                kind: dream_kernel::DecorationKind::Warning,
+                message: Some("world".to_owned()),
+            }],
+        )
+        .unwrap();
+        let fail = k.apply_workspace_edit(vec![
+            (
+                a,
+                EditOp::ReplaceBytes {
+                    range: 0..0,
+                    bytes: b">>> ".to_vec(),
+                },
+            ),
+            (
+                bin,
+                EditOp::ReplaceBytes {
+                    range: 0..0,
+                    bytes: b"X".to_vec(),
+                },
+            ),
+        ]);
+        assert!(matches!(fail, Err(KernelError::NotEditableText)));
+        // Decoration must be rolled back to 6..11, not drifted to 10..15
+        assert_eq!(k.decorations_for(a).unwrap()[0].range, 6..11);
+        // Clean disk reload shrinking buffer must clear stale OOB decorations
+        assert_eq!(
+            k.apply_disk_change(a, b"hi").unwrap(),
+            ExternalChangeOutcome::Reloaded
+        );
+        assert!(k.decorations_for(a).unwrap().is_empty());
+    }
 
     #[cfg(unix)]
     {
