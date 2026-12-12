@@ -172,6 +172,7 @@ fn test_tui_simulated_crash_shows_recovery_prompt_and_restores_edits() {
             app.handle_key(key(KeyCode::Char(ch)));
         }
         assert!(app.buffer_info().unwrap().is_dirty);
+        app.flush_recovery_if_needed();
         // Crash before Ctrl+S!
     }
 
@@ -181,9 +182,10 @@ fn test_tui_simulated_crash_shows_recovery_prompt_and_restores_edits() {
     let frame = render_to_string(&mut reopened, 90, 6);
     assert!(frame.contains("RECOVERY"));
 
-    // Press 'r' to recover unsaved edits
+    // Press 'r' to recover unsaved edits -> restored buffer MUST be marked dirty
     reopened.handle_key(key(KeyCode::Char('r')));
     assert_eq!(reopened.prompt, PromptState::None);
+    assert!(reopened.buffer_info().unwrap().is_dirty);
     assert_eq!(
         &*reopened.kernel.snapshot_buffer(reopened.buffer_id).unwrap().bytes,
         b"original + unsaved"
@@ -220,8 +222,8 @@ fn test_tui_folder_explorer_expand_open_create_rename_delete() {
     assert!(frame.contains("src/"));
     assert!(frame.contains("fn main() {}"));
 
-    // Switch back to Explorer with Tab, create a new file 'hello.txt' via 'n'
-    app.handle_key(key(KeyCode::Tab));
+    // Switch back to Explorer with F6, create a new file 'hello.txt' via 'n'
+    app.handle_key(key(KeyCode::F(6)));
     assert_eq!(app.focus, FocusPane::Explorer);
     app.handle_key(key(KeyCode::Char('n')));
     for ch in "hello.txt".chars() {
@@ -232,7 +234,7 @@ fn test_tui_folder_explorer_expand_open_create_rename_delete() {
     assert_eq!(app.buffer_info().unwrap().name, "hello.txt");
 
     // Switch to Explorer, create a new folder 'utils' via 'm'
-    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::F(6)));
     app.handle_key(key(KeyCode::Char('m')));
     for ch in "utils".chars() {
         app.handle_key(key(KeyCode::Char(ch)));
@@ -252,9 +254,16 @@ fn test_tui_folder_explorer_expand_open_create_rename_delete() {
     assert!(dir.path().join("src/helpers").is_dir());
     assert!(!dir.path().join("src/utils").exists());
 
-    // Delete 'helpers' via 'd' + 'y'
+    // Delete 'helpers' via 'd': Ctrl+Y must NOT confirm, plain 'y' confirms
     app.handle_key(key(KeyCode::Char('d')));
-    assert!(matches!(app.prompt, PromptState::ConfirmDelete { .. }));
+    assert!(matches!(
+        app.prompt,
+        PromptState::ConfirmDelete { is_dir: true, .. }
+    ));
+    let del_frame = render_to_string(&mut app, 100, 8);
+    assert!(del_frame.contains("DELETE DIRECTORY RECURSIVELY"));
+    app.handle_key(ctrl('y'));
+    assert!(dir.path().join("src/helpers").is_dir(), "Ctrl+Y must not confirm delete");
     app.handle_key(key(KeyCode::Char('y')));
     assert!(!dir.path().join("src/helpers").exists());
 
@@ -262,6 +271,66 @@ fn test_tui_folder_explorer_expand_open_create_rename_delete() {
     app.handle_key(ctrl('b'));
     assert!(!app.show_explorer);
     assert_eq!(app.focus, FocusPane::Editor);
+}
+
+#[test]
+fn test_tui_adversarial_p0_modifiers_paste_escape_sanitization_and_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    let file_a = dir.path().join("aaa.txt");
+    let file_b = dir.path().join("bbb.txt");
+    std::fs::write(&file_a, b"orig\n").unwrap();
+    std::fs::write(&file_b, b"other\n").unwrap();
+
+    let mut app = TuiApp::open(Some(file_a.clone()), rec_dir).unwrap();
+
+    // 1. Unhandled Ctrl/Alt keys must NEVER type letters into the document
+    for c in ['c', 'd', 'v', 'x', 'j'] {
+        app.handle_key(ctrl(c));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"orig\n"
+    );
+
+    // 2. Bracketed paste inserts atomically without corrupting newlines, and Tab inserts '\t'
+    app.handle_key(key(KeyCode::End));
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_paste("line1\nline2\r\nline3");
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"orig\tline1\nline2\nline3\n"
+    );
+
+    // 3. Opening another file while dirty prompts instead of silently discarding edits
+    app.request_open_file(&file_b).unwrap();
+    assert!(matches!(app.prompt, PromptState::ConfirmDiscardAndOpen { .. }));
+    app.handle_key(key(KeyCode::Char('n')));
+    assert_eq!(app.buffer_info().unwrap().name, "aaa.txt");
+
+    // 4. Terminal escape sequences (OSC 52 / CSI) are sanitized in rendered frames
+    let esc_file = dir.path().join("esc.txt");
+    std::fs::write(&esc_file, b"\x1b]52;c;AAAA\x07\x1b[31mred\n").unwrap();
+    app.open_file_in_editor(&esc_file).unwrap();
+    let frame = render_to_string(&mut app, 90, 8);
+    assert!(!frame.contains('\x1b'), "raw ESC must never reach terminal buffer");
+    assert!(frame.contains("^[]52;c;AAAA^G^[[31mred"));
+
+    // 5. Explorer path traversal is blocked
+    app.handle_key(key(KeyCode::F(6)));
+    app.handle_key(key(KeyCode::Char('n')));
+    for ch in "../escape.txt".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+    assert!(app.status_message.contains("Blocked"));
+
+    // 6. Ctrl+Q quits even from inside a prompt
+    app.handle_key(ctrl('f'));
+    assert!(matches!(app.prompt, PromptState::Find { .. }));
+    assert!(app.handle_key(ctrl('q')));
 }
 
 #[test]

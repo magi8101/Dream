@@ -6,6 +6,28 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
+/// Sanitizes arbitrary untrusted text (buffer content, filenames, banners, status)
+/// so C0/C1/ESC/OSC/CSI/DCS/APC terminal escape sequences can never be injected
+/// into the host terminal emulator.
+#[must_use]
+pub fn sanitize_for_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\t' => out.push_str("    "),
+            '\x1b' => out.push_str("^["),
+            '\x00'..='\x1f' => {
+                out.push('^');
+                out.push(char::from(ch as u8 + b'@'));
+            }
+            '\x7f' => out.push_str("^?"),
+            '\u{0080}'..='\u{009f}' => out.push('\u{FFFD}'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Renders the active `TuiApp` state (optional banner, folder explorer sidebar,
 /// text/hex editor viewport, and status bar) into a `ratatui::Frame`.
 pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
@@ -38,38 +60,66 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
         let banner_text = match &app.prompt {
             PromptState::PendingRecovery(rec) => format!(
                 " RECOVERY: Unsaved snapshot found for '{}' ({} bytes) — [R]ecover / [D]iscard ",
-                rec.doc_id,
+                sanitize_for_terminal(&rec.doc_id),
                 rec.bytes.len()
             ),
             PromptState::DiskConflict => {
                 " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
                     .to_owned()
             }
-            PromptState::NewFile { base_dir, input } => {
-                format!(" NEW FILE in {}: {}_ (Enter/Esc) ", base_dir.display(), input)
-            }
-            PromptState::NewFolder { base_dir, input } => {
-                format!(
-                    " NEW FOLDER in {}: {}_ (Enter/Esc) ",
-                    base_dir.display(),
-                    input
-                )
-            }
+            PromptState::ConfirmDiscardAndOpen { path } => format!(
+                " UNSAVED CHANGES: Discard edits and open '{}'? [y]es / [n]o ",
+                sanitize_for_terminal(&path.display().to_string())
+            ),
+            PromptState::ConfirmOverwriteSaveAs { path } => format!(
+                " OVERWRITE '{}'? File already exists — [y]es / [n]o ",
+                sanitize_for_terminal(&path.display().to_string())
+            ),
+            PromptState::NewFile { base_dir, input } => format!(
+                " NEW FILE in {}: {}_ (Enter/Esc) ",
+                sanitize_for_terminal(&base_dir.display().to_string()),
+                sanitize_for_terminal(input)
+            ),
+            PromptState::NewFolder { base_dir, input } => format!(
+                " NEW FOLDER in {}: {}_ (Enter/Esc) ",
+                sanitize_for_terminal(&base_dir.display().to_string()),
+                sanitize_for_terminal(input)
+            ),
             PromptState::Rename { input, .. } => {
-                format!(" RENAME TO: {}_ (Enter/Esc) ", input)
+                format!(" RENAME TO: {}_ (Enter/Esc) ", sanitize_for_terminal(input))
             }
-            PromptState::ConfirmDelete { name, .. } => {
-                format!(" DELETE '{}'? Press [y] to confirm or [n]/Esc to cancel ", name)
+            PromptState::ConfirmDelete {
+                name,
+                is_dir,
+                item_count,
+                ..
+            } => {
+                let safe = sanitize_for_terminal(name);
+                if *is_dir {
+                    let count_str = if *item_count >= 1000 {
+                        "1000+".to_owned()
+                    } else {
+                        item_count.to_string()
+                    };
+                    format!(
+                        " DELETE DIRECTORY RECURSIVELY '{safe}' ({count_str} items)? Press [y] to confirm or [n]/Esc "
+                    )
+                } else {
+                    format!(" DELETE '{safe}'? Press [y] to confirm or [n]/Esc to cancel ")
+                }
             }
-            PromptState::Find { input } => {
-                format!(" FIND: {}_ (Enter to search, Esc to cancel) ", input)
-            }
-            PromptState::GotoLine { input } => {
-                format!(" GOTO LINE: {}_ (Enter to jump, Esc to cancel) ", input)
-            }
-            PromptState::SaveAs { input } => {
-                format!(" SAVE AS: {}_ (Enter to save, Esc to cancel) ", input)
-            }
+            PromptState::Find { input } => format!(
+                " FIND: {}_ (Enter to search, Esc to cancel) ",
+                sanitize_for_terminal(input)
+            ),
+            PromptState::GotoLine { input } => format!(
+                " GOTO LINE: {}_ (Enter to jump, Esc to cancel) ",
+                sanitize_for_terminal(input)
+            ),
+            PromptState::SaveAs { input } => format!(
+                " SAVE AS: {}_ (Enter to save, Esc to cancel) ",
+                sanitize_for_terminal(input)
+            ),
             PromptState::None => String::new(),
         };
         let banner = Paragraph::new(banner_text).style(
@@ -120,9 +170,9 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         )),
         Line::from("  F1 / ? (Explorer)   Toggle this Help & Keybindings panel"),
         Line::from("  Ctrl+B              Toggle Folder Explorer sidebar"),
-        Line::from("  Tab                 Switch focus between Explorer and Editor"),
+        Line::from("  F6 / Ctrl+W         Switch focus between Explorer and Editor"),
         Line::from("  Ctrl+S / F2         Save / Save As (atomic write)"),
-        Line::from("  Ctrl+H              Toggle Text / Hex view (binary auto-Hex)"),
+        Line::from("  F4                  Toggle Text / Hex view (binary auto-Hex)"),
         Line::from("  Ctrl+Q              Quit (press twice if unsaved changes)"),
         Line::from(""),
         Line::from(Span::styled(
@@ -169,13 +219,14 @@ fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
 
-    let root_label = app
-        .explorer
-        .root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| app.explorer.root.display().to_string());
+    let root_label = sanitize_for_terminal(
+        &app.explorer
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| app.explorer.root.display().to_string()),
+    );
 
     let block = Block::default()
         .title(format!(" {root_label} "))
@@ -203,7 +254,8 @@ fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
         } else {
             ""
         };
-        let text = format!("{indent}{icon}{}{suffix}", row.entry.name);
+        let safe_name = sanitize_for_terminal(&row.entry.name);
+        let text = format!("{indent}{icon}{safe_name}{suffix}");
 
         let style = if idx == app.explorer.selected {
             if focused {
@@ -259,8 +311,8 @@ fn render_editor(app: &mut TuiApp, frame: &mut Frame<'_>, editor_area: Rect) {
             for (idx, line) in lines.into_iter().enumerate() {
                 let line_no = app.scroll_top + idx + 1;
                 let text = match line {
-                    LineText::Utf8(s) => s,
-                    LineText::Raw(b) => String::from_utf8_lossy(&b).into_owned(),
+                    LineText::Utf8(s) => sanitize_for_terminal(&s),
+                    LineText::Raw(b) => sanitize_for_terminal(&String::from_utf8_lossy(&b)),
                     _ => String::new(),
                 };
                 rendered.push(Line::from(vec![
@@ -288,7 +340,8 @@ fn render_editor(app: &mut TuiApp, frame: &mut Frame<'_>, editor_area: Rect) {
                                 .kernel
                                 .read_bytes(app.buffer_id, Some(info.rev), r.start..slice_end)
                                 .ok()?;
-                            Some(String::from_utf8_lossy(&bytes).chars().count())
+                            let safe = sanitize_for_terminal(&String::from_utf8_lossy(&bytes));
+                            Some(safe.chars().count())
                         })
                         .unwrap_or(0);
                     let x = editor_area
@@ -370,7 +423,7 @@ fn render_status_bar(app: &TuiApp, frame: &mut Frame<'_>, status_area: Rect) {
     let (ln, col) = app.cursor_line_col();
     let status = format!(
         " {}{} | Ln {}, Col {} | {:?} {} | {} | {} | {} ",
-        info.name,
+        sanitize_for_terminal(&info.name),
         dirty_mark,
         ln + 1,
         col + 1,
@@ -378,7 +431,7 @@ fn render_status_bar(app: &TuiApp, frame: &mut Frame<'_>, status_area: Rect) {
         eol,
         mode,
         pane,
-        app.status_message
+        sanitize_for_terminal(&app.status_message)
     );
     let bar = Paragraph::new(status).style(Style::default().fg(Color::Black).bg(Color::Gray));
     frame.render_widget(bar, status_area);

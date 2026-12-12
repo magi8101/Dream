@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -9,7 +11,7 @@ use dream_kernel::kernel_api_version;
 use dream_tui::{TuiApp, ViewMode, ui};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -17,7 +19,7 @@ const HELP_TEXT: &str = "\
 Dream TUI — Minimal cross-OS terminal editor & folder explorer on dream-kernel
 
 USAGE:
-    dream-tui [OPTIONS] [PATH]
+    dream-tui [OPTIONS] [--] [PATH]
 
 ARGS:
     [PATH]              File to open, directory to explore, or omit for scratch buffer
@@ -27,20 +29,22 @@ OPTIONS:
     -V, --version       Print version and dream-kernel ABI version
         --hex           Start in Hex view mode
         --no-explorer   Start with the Folder Explorer sidebar hidden
+        --              End of options (allows opening filenames starting with '-')
 
 KEYBINDINGS:
   Global:
     F1                  Toggle in-app Help & Keybindings panel
     Ctrl+B              Toggle Folder Explorer sidebar
-    Tab                 Switch focus between Folder Explorer and Editor
+    F6 / Ctrl+W         Switch focus between Folder Explorer and Editor
     Ctrl+S / F2         Save / Save As (atomic write)
-    Ctrl+H              Toggle Text / Hex view (binary files auto-open in Hex)
+    F4                  Toggle Text / Hex view (binary files auto-open in Hex)
     Ctrl+Q              Quit (press twice if buffer has unsaved changes)
 
   Editor (Modern + QEmacs-style):
     Arrows, PgUp/PgDn   Move cursor and scroll viewport
     Home / Ctrl+A       Beginning of line
     End  / Ctrl+E       End of line (preserves CRLF/LF/Mixed)
+    Tab                 Insert tab character
     Ctrl+K / Ctrl+U     Kill to end of line / Yank from kill ring
     Ctrl+Z / Ctrl+Y     Undo / Redo
     Ctrl+F / F3         Find / Find Next
@@ -57,45 +61,93 @@ KEYBINDINGS:
     ?                   Open Help panel
 ";
 
+fn default_recovery_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("dream").join("recovery");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("dream")
+                .join("recovery");
+        }
+    }
+    if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("dream").join("recovery");
+        }
+    }
+    std::env::temp_dir().join("dream-tui-recovery")
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut file_arg: Option<PathBuf> = None;
     let mut start_hex = false;
     let mut hide_explorer = false;
+    let mut after_double_dash = false;
 
     for arg in std::env::args_os().skip(1) {
-        if let Some(s) = arg.to_str() {
-            match s {
-                "-h" | "--help" => {
-                    print!("{HELP_TEXT}");
-                    return Ok(());
+        if !after_double_dash {
+            if let Some(s) = arg.to_str() {
+                match s {
+                    "--" => {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    "-h" | "--help" => {
+                        print!("{HELP_TEXT}");
+                        return Ok(());
+                    }
+                    "-V" | "--version" => {
+                        let (maj, min, pat) = kernel_api_version();
+                        println!(
+                            "dream-tui {} (dream-kernel ABI {maj}.{min}.{pat})",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                        return Ok(());
+                    }
+                    "--hex" => {
+                        start_hex = true;
+                        continue;
+                    }
+                    "--no-explorer" => {
+                        hide_explorer = true;
+                        continue;
+                    }
+                    _ if s.starts_with('-') => {
+                        eprintln!(
+                            "dream-tui: unknown option '{}'\nRun `dream-tui --help` for usage.",
+                            ui::sanitize_for_terminal(s)
+                        );
+                        std::process::exit(2);
+                    }
+                    _ => {}
                 }
-                "-V" | "--version" => {
-                    let (maj, min, pat) = kernel_api_version();
-                    println!(
-                        "dream-tui {} (dream-kernel ABI {maj}.{min}.{pat})",
-                        env!("CARGO_PKG_VERSION")
-                    );
-                    return Ok(());
-                }
-                "--hex" => {
-                    start_hex = true;
-                    continue;
-                }
-                "--no-explorer" => {
-                    hide_explorer = true;
-                    continue;
-                }
-                _ if s.starts_with('-') => {
-                    eprintln!("dream-tui: unknown option '{s}'\nRun `dream-tui --help` for usage.");
-                    std::process::exit(2);
-                }
-                _ => {}
             }
+        }
+        if file_arg.is_some() {
+            eprintln!("dream-tui: expected at most one PATH argument\nRun `dream-tui --help` for usage.");
+            std::process::exit(2);
         }
         file_arg = Some(PathBuf::from(arg));
     }
 
-    let recovery_dir = std::env::temp_dir().join("dream-tui-recovery");
+    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+        eprintln!("dream-tui: interactive terminal (TTY) required");
+        std::process::exit(1);
+    }
+
+    let recovery_dir = default_recovery_dir();
     let mut app = TuiApp::open(file_arg, recovery_dir)?;
     if start_hex {
         app.view_mode = ViewMode::Hex;
@@ -104,17 +156,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.show_explorer = false;
     }
 
+    // Restore terminal cleanly if a panic occurs
+    let orig_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        orig_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let run_res = run_loop(&mut terminal, &mut app);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    app.flush_recovery_if_needed();
+    restore_terminal();
+    let _ = terminal.show_cursor();
 
     run_res?;
     Ok(())
@@ -125,6 +184,7 @@ fn run_loop(
     app: &mut TuiApp,
 ) -> io::Result<()> {
     let mut last_disk_check = Instant::now();
+    let mut last_recovery_flush = Instant::now();
     let mut needs_redraw = true;
 
     loop {
@@ -141,11 +201,21 @@ fn run_loop(
                     }
                     needs_redraw = true;
                 }
+                Event::Paste(text) => {
+                    app.handle_paste(&text);
+                    needs_redraw = true;
+                }
                 Event::Resize(_, _) => {
                     needs_redraw = true;
                 }
                 _ => {}
             }
+        }
+
+        // Debounced crash-recovery snapshot (at most every 2s instead of every keystroke)
+        if app.recovery_dirty && last_recovery_flush.elapsed() >= Duration::from_secs(2) {
+            app.flush_recovery_if_needed();
+            last_recovery_flush = Instant::now();
         }
 
         if last_disk_check.elapsed() >= Duration::from_secs(1) {

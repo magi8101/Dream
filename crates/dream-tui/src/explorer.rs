@@ -21,6 +21,9 @@ pub struct FolderExplorer {
     pub show_hidden: bool,
 }
 
+const MAX_EXPLORER_DEPTH: usize = 16;
+const MAX_EXPLORER_ROWS: usize = 5_000;
+
 impl FolderExplorer {
     /// Creates an explorer rooted at `root` and loads its initial entries via `kernel`.
     #[must_use]
@@ -58,10 +61,16 @@ impl FolderExplorer {
     }
 
     fn collect_dir(&mut self, kernel: &Kernel, dir: &Path, depth: usize) {
+        if depth > MAX_EXPLORER_DEPTH || self.rows.len() >= MAX_EXPLORER_ROWS {
+            return;
+        }
         let Ok(entries) = kernel.list_directory(dir) else {
             return;
         };
         for entry in entries {
+            if self.rows.len() >= MAX_EXPLORER_ROWS {
+                break;
+            }
             if !self.show_hidden && entry.name.starts_with('.') {
                 continue;
             }
