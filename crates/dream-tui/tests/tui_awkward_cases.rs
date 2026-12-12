@@ -1,0 +1,191 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use dream_kernel::ExternalChangeOutcome;
+use dream_tui::{PromptState, TuiApp, ViewMode, ui};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn render_to_string(app: &mut TuiApp, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::render(app, f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn test_tui_edit_undo_redo_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.txt");
+    let rec_dir = dir.path().join("rec");
+    std::fs::write(&file, b"hello").unwrap();
+
+    let mut app = TuiApp::open(Some(file.clone()), rec_dir).unwrap();
+    app.handle_key(key(KeyCode::End));
+    for ch in " dream".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert!(app.buffer_info().unwrap().is_dirty);
+
+    // Undo 'm', redo 'm', then save
+    app.handle_key(ctrl('z'));
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"hello drea"
+    );
+    app.handle_key(ctrl('y'));
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"hello dream"
+    );
+    app.handle_key(ctrl('s'));
+    assert!(!app.buffer_info().unwrap().is_dirty);
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello dream");
+}
+
+#[test]
+fn test_tui_awkward_crlf_and_mixed_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mixed.txt");
+    let rec_dir = dir.path().join("rec");
+    std::fs::write(&file, b"first\r\nsecond\n").unwrap();
+
+    let mut app = TuiApp::open(Some(file.clone()), rec_dir).unwrap();
+    // Move to end of line 0 ("first", which has \r\n) and press Enter + type "mid"
+    app.handle_key(key(KeyCode::End));
+    app.handle_key(key(KeyCode::Enter));
+    for ch in "mid".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(ctrl('s'));
+
+    // Line 0's CRLF is preserved, new line inherits CRLF, and line 2's LF stays untouched
+    assert_eq!(std::fs::read(&file).unwrap(), b"first\r\nmid\r\nsecond\n");
+}
+
+#[test]
+fn test_tui_awkward_invalid_utf8_opens_in_hex_without_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("blob.bin");
+    let rec_dir = dir.path().join("rec");
+    let raw = b"\x7fELF\x00\xff\xfe\nhello\n";
+    std::fs::write(&file, raw).unwrap();
+
+    let mut app = TuiApp::open(Some(file.clone()), rec_dir).unwrap();
+    assert_eq!(app.view_mode, ViewMode::Hex);
+
+    let frame = render_to_string(&mut app, 80, 8);
+    assert!(frame.contains("00000000: 7f 45 4c 46 00 ff fe"));
+    assert!(frame.contains("HEX"));
+
+    // Raw bytes remain completely untouched
+    assert_eq!(&*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes, raw);
+}
+
+#[test]
+fn test_tui_awkward_huge_10mib_file_viewport_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("huge.log");
+    let rec_dir = dir.path().join("rec");
+
+    // 10 MiB file (~300,000 lines)
+    let line = b"2026-12-12 INFO dream log entry 00\n";
+    let mut raw = Vec::with_capacity(10 * 1024 * 1024 + line.len());
+    while raw.len() < 10 * 1024 * 1024 {
+        raw.extend_from_slice(line);
+    }
+    std::fs::write(&file, &raw).unwrap();
+
+    let mut app = TuiApp::open(Some(file), rec_dir).unwrap();
+    let info = app.buffer_info().unwrap();
+    assert!(info.byte_len >= 10 * 1024 * 1024);
+
+    // Jump deep into the file and render only the visible viewport rows
+    app.scroll_top = 150_000;
+    let frame = render_to_string(&mut app, 80, 10);
+    assert!(frame.contains("150001 2026-12-12 INFO dream log entry 00"));
+}
+
+#[test]
+fn test_tui_awkward_disk_change_clean_reload_and_dirty_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("watched.txt");
+    let rec_dir = dir.path().join("rec");
+    std::fs::write(&file, b"v1\n").unwrap();
+
+    let mut app = TuiApp::open(Some(file.clone()), rec_dir).unwrap();
+
+    // 1. Clean buffer + external write -> auto-reload
+    std::fs::write(&file, b"v2 from git\n").unwrap();
+    assert_eq!(app.poll_disk_change().unwrap(), ExternalChangeOutcome::Reloaded);
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"v2 from git\n"
+    );
+
+    // 2. Dirty buffer + external write -> Conflict prompt banner
+    app.handle_key(key(KeyCode::Char('!')));
+    std::fs::write(&file, b"v3 external\n").unwrap();
+    assert_eq!(
+        app.poll_disk_change().unwrap(),
+        ExternalChangeOutcome::ConflictFlagged
+    );
+    assert_eq!(app.prompt, PromptState::DiskConflict);
+    let frame = render_to_string(&mut app, 90, 6);
+    assert!(frame.contains("CONFLICT"));
+
+    // Press 'k' to keep in-memory edits
+    app.handle_key(key(KeyCode::Char('k')));
+    assert_eq!(app.prompt, PromptState::None);
+    assert_eq!(
+        &*app.kernel.snapshot_buffer(app.buffer_id).unwrap().bytes,
+        b"!v2 from git\n"
+    );
+}
+
+#[test]
+fn test_tui_simulated_crash_shows_recovery_prompt_and_restores_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("crash.txt");
+    let rec_dir = dir.path().join("rec");
+    std::fs::write(&file, b"original").unwrap();
+
+    // Session 1: edit without saving, then drop (simulated crash)
+    {
+        let mut app = TuiApp::open(Some(file.clone()), rec_dir.clone()).unwrap();
+        app.handle_key(key(KeyCode::End));
+        for ch in " + unsaved".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.buffer_info().unwrap().is_dirty);
+        // Crash before Ctrl+S!
+    }
+
+    // Session 2: reopen same file -> recovery prompt appears
+    let mut reopened = TuiApp::open(Some(file.clone()), rec_dir).unwrap();
+    assert!(matches!(reopened.prompt, PromptState::PendingRecovery(_)));
+    let frame = render_to_string(&mut reopened, 90, 6);
+    assert!(frame.contains("RECOVERY"));
+
+    // Press 'r' to recover unsaved edits
+    reopened.handle_key(key(KeyCode::Char('r')));
+    assert_eq!(reopened.prompt, PromptState::None);
+    assert_eq!(
+        &*reopened.kernel.snapshot_buffer(reopened.buffer_id).unwrap().bytes,
+        b"original + unsaved"
+    );
+}

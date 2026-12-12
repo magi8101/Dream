@@ -1,0 +1,195 @@
+use crate::app::{PromptState, TuiApp, ViewMode};
+use dream_kernel::{LineEnding, LineText};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+/// Renders the active `TuiApp` state into a `ratatui::Frame` using only
+/// `dream-kernel`'s viewport read APIs (`read_lines` / `read_bytes`).
+pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
+    let area = frame.area();
+    let has_banner = !matches!(app.prompt, PromptState::None);
+
+    let chunks = if has_banner {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(area)
+    };
+
+    let (banner_area, editor_area, status_area) = if has_banner {
+        (Some(chunks[0]), chunks[1], chunks[2])
+    } else {
+        (None, chunks[0], chunks[1])
+    };
+
+    app.viewport_height = usize::from(editor_area.height).max(1);
+
+    if let Some(b_area) = banner_area {
+        let banner_text = match &app.prompt {
+            PromptState::PendingRecovery(rec) => format!(
+                " RECOVERY: Unsaved snapshot found for '{}' ({} bytes) — [R]ecover / [D]iscard ",
+                rec.doc_id,
+                rec.bytes.len()
+            ),
+            PromptState::DiskConflict => {
+                " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
+                    .to_owned()
+            }
+            PromptState::None => String::new(),
+        };
+        let banner = Paragraph::new(banner_text).style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_widget(banner, b_area);
+    }
+
+    let Ok(info) = app.buffer_info() else {
+        return;
+    };
+
+    match app.view_mode {
+        ViewMode::Text => {
+            let lines = app
+                .kernel
+                .read_lines(
+                    app.buffer_id,
+                    Some(info.rev),
+                    app.scroll_top,
+                    app.viewport_height,
+                )
+                .unwrap_or_default();
+
+            let gutter_width = info.line_count.to_string().len().max(3);
+            let mut rendered = Vec::with_capacity(lines.len());
+            for (idx, line) in lines.into_iter().enumerate() {
+                let line_no = app.scroll_top + idx + 1;
+                let text = match line {
+                    LineText::Utf8(s) => s,
+                    LineText::Raw(b) => String::from_utf8_lossy(&b).into_owned(),
+                    _ => String::new(),
+                };
+                rendered.push(Line::from(vec![
+                    Span::styled(
+                        format!("{line_no:>gutter_width$} "),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::raw(text),
+                ]));
+            }
+
+            frame.render_widget(Paragraph::new(rendered), editor_area);
+
+            // Place terminal cursor inside editor viewport
+            let (cur_line, cur_col_bytes) = app.cursor_line_col();
+            if cur_line >= app.scroll_top && cur_line < app.scroll_top + app.viewport_height {
+                let rel_y = (cur_line - app.scroll_top) as u16;
+                let col_chars = app
+                    .kernel
+                    .line_content_range(app.buffer_id, cur_line)
+                    .ok()
+                    .and_then(|r| {
+                        let slice_end = (r.start + cur_col_bytes).min(r.end);
+                        let bytes = app
+                            .kernel
+                            .read_bytes(app.buffer_id, Some(info.rev), r.start..slice_end)
+                            .ok()?;
+                        Some(String::from_utf8_lossy(&bytes).chars().count())
+                    })
+                    .unwrap_or(0);
+                let x = editor_area
+                    .x
+                    .saturating_add((gutter_width + 1 + col_chars) as u16)
+                    .min(editor_area.x + editor_area.width.saturating_sub(1));
+                let y = editor_area.y.saturating_add(rel_y);
+                frame.set_cursor_position((x, y));
+            }
+        }
+        ViewMode::Hex => {
+            const BYTES_PER_ROW: usize = 16;
+            let start_byte = app.hex_scroll_row.saturating_mul(BYTES_PER_ROW);
+            let end_byte = start_byte
+                .saturating_add(app.viewport_height.saturating_mul(BYTES_PER_ROW))
+                .min(info.byte_len);
+            let bytes = if start_byte < end_byte {
+                app.kernel
+                    .read_bytes(app.buffer_id, Some(info.rev), start_byte..end_byte)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let mut rendered = Vec::new();
+            for (row_idx, chunk) in bytes.chunks(BYTES_PER_ROW).enumerate() {
+                let offset = start_byte + row_idx * BYTES_PER_ROW;
+                let mut hex_part = String::with_capacity(BYTES_PER_ROW * 3);
+                let mut ascii_part = String::with_capacity(BYTES_PER_ROW);
+                for i in 0..BYTES_PER_ROW {
+                    if let Some(&b) = chunk.get(i) {
+                        hex_part.push_str(&format!("{b:02x} "));
+                        ascii_part.push(if b.is_ascii_graphic() || b == b' ' {
+                            char::from(b)
+                        } else {
+                            '.'
+                        });
+                    } else {
+                        hex_part.push_str("   ");
+                        ascii_part.push(' ');
+                    }
+                }
+                rendered.push(Line::from(vec![
+                    Span::styled(format!("{offset:08x}: "), Style::default().fg(Color::Cyan)),
+                    Span::raw(hex_part),
+                    Span::styled(format!("|{ascii_part}|"), Style::default().fg(Color::Green)),
+                ]));
+            }
+            if rendered.is_empty() {
+                rendered.push(Line::from(Span::styled(
+                    "(empty buffer)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            frame.render_widget(Paragraph::new(rendered), editor_area);
+        }
+    }
+
+    // Status bar
+    let dirty_mark = if info.is_dirty { "*" } else { "" };
+    let eol = match info.line_ending {
+        LineEnding::Lf => "LF",
+        LineEnding::CrLf => "CRLF",
+        LineEnding::Mixed => "Mixed",
+    };
+    let mode = match app.view_mode {
+        ViewMode::Text => "TEXT",
+        ViewMode::Hex => "HEX",
+    };
+    let (ln, col) = app.cursor_line_col();
+    let status = format!(
+        " {}{} | Ln {}, Col {} | {:?} {} | {} | {} ",
+        info.name,
+        dirty_mark,
+        ln + 1,
+        col + 1,
+        info.charset,
+        eol,
+        mode,
+        app.status_message
+    );
+    let bar = Paragraph::new(status).style(Style::default().fg(Color::Black).bg(Color::Gray));
+    frame.render_widget(bar, status_area);
+}

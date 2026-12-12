@@ -282,6 +282,44 @@ impl Kernel {
         Ok(outcome)
     }
 
+    /// Reads the buffer's assigned disk path (if any) and applies the kernel's
+    /// external disk-change policy (`Unchanged` / `Reloaded` / `ConflictFlagged`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_disk_change(&mut self, id: BufferId) -> Result<ExternalChangeOutcome, KernelError> {
+        let path = self
+            .get_buffer(id)?
+            .path
+            .clone()
+            .ok_or(KernelError::NoPathAssigned)?;
+        let new_bytes = std::fs::read(&path)?;
+        self.apply_disk_change(id, &new_bytes)
+    }
+
+    /// Atomically writes a checksummed crash-recovery snapshot for `id` in `recovery_dir`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_recovery_snapshot(
+        &self,
+        id: BufferId,
+        recovery_dir: &Path,
+        doc_id: &str,
+    ) -> Result<PathBuf, KernelError> {
+        let entry = self.get_buffer(id)?;
+        let snap = dream_buffer::recovery::write_snapshot(
+            recovery_dir,
+            doc_id,
+            entry.path.as_deref(),
+            &entry.buffer,
+        )?;
+        Ok(snap)
+    }
+
+    /// Removes a crash-recovery snapshot once saved or discarded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_recovery_snapshot(&self, snapshot_path: &Path) -> Result<(), KernelError> {
+        dream_buffer::recovery::clear_snapshot(snapshot_path)?;
+        Ok(())
+    }
+
     /// Scans `recovery_dir` for checksum-verified crash-recovery snapshots.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scan_recoveries(

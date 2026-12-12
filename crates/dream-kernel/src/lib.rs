@@ -33,6 +33,8 @@ pub use handles::{BufferId, ComponentId, KernelError, KernelErrorCode, Workspace
 pub use workspace::{
     ConflictResolution, ExternalChangeOutcome, WorkspaceEditGroupId, WorkspaceEditReceipt,
 };
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+pub use dream_buffer::recovery::PendingRecovery;
 #[cfg(feature = "extensibility")]
 pub use decorations::{DecorationItem, DecorationKind};
 #[cfg(feature = "extensibility")]
@@ -543,6 +545,104 @@ impl Kernel {
             PositionEncoding::Utf16CodeUnits => entry.buffer.utf16_pos_to_byte(pos.line, pos.col),
         };
         Ok(byte)
+    }
+
+    /// Returns the byte range of 0-based `line` **excluding** its trailing `\r\n` or `\n`.
+    pub fn line_content_range(&self, id: BufferId, line: usize) -> Result<Range<usize>, KernelError> {
+        let entry = self.get_buffer(id)?;
+        let total_lines = entry.buffer.line_count();
+        let line = line.min(total_lines.saturating_sub(1));
+        let start = entry.buffer.line_col_to_byte(line, 0);
+        let raw_end = if line + 1 < total_lines {
+            entry.buffer.line_col_to_byte(line + 1, 0)
+        } else {
+            entry.buffer.len()
+        };
+        let mut content_end = raw_end;
+        if content_end > start {
+            let tail_start = content_end.saturating_sub(2).max(start);
+            let tail = entry.buffer.slice_bytes(tail_start..content_end);
+            if tail.ends_with(b"\r\n") {
+                content_end -= 2;
+            } else if tail.ends_with(b"\n") {
+                content_end -= 1;
+            }
+        }
+        Ok(start..content_end)
+    }
+
+    /// Returns the line ending (`"\r\n"` or `"\n"`) used by 0-based `line` (falling
+    /// back to the buffer's dominant ending if `line` has no trailing newline).
+    pub fn line_ending_at(&self, id: BufferId, line: usize) -> Result<&'static str, KernelError> {
+        let entry = self.get_buffer(id)?;
+        let total_lines = entry.buffer.line_count();
+        let line = line.min(total_lines.saturating_sub(1));
+        let start = entry.buffer.line_col_to_byte(line, 0);
+        let raw_end = if line + 1 < total_lines {
+            entry.buffer.line_col_to_byte(line + 1, 0)
+        } else {
+            entry.buffer.len()
+        };
+        if raw_end > start {
+            let tail_start = raw_end.saturating_sub(2).max(start);
+            let tail = entry.buffer.slice_bytes(tail_start..raw_end);
+            if tail.ends_with(b"\r\n") {
+                return Ok("\r\n");
+            }
+            if tail.ends_with(b"\n") {
+                return Ok("\n");
+            }
+        }
+        Ok(match entry.buffer.line_ending() {
+            LineEnding::CrLf => "\r\n",
+            LineEnding::Lf | LineEnding::Mixed => "\n",
+        })
+    }
+
+    /// Returns the byte offset of the previous UTF-8 character boundary before `byte`
+    /// (treating `\r\n` as a single step and falling back to 1 byte on non-UTF-8 bytes).
+    pub fn prev_char_boundary(&self, id: BufferId, byte: usize) -> Result<usize, KernelError> {
+        let entry = self.get_buffer(id)?;
+        let pos = byte.min(entry.buffer.len());
+        if pos == 0 {
+            return Ok(0);
+        }
+        let win_start = pos.saturating_sub(4);
+        let window = entry.buffer.slice_bytes(win_start..pos);
+        if window.ends_with(b"\r\n") {
+            return Ok(pos - 2);
+        }
+        let mut back = 1usize;
+        while back < window.len() && (window[window.len() - back] & 0xC0) == 0x80 {
+            back += 1;
+        }
+        if std::str::from_utf8(&window[window.len() - back..]).is_ok() {
+            Ok(pos - back)
+        } else {
+            Ok(pos - 1)
+        }
+    }
+
+    /// Returns the byte offset of the next UTF-8 character boundary after `byte`
+    /// (treating `\r\n` as a single step and falling back to 1 byte on non-UTF-8 bytes).
+    pub fn next_char_boundary(&self, id: BufferId, byte: usize) -> Result<usize, KernelError> {
+        let entry = self.get_buffer(id)?;
+        let len = entry.buffer.len();
+        let pos = byte.min(len);
+        if pos >= len {
+            return Ok(len);
+        }
+        let win_end = (pos + 4).min(len);
+        let window = entry.buffer.slice_bytes(pos..win_end);
+        if window.starts_with(b"\r\n") {
+            return Ok(pos + 2);
+        }
+        for step in 1..=window.len() {
+            if std::str::from_utf8(&window[..step]).is_ok() {
+                return Ok(pos + step);
+            }
+        }
+        Ok(pos + 1)
     }
 
     pub(crate) fn get_buffer(&self, id: BufferId) -> Result<&BufferEntry, KernelError> {

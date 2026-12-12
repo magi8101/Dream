@@ -17,6 +17,7 @@ Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06
 | `dream-platform` | Cross-OS paths/URIs (`\\?\` stripping), atomic writes, shared positional reads, `TrustToken` process launcher, `wasm32` `PlatformFs` | **Done** |
 | `dream-buffer` | 4 KiB-paged CoW B-tree (`ByteRope`), encoding auto-detection, lossless line-level patching (`LF`/`CRLF`/`Mixed`), O(log N) UTF-8/UTF-16 line index, tracked marks, O(1) snapshot creation (`Arc::clone` of root), undo/redo tree, checksummed crash-recovery snapshots, `proptest` & `criterion` benches | **Done** |
 | `dream-kernel` | FFI-ready in-process microkernel (`core` / `workspace` / `extensibility` Cargo features), generational `u64` handles, `TrustToken`, cross-file edit groups, `KernelInbox`, semantic decorations, `ServiceRegistry`, JSON golden contract, `wasm32` support | **Done** |
+| `dream-tui` | Minimal cross-OS terminal editor (`ratatui` + `crossterm`) built strictly on `dream-kernel`'s public API (edit, undo/redo, atomic save, Hex view, external disk-change prompt, crash-recovery prompt) | **Done** |
 | `dream-ffi` | Separate C-ABI / PyO3 wrapper crate (isolating all FFI `unsafe` outside the core) | **Planned** |
 | `dream-ui` & Rune Shell | Thin cross-OS Rune workbench shell (Linux, macOS, Windows) | **Planned** |
 
@@ -57,7 +58,10 @@ Measured with Criterion (`cargo bench -p dream-buffer --bench buffer_bench -- --
 Requires Rust `1.85+` (Edition 2024).
 
 ```bash
-# Run all unit, property, and crash-recovery tests
+# Run the minimal TUI editor on any file
+cargo run -p dream-tui -- path/to/file
+
+# Run all unit, property, crash-recovery, and headless TUI tests
 cargo test --workspace
 
 # Check wasm32-unknown-unknown compatibility for core crates
