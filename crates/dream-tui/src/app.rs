@@ -191,8 +191,8 @@ impl TuiApp {
         };
 
         let mut prompt = PromptState::None;
-        if let Ok(pending) = self.kernel.scan_recoveries(&self.recovery_dir) {
-            if let Some(rec) = pending.into_iter().find(|r| {
+        if let Ok(pending) = self.kernel.scan_recoveries(&self.recovery_dir)
+            && let Some(rec) = pending.into_iter().find(|r| {
                 r.doc_id == self.doc_id
                     || (path.is_some() && r.original_path.as_deref() == path)
             }) {
@@ -201,7 +201,6 @@ impl TuiApp {
                         .to_owned();
                 prompt = PromptState::PendingRecovery(rec);
             }
-        }
 
         self.view_mode = view_mode;
         self.status_message = status_message;
@@ -894,19 +893,17 @@ impl TuiApp {
                 self.explorer.ensure_visible(self.viewport_height);
             }
             KeyCode::Enter | KeyCode::Right => {
-                if let Some(file_path) = self.explorer.activate_selected(&self.kernel) {
-                    if let Err(e) = self.request_open_file(&file_path) {
+                if let Some(file_path) = self.explorer.activate_selected(&self.kernel)
+                    && let Err(e) = self.request_open_file(&file_path) {
                         self.status_message = format!("Open failed: {e}");
                     }
-                }
                 self.explorer.ensure_visible(self.viewport_height);
             }
             KeyCode::Char('l') if plain => {
-                if let Some(file_path) = self.explorer.activate_selected(&self.kernel) {
-                    if let Err(e) = self.request_open_file(&file_path) {
+                if let Some(file_path) = self.explorer.activate_selected(&self.kernel)
+                    && let Err(e) = self.request_open_file(&file_path) {
                         self.status_message = format!("Open failed: {e}");
                     }
-                }
                 self.explorer.ensure_visible(self.viewport_height);
             }
             KeyCode::Left => {
@@ -1062,24 +1059,20 @@ impl TuiApp {
                 self.insert_bytes(nl.as_bytes());
             }
             KeyCode::Backspace => {
-                if self.is_editable_text() && self.cursor_byte > 0 {
-                    if let Ok(prev) =
+                if self.is_editable_text() && self.cursor_byte > 0
+                    && let Ok(prev) =
                         self.kernel.prev_char_boundary(self.buffer_id, self.cursor_byte)
                     {
                         self.delete_range(prev..self.cursor_byte);
                     }
-                }
             }
             KeyCode::Delete => {
-                if self.is_editable_text() {
-                    if let Ok(next) =
+                if self.is_editable_text()
+                    && let Ok(next) =
                         self.kernel.next_char_boundary(self.buffer_id, self.cursor_byte)
-                    {
-                        if next > self.cursor_byte {
+                        && next > self.cursor_byte {
                             self.delete_range(self.cursor_byte..next);
                         }
-                    }
-                }
             }
             KeyCode::Char(ch) if plain && self.is_editable_text() => {
                 let mut buf = [0u8; 4];

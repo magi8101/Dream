@@ -47,11 +47,10 @@ impl FolderExplorer {
         let root = self.root.clone();
         self.collect_dir(kernel, &root, 0);
 
-        if let Some(prev) = prev_path {
-            if let Some(idx) = self.rows.iter().position(|r| r.entry.path == prev) {
+        if let Some(prev) = prev_path
+            && let Some(idx) = self.rows.iter().position(|r| r.entry.path == prev) {
                 self.selected = idx;
             }
-        }
         if self.rows.is_empty() {
             self.selected = 0;
             self.scroll_top = 0;
@@ -144,11 +143,10 @@ impl FolderExplorer {
             self.refresh(kernel);
             return;
         }
-        if let Some(parent) = row.entry.path.parent() {
-            if let Some(idx) = self.rows.iter().position(|r| r.entry.path == parent) {
+        if let Some(parent) = row.entry.path.parent()
+            && let Some(idx) = self.rows.iter().position(|r| r.entry.path == parent) {
                 self.selected = idx;
             }
-        }
     }
 
     /// Navigates the explorer root up to its parent directory.

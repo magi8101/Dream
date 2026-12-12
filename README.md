@@ -55,7 +55,7 @@ Measured with Criterion (`cargo bench -p dream-buffer --bench buffer_bench -- --
 
 ## Building & Testing
 
-Requires Rust `1.85+` (Edition 2024).
+Requires Rust `1.85+` (Edition 2024) for core crates and `1.88+` for `dream-tui`.
 
 ```bash
 # Run the minimal TUI editor on any file

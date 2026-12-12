@@ -62,25 +62,22 @@ KEYBINDINGS:
 ";
 
 fn default_recovery_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.is_empty() {
             return PathBuf::from(xdg).join("dream").join("recovery");
         }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty() {
             return PathBuf::from(home)
                 .join(".local")
                 .join("state")
                 .join("dream")
                 .join("recovery");
         }
-    }
-    if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
-        if !appdata.is_empty() {
+    if let Ok(appdata) = std::env::var("LOCALAPPDATA")
+        && !appdata.is_empty() {
             return PathBuf::from(appdata).join("dream").join("recovery");
         }
-    }
     std::env::temp_dir().join("dream-tui-recovery")
 }
 
@@ -97,8 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut after_double_dash = false;
 
     for arg in std::env::args_os().skip(1) {
-        if !after_double_dash {
-            if let Some(s) = arg.to_str() {
+        if !after_double_dash
+            && let Some(s) = arg.to_str() {
                 match s {
                     "--" => {
                         after_double_dash = true;
@@ -134,7 +131,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 }
             }
-        }
         if file_arg.is_some() {
             eprintln!("dream-tui: expected at most one PATH argument\nRun `dream-tui --help` for usage.");
             std::process::exit(2);
@@ -219,11 +215,10 @@ fn run_loop(
         }
 
         if last_disk_check.elapsed() >= Duration::from_secs(1) {
-            if let Ok(outcome) = app.poll_disk_change() {
-                if outcome != dream_kernel::ExternalChangeOutcome::Unchanged {
+            if let Ok(outcome) = app.poll_disk_change()
+                && outcome != dream_kernel::ExternalChangeOutcome::Unchanged {
                     needs_redraw = true;
                 }
-            }
             last_disk_check = Instant::now();
         }
     }

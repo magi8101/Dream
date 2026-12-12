@@ -2,12 +2,12 @@
 name = "dream-tui"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.88"
 license.workspace = true
 
 [dependencies]
 crossterm.workspace = true
-dream-kernel = { version = "0.1.0", path = "../dream-kernel" }
+dream-kernel = { version = "0.1.1", path = "../dream-kernel" }
 ratatui.workspace = true
 
 [dev-dependencies]
