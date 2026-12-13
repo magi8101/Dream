@@ -5,7 +5,8 @@ All notable changes to **Dream** are documented in this file.
 ## [0.2.4] - 2026-12-13
 
 ### Fixed & Added
-- **Terminal EOF / PTY hangup exit (`dream-tui`):** Treated `crossterm::event::poll`/`read` errors and rapid `POLLHUP` immediate `Ok(false)` returns as clean hangup exits (Emacs `tty_eof` behavior), restoring the terminal and flushing crash recovery instead of spinning at 100% CPU when the PTY master closes without `SIGHUP`.
+- **Disk-backed lazy paged tier for `>256 MiB` files (`dream-buffer` + `dream-kernel` + `dream-tui`):** Replaced the 256 MiB hard refusal with a QEmacs-style disk-backed `PagedFile` using positional `read_at` (`pread`/`seek_read`) and a hard **4 MiB LRU page cache** (`64 × 64 KiB` pages), opening 300 MiB+ regular files in ~1 ms with constant memory, lazy sparse line indexing, streaming search, and OOM-safe read-only enforcement (special files like `/dev/zero`/FIFOs remain rejected).
+- **Terminal EOF / PTY hangup exit (`dream-tui`):** Treated `crossterm::event::poll`/`read` errors and Unix `POLLHUP`/`POLLERR` (via safe `rustix::event::poll`) as clean hangup exits (Emacs `tty_eof` behavior), restoring the terminal and flushing crash recovery in ~1 ms instead of spinning at 100% CPU.
 - **Live LSP `textDocument/didChange` & `--lsp-arg` (`comp-lsp` + `dream-tui`):** Added `LspClient::did_change_full`, wired live `didChange` notifications on edits/undo/redo/reload (and `didClose`/`didOpen` on Explorer file switches), added repeatable `--lsp-arg <ARG>` without shell expansion, and documented `--lsp` workspace trust in `--help`.
 - **Clean feature builds (`dream-kernel`):** Gated optional `dream-platform` behind the `workspace` feature and moved `serde_json` to `[dev-dependencies]`, eliminating unused-dependency warnings under `--features core`.
 

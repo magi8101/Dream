@@ -378,8 +378,14 @@ impl Kernel {
     }
 
     /// Returns an immutable, `Send + Sync` byte snapshot for `id`.
+    ///
+    /// Refuses file-backed `>256 MiB` buffers with [`KernelError::NotEditableText`] so
+    /// callers cannot OOM by materializing multi-hundred-MiB / multi-GiB files in RAM.
     pub fn snapshot_buffer(&mut self, id: BufferId) -> Result<KernelSnapshot, KernelError> {
         let entry = self.get_buffer_mut(id)?;
+        if entry.buffer.is_file_backed() {
+            return Err(KernelError::NotEditableText);
+        }
         Ok(entry.snapshot())
     }
 
@@ -396,6 +402,29 @@ impl Kernel {
     ) -> Result<Vec<LineText>, KernelError> {
         let entry = self.get_buffer(id)?;
         Self::check_rev(entry.buffer.rev(), expected_rev)?;
+
+        if entry.buffer.is_file_backed() {
+            const MAX_PAGED_LINE_BYTES: usize = 64 * 1024;
+            let mut out = Vec::with_capacity(count.min(256));
+            for line in start_line..start_line.saturating_add(count) {
+                let Some(mut raw) = entry
+                    .buffer
+                    .read_file_backed_line_capped(line, MAX_PAGED_LINE_BYTES)
+                else {
+                    break;
+                };
+                if raw.ends_with(b"\r\n") {
+                    raw.truncate(raw.len() - 2);
+                } else if raw.ends_with(b"\n") {
+                    raw.truncate(raw.len() - 1);
+                }
+                match String::from_utf8(raw) {
+                    Ok(s) => out.push(LineText::Utf8(s)),
+                    Err(e) => out.push(LineText::Raw(e.into_bytes())),
+                }
+            }
+            return Ok(out);
+        }
 
         let total_lines = entry.buffer.line_count();
         let end_line = start_line.saturating_add(count).min(total_lines);
@@ -441,6 +470,9 @@ impl Kernel {
     /// (backing an explicit user opt-in for editing files > 64 MiB).
     pub fn allow_large_file_editing(&mut self, id: BufferId) -> Result<(), KernelError> {
         let entry = self.get_buffer_mut(id)?;
+        if entry.buffer.is_file_backed() {
+            return Err(KernelError::NotEditableText);
+        }
         entry.buffer.allow_large_file_editing();
         Ok(())
     }

@@ -518,11 +518,18 @@ impl TuiApp {
                 if self
                     .buffer_info()
                     .is_ok_and(|i| i.editability == Editability::LargeFileReadOnly)
-                    && self.kernel.allow_large_file_editing(self.buffer_id).is_ok()
                 {
-                    self.status_message =
-                        "Large-file editing enabled (O(log N) rope + incremental journal)"
-                            .to_owned();
+                    match self.kernel.allow_large_file_editing(self.buffer_id) {
+                        Ok(()) => {
+                            self.status_message =
+                                "Large-file editing enabled (O(log N) rope + incremental journal)"
+                                    .to_owned();
+                        }
+                        Err(_) => {
+                            self.status_message =
+                                "File >256 MiB is disk-paged read-only (OOM protection)".to_owned();
+                        }
+                    }
                 }
                 return false;
             }

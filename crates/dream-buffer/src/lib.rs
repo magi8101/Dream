@@ -11,6 +11,8 @@ pub mod history;
 pub mod line_index;
 pub mod marks;
 #[cfg(not(target_arch = "wasm32"))]
+mod paged_file;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod recovery;
 pub mod rope;
 
@@ -31,6 +33,8 @@ use std::ops::Range;
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 /// Content fingerprint used to distinguish real external disk modifications from
 /// no-op file-watcher events.
@@ -139,6 +143,8 @@ impl BufferSnapshot {
 #[derive(Debug, Clone)]
 pub struct EditBuffer {
     rope: ByteRope,
+    #[cfg(not(target_arch = "wasm32"))]
+    paged_file: Option<Arc<paged_file::PagedFile>>,
     charset: CharsetId,
     line_ending: LineEnding,
     editability: Editability,
@@ -170,6 +176,8 @@ impl EditBuffer {
         };
         Self {
             rope: ByteRope::from_bytes(raw),
+            #[cfg(not(target_arch = "wasm32"))]
+            paged_file: None,
             charset,
             line_ending,
             editability,
@@ -203,14 +211,24 @@ impl EditBuffer {
             ));
         }
         if meta.len() > Self::MAX_LOAD_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "file size ({} bytes) exceeds maximum supported load cap ({} bytes)",
-                    meta.len(),
-                    Self::MAX_LOAD_BYTES
-                ),
-            ));
+            // QEmacs-style file-backed lazy paged tier: opens multi-hundred-MiB / multi-GiB
+            // regular files in O(1) time with a hard 4 MiB LRU page cache (zero OOM).
+            let pf = Arc::new(paged_file::PagedFile::open(path)?);
+            let line_ending = pf.line_ending();
+            return Ok(Self {
+                rope: ByteRope::new(),
+                paged_file: Some(pf),
+                charset: CharsetId::RawBinary,
+                line_ending,
+                editability: Editability::LargeFileReadOnly,
+                marks: MarkStore::default(),
+                history: History::new(),
+                rev: BufferRev(0),
+                disk_fingerprint: None,
+                pending_journal_edits: Vec::new(),
+                journal_needs_reset: true,
+                journal_force_snapshot: false,
+            });
         }
         if meta.len() as usize > TIER_A_MAX_BYTES {
             let file = std::fs::File::open(path)?;
@@ -237,6 +255,7 @@ impl EditBuffer {
             };
             return Ok(Self {
                 rope,
+                paged_file: None,
                 charset,
                 line_ending,
                 editability,
@@ -261,6 +280,12 @@ impl EditBuffer {
     /// the same single pass (no full-buffer copy, no second hash traversal).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
+        if self.paged_file.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file-backed >256 MiB buffer is read-only",
+            ));
+        }
         let mut hasher = hash::Sha256::new();
         let mut total_len = 0u64;
         dream_platform::atomic_write_chunks(
@@ -308,9 +333,40 @@ impl EditBuffer {
         self.rope.chunks()
     }
 
-    /// Reads an arbitrary byte range in O(log N + range.len()).
+    /// Returns `true` if this buffer is backed by a lazy disk-paged file (`>256 MiB`)
+    /// rather than an in-memory `ByteRope`.
+    #[must_use]
+    pub fn is_file_backed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.paged_file.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Reads at most `max_bytes` of `line` (including its trailing newline if present)
+    /// for file-backed `>256 MiB` buffers without scanning or allocating multi-MiB lines.
+    #[must_use]
+    pub fn read_file_backed_line_capped(&self, line: usize, max_bytes: usize) -> Option<Vec<u8>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.read_line_capped(line, max_bytes);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (line, max_bytes);
+        None
+    }
+
+    /// Reads an arbitrary byte range in O(log N + range.len()) or via the 4 MiB page cache.
     #[must_use]
     pub fn slice_bytes(&self, range: Range<usize>) -> Vec<u8> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.slice_bytes(range.start, range.end);
+        }
         self.rope.slice_bytes(range)
     }
 
@@ -328,11 +384,19 @@ impl EditBuffer {
 
     #[must_use]
     pub fn len(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.len();
+        }
         self.rope.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.is_empty();
+        }
         self.rope.is_empty()
     }
 
@@ -372,10 +436,14 @@ impl EditBuffer {
         self.history.force_dirty();
     }
 
-    /// Streams over 4 KiB rope leaves to find `needle` at or after `start_offset`
-    /// with O(1) extra memory (never flattens the buffer).
+    /// Streams over 4 KiB rope leaves (or 64 KiB disk pages) to find `needle` at or
+    /// after `start_offset` with O(1) extra memory (never flattens the buffer).
     #[must_use]
     pub fn find_bytes(&self, start_offset: usize, needle: &[u8], wrap: bool) -> Option<usize> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.find_bytes(start_offset, needle, wrap);
+        }
         self.rope.find_bytes(start_offset, needle, wrap)
     }
 
@@ -390,6 +458,10 @@ impl EditBuffer {
         } else {
             LineEnding::Lf
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.paged_file = None;
+        }
         self.rope = ByteRope::from_bytes(new_bytes);
         self.charset = charset;
         self.line_ending = line_ending;
@@ -423,10 +495,10 @@ impl EditBuffer {
         (reset, edits)
     }
 
-    /// Explicitly upgrades a `LargeFileReadOnly` buffer into `EditableText`
-    /// (backing the `[Load Into Memory to Edit]` user action).
+    /// Explicitly upgrades an in-memory `LargeFileReadOnly` buffer (64..=256 MiB)
+    /// into `EditableText`. File-backed `>256 MiB` buffers remain read-only for OOM safety.
     pub fn allow_large_file_editing(&mut self) {
-        if self.editability == Editability::LargeFileReadOnly {
+        if self.editability == Editability::LargeFileReadOnly && !self.is_file_backed() {
             self.editability = Editability::EditableText;
         }
     }
@@ -476,36 +548,56 @@ impl EditBuffer {
     /// Returns the number of lines in the buffer (at least 1) in O(1).
     #[must_use]
     pub fn line_count(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.line_count();
+        }
         self.rope.line_count()
     }
 
     /// Converts a byte offset into `(line, col_utf8_bytes)` in O(log N).
     #[must_use]
     pub fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.byte_to_line_col(byte);
+        }
         self.rope.byte_to_line_col(byte)
     }
 
     /// Converts `(line, col_utf8_bytes)` into a byte offset (floored to a char boundary) in O(log N).
     #[must_use]
     pub fn line_col_to_byte(&self, line: usize, col: usize) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.line_col_to_byte(line, col);
+        }
         self.rope.line_col_to_byte(line, col)
     }
 
     /// Converts a byte offset into an LSP `(line, col_utf16)` position in O(log N + line_len).
     #[must_use]
     pub fn byte_to_utf16_pos(&self, byte: usize) -> (u32, u32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.byte_to_utf16_pos(byte);
+        }
         self.rope.byte_to_utf16_pos(byte)
     }
 
     /// Converts an LSP `(line, col_utf16)` position into a byte offset in O(log N + line_len).
     #[must_use]
     pub fn utf16_pos_to_byte(&self, line: u32, col_utf16: u32) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.utf16_pos_to_byte(line, col_utf16);
+        }
         self.rope.utf16_pos_to_byte(line, col_utf16)
     }
 
     /// Tracks a byte offset with `Left` or `Right` gravity across future edits.
     pub fn track_mark(&mut self, byte: usize, bias: Bias) -> MarkId {
-        self.marks.track(byte.min(self.rope.len()), bias)
+        self.marks.track(byte.min(self.len()), bias)
     }
 
     /// Removes a tracked mark.
@@ -1457,5 +1549,50 @@ mod tests {
             !orphan_j.exists(),
             "unreplayable orphaned journal should be removed during scan"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_paged_file_300mib_opens_in_constant_memory_and_searches_eof() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("huge_300mib.log");
+        let total_len: u64 = 300 * 1024 * 1024;
+        {
+            let mut f = std::fs::File::create(&big).unwrap();
+            f.set_len(total_len).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(b"line0_header\nline1_second\n").unwrap();
+            f.seek(SeekFrom::Start(total_len - 12)).unwrap();
+            f.write_all(b"NEEDLE_AT_EO").unwrap();
+        }
+
+        let mut buf = EditBuffer::load_path(&big).unwrap();
+        assert!(buf.is_file_backed());
+        assert_eq!(buf.len(), total_len as usize);
+        assert_eq!(buf.editability(), Editability::LargeFileReadOnly);
+
+        // First lines read from 64 KiB page 0
+        let l0_start = buf.line_col_to_byte(0, 0);
+        let l1_start = buf.line_col_to_byte(1, 0);
+        assert_eq!(buf.slice_bytes(l0_start..l1_start), b"line0_header\n");
+
+        // Random-access slice near EOF (hits 4 MiB LRU page cache)
+        assert_eq!(
+            buf.slice_bytes((total_len as usize - 12)..total_len as usize),
+            b"NEEDLE_AT_EO"
+        );
+
+        // Streaming search across 300 MiB finds EOF needle in constant ~64 KiB RAM
+        assert_eq!(
+            buf.find_bytes(0, b"NEEDLE_AT_EO", false),
+            Some(total_len as usize - 12)
+        );
+
+        // OOM protection: >256 MiB file-backed buffer stays read-only even after allow_large_file_editing
+        buf.allow_large_file_editing();
+        assert_eq!(buf.editability(), Editability::LargeFileReadOnly);
+        assert!(buf.save_to_path(&big).is_err());
     }
 }
