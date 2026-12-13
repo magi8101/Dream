@@ -368,6 +368,42 @@ fn test_v025_paged_disk_change_stays_paged_read_bytes_cap_and_kernel_parent_swap
         assert_eq!(k.read_bytes(id, None, 0..8).unwrap(), b"HEAD_V4\n");
     }
 
+    // Crash recovery DRMJRN03 delta journal on 300 MiB Piece-Table file (zero OOM!)
+    let rec_dir = dir.path().join("paged_rec");
+    k.apply_edit(
+        id,
+        EditOp::ReplaceBytes {
+            range: 0..7,
+            bytes: b"CRASHED".to_vec(),
+        },
+    )
+    .unwrap();
+    let jpath = k
+        .flush_recovery_journal(id, &rec_dir, "paged300m")
+        .unwrap();
+    let jlen = std::fs::metadata(&jpath).unwrap().len();
+    assert!(jlen < 1024, "paged journal must be delta-sized (<1 KiB), got {jlen}");
+    k.close_buffer(id).unwrap();
+
+    // Scan and restore onto a lazy PagedFile (no 300 MiB RAM materialization!)
+    let pending = k.scan_recoveries(&rec_dir).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].bytes.is_empty());
+    assert!(pending[0].replayed_deltas.is_some());
+    let restored = k.restore_recovery(&pending[0]).unwrap();
+    assert!(k.is_file_backed(restored).unwrap());
+    assert!(k.buffer_info(restored).unwrap().is_dirty);
+    assert_eq!(k.read_bytes(restored, None, 0..8).unwrap(), b"CRASHED\n");
+    k.close_buffer(restored).unwrap();
+
+    // If backing file changes externally before replay, scan must refuse & clean up journal
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"MUTATED\n").unwrap();
+    }
+    assert!(k.scan_recoveries(&rec_dir).unwrap().is_empty());
+
     // Kernel-level parent-directory symlink-swap TOCTOU guard (Unix)
     #[cfg(unix)]
     {

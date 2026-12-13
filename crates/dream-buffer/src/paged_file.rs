@@ -534,6 +534,14 @@ impl PagedFile {
         let cur_end = entry.start + entry.inserted_len;
         let restored_len: usize = entry.deleted_pieces.iter().map(Piece::len).sum();
         let removed_inserted = state.splice_pieces(entry.start, cur_end, entry.deleted_pieces);
+        let restored_bytes = if restored_len > 0 && restored_len <= 1024 * 1024 {
+            let mut buf = vec![0u8; restored_len];
+            let n = self.read_logical_into(&mut state, entry.start as u64, &mut buf);
+            buf.truncate(n);
+            buf
+        } else {
+            Vec::new()
+        };
         state.redo_stack.push(PieceUndo {
             start: entry.start,
             deleted_pieces: removed_inserted,
@@ -548,7 +556,7 @@ impl PagedFile {
             ByteEdit {
                 deleted_range: entry.start..cur_end,
                 deleted_bytes: Vec::new(),
-                inserted_bytes: Vec::new(),
+                inserted_bytes: restored_bytes,
             },
         ))
     }
@@ -559,6 +567,14 @@ impl PagedFile {
         let cur_end = entry.start + entry.inserted_len;
         let restored_len: usize = entry.deleted_pieces.iter().map(Piece::len).sum();
         let removed_old = state.splice_pieces(entry.start, cur_end, entry.deleted_pieces);
+        let restored_bytes = if restored_len > 0 && restored_len <= 1024 * 1024 {
+            let mut buf = vec![0u8; restored_len];
+            let n = self.read_logical_into(&mut state, entry.start as u64, &mut buf);
+            buf.truncate(n);
+            buf
+        } else {
+            Vec::new()
+        };
         state.undo_stack.push(PieceUndo {
             start: entry.start,
             deleted_pieces: removed_old,
@@ -573,7 +589,7 @@ impl PagedFile {
             ByteEdit {
                 deleted_range: entry.start..cur_end,
                 deleted_bytes: Vec::new(),
-                inserted_bytes: Vec::new(),
+                inserted_bytes: restored_bytes,
             },
         ))
     }

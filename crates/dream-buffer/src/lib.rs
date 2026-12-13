@@ -298,7 +298,12 @@ impl EditBuffer {
                     "disk-paged buffer is read-only (enable editing with F5 first)",
                 ));
             }
-            return pf.save_to_path(path, allow_metadata_change);
+            pf.save_to_path(path, allow_metadata_change)?;
+            self.pending_journal_edits.clear();
+            self.journal_needs_reset = true;
+            self.journal_force_snapshot = false;
+            self.disk_fingerprint = None;
+            return Ok(());
         }
         let mut hasher = hash::FastHash128::new();
         let mut total_len = 0u64;
@@ -376,6 +381,11 @@ impl EditBuffer {
         #[cfg(target_arch = "wasm32")]
         let _ = (line, max_bytes);
         None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_initial_disk_fingerprint(&mut self, fp: DiskFingerprint) {
+        self.disk_fingerprint = Some(fp);
     }
 
     /// Refreshes the expected backing stat on a disk-backed `PagedFile` (called when
@@ -742,8 +752,15 @@ impl EditBuffer {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pf) = &self.paged_file {
             let edit = pf.commit_edit(range.clone(), inserted, before, after)?;
-            self.marks.apply_edit(range, inserted.len());
+            self.marks.apply_edit(range.clone(), inserted.len());
             self.rev = self.rev.next();
+            if inserted.len() <= 16 * 1024 * 1024 {
+                self.pending_journal_edits.push(ByteEdit {
+                    deleted_range: range,
+                    deleted_bytes: Vec::new(),
+                    inserted_bytes: inserted.to_vec(),
+                });
+            }
             return Ok(edit);
         }
         let len = self.rope.len();
@@ -775,6 +792,7 @@ impl EditBuffer {
             self.marks
                 .apply_edit(edit.deleted_range.clone(), edit.inserted_bytes.len());
             self.rev = self.rev.next();
+            self.pending_journal_edits.push(edit.clone());
             return Some((caret, edit));
         }
         let node = self.history.undo()?.clone();
@@ -799,6 +817,7 @@ impl EditBuffer {
             self.marks
                 .apply_edit(edit.deleted_range.clone(), edit.inserted_bytes.len());
             self.rev = self.rev.next();
+            self.pending_journal_edits.push(edit.clone());
             return Some((caret, edit));
         }
         let node = self.history.redo()?.clone();

@@ -845,6 +845,23 @@ impl Kernel {
         &mut self,
         recovery: &dream_buffer::recovery::PendingRecovery,
     ) -> Result<BufferId, KernelError> {
+        if let (Some(deltas), Some(path)) = (&recovery.replayed_deltas, &recovery.original_path) {
+            let id = self.open_buffer(crate::BufferSource::FilePath(path.clone()))?;
+            self.allow_large_file_editing(id)?;
+            for (start, end, bytes) in deltas {
+                self.apply_edit(
+                    id,
+                    EditOp::ReplaceBytes {
+                        range: *start..*end,
+                        bytes: bytes.clone(),
+                    },
+                )?;
+            }
+            if let Ok(entry) = self.get_buffer_mut(id) {
+                entry.buffer.force_dirty();
+            }
+            return Ok(id);
+        }
         let source = match &recovery.original_path {
             Some(path) => crate::BufferSource::from_bytes_with_path(
                 recovery.doc_id.clone(),

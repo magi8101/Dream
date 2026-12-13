@@ -547,7 +547,7 @@ impl TuiApp {
                     match self.kernel.allow_large_file_editing(self.buffer_id) {
                         Ok(()) => {
                             self.status_message =
-                                "Disk-paged editing enabled (4 MiB LRU; no crash journal — Ctrl+S to save)"
+                                "Disk-paged editing enabled (Piece-Table, 4 MiB LRU, DRMJRN03 recovery)"
                                     .to_owned();
                         }
                         Err(e) => {

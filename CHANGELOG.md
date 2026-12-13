@@ -11,7 +11,8 @@ All notable changes to **Dream** are documented in this file.
   - Enforced strict SemVer `(major, minor, patch)` ordering to refuse downgrades.
   - Added `--proto-redir =https`, `--max-filesize` caps (1 MiB manifest, 64 MiB binary), and `O_EXCL` (`create_new`) temp-file creation streaming `curl` stdout directly into the file descriptor (closing symlink-follow clobber).
 - **Fixed `~2×` dirty-cap RSS undercount (`dream-buffer`):** Capped `ByteEdit.inserted_bytes` event payload copies to 4 KiB on `PagedFile` edits so `KernelEvent::BufferEdited` never duplicates multi-MiB `Piece::Mem` allocations in RAM.
-- **Honest `>64 MiB` status text (`dream-tui`):** Updated the `--lsp` skip message (`>64 MiB disk-paged file (snapshot disabled)`) and `F5` banner (`no crash journal — Ctrl+S to save`).
+- **Crash-recovery `DRMJRN03` delta journaling for `>64 MiB` Piece-Table files (`dream-buffer` + `dream-kernel` + `dream-tui`):** Wired `flush_incremental_journal`, `scan_pending_recoveries`, and `Kernel::restore_recovery` for disk-backed `>64 MiB` / multi-GiB files — writes delta-sized `DRMJRN03` journals (`~310 B`), verifies the 128-bit `FastHash128` base fingerprint before replay (refusing if the backing file changed), and restores deltas directly onto a lazy `PagedFile` with zero OOM.
+- **Honest `>64 MiB` status text (`dream-tui`):** Updated the `--lsp` skip message (`>64 MiB disk-paged file (snapshot disabled)`) and `F5` banner (`Piece-Table, 4 MiB LRU, DRMJRN03 recovery`).
 
 ## [0.3.0] - 2026-12-13
 

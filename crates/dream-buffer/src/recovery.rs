@@ -60,17 +60,31 @@ pub fn flush_incremental_journal(
     original_path: Option<&Path>,
     buf: &mut EditBuffer,
 ) -> io::Result<PathBuf> {
-    if buf.is_file_backed() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cannot journal read-only file-backed buffer",
-        ));
-    }
-    let (Some(orig_path), Some(base_fp)) = (original_path, buf.disk_fingerprint()) else {
+    let Some(orig_path) = original_path else {
+        if buf.is_file_backed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot journal file-backed buffer without original path",
+            ));
+        }
         let _ = buf.take_pending_journal_edits();
         return write_snapshot(recovery_dir, doc_id, original_path, buf);
     };
-    if buf.journal_force_snapshot() {
+    let base_fp = match buf.disk_fingerprint() {
+        Some(fp) => fp,
+        None if buf.is_file_backed() => {
+            // Compute the 128-bit FastHash128 base fingerprint once on the first journal
+            // flush (64 KiB streaming, zero OOM) so replay verifies the backing file.
+            let fp = DiskFingerprint::from_path(orig_path)?;
+            buf.set_initial_disk_fingerprint(fp);
+            fp
+        }
+        None => {
+            let _ = buf.take_pending_journal_edits();
+            return write_snapshot(recovery_dir, doc_id, original_path, buf);
+        }
+    };
+    if buf.journal_force_snapshot() && !buf.is_file_backed() {
         // Base file on disk diverged (e.g. KeepInMemory conflict resolution): remove any
         // stale delta journal and write a full checksummed snapshot instead.
         let stale_jrn = recovery_dir.join(expected_journal_filename(doc_id));
@@ -171,12 +185,15 @@ pub fn flush_incremental_journal(
     Ok(jrn_path)
 }
 
-/// A validated pending crash-recovery snapshot loaded from disk.
+/// A validated pending crash-recovery snapshot or delta journal loaded from disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRecovery {
     pub doc_id: String,
     pub original_path: Option<PathBuf>,
     pub bytes: Vec<u8>,
+    /// For `>64 MiB` disk-backed Piece-Table files, stores validated `(start, end, inserted)`
+    /// deltas instead of materializing hundreds of MiB into `bytes` (zero OOM recovery!).
+    pub replayed_deltas: Option<Vec<(usize, usize, Vec<u8>)>>,
     pub snapshot_path: PathBuf,
 }
 
@@ -437,8 +454,13 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
     };
 
     let mut buf = EditBuffer::load_path(&original_path).ok()?;
+    let is_paged = buf.is_file_backed();
+    if is_paged {
+        buf.allow_large_file_editing();
+    }
     let mut pos = hdr_end;
     let mut applied_any = false;
+    let mut paged_deltas: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     let is_binary_deltas = is_v3 || is_v2;
     while pos + 36 <= data.len() {
         let rec_len = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
@@ -463,7 +485,19 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
             break;
         };
         for d in deltas {
-            if buf.replace_raw_bytes(d.start..d.end, &d.inserted).is_err() {
+            if is_paged {
+                let caret = crate::CaretSnapshot {
+                    anchor: d.start,
+                    focus: d.start,
+                };
+                if buf
+                    .commit_transaction(d.start..d.end, &d.inserted, caret, caret)
+                    .is_err()
+                {
+                    return None;
+                }
+                paged_deltas.push((d.start, d.end, d.inserted));
+            } else if buf.replace_raw_bytes(d.start..d.end, &d.inserted).is_err() {
                 return None;
             }
             applied_any = true;
@@ -474,12 +508,23 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
     if !applied_any {
         return None;
     }
-    Some(PendingRecovery {
-        doc_id,
-        original_path: Some(original_path),
-        bytes: buf.raw_bytes(),
-        snapshot_path: journal_path,
-    })
+    if is_paged {
+        Some(PendingRecovery {
+            doc_id,
+            original_path: Some(original_path),
+            bytes: Vec::new(),
+            replayed_deltas: Some(paged_deltas),
+            snapshot_path: journal_path,
+        })
+    } else {
+        Some(PendingRecovery {
+            doc_id,
+            original_path: Some(original_path),
+            bytes: buf.raw_bytes(),
+            replayed_deltas: None,
+            snapshot_path: journal_path,
+        })
+    }
 }
 
 fn parse_snapshot(data: &[u8], snapshot_path: PathBuf) -> Option<PendingRecovery> {
@@ -506,6 +551,7 @@ fn parse_snapshot(data: &[u8], snapshot_path: PathBuf) -> Option<PendingRecovery
         doc_id: meta.doc_id,
         original_path: meta.original_path,
         bytes,
+        replayed_deltas: None,
         snapshot_path,
     })
 }
