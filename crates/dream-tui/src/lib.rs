@@ -6,6 +6,7 @@
 pub mod app;
 pub mod explorer;
 pub mod ui;
+pub mod update;
 
 pub use app::{FocusPane, PromptState, TuiApp, ViewMode};
 pub use explorer::{FolderExplorer, TreeRow};

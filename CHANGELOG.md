@@ -5,6 +5,7 @@ All notable changes to **Dream** are documented in this file.
 ## [0.2.6] - 2026-12-13
 
 ### Added & Performance
+- **Self-updater (`dream-tui --update`):** Downloads the newest OS/arch release binary from GitHub Releases over HTTPS/TLS 1.2+, verifies its SHA-256 digest against `SHA256SUMS.txt`, and atomically replaces the running executable (Windows `.old` rename dance; zero extra crates).
 - **128-bit `FastHash128` for `DiskFingerprint` + `DRMJRN03` (`dream-buffer`):** Added a zero-dependency, pure-Rust dual-seed XXH64 streaming hasher (`~10×` faster than software SHA-256) for accidental/concurrent disk-change detection, cutting 50 MB save CPU roughly in half while keeping SHA-256 for recovery snapshot & journal record integrity and preserving `DRMJRN01`/`DRMJRN02` backward compatibility.
 - **Editable QEmacs-style Piece-Table `PagedFile` for all `>64 MiB` / multi-GiB files (`dream-buffer` + `dream-kernel` + `dream-tui`):**
   - Unified all `>64 MiB` files (100 MiB, 300 MiB, 500 MiB, 1 GiB+) onto the disk-backed lazy Piece-Table tier (`~3 ms` open at `~4 MB` RSS, hard **4 MiB LRU** read cache, **512 KiB** bounded line index).

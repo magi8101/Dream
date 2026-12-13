@@ -27,6 +27,7 @@ ARGS:
 OPTIONS:
     -h, --help          Print help and keybindings
     -V, --version       Print version and dream-kernel ABI version
+        --update        Download and install the latest GitHub Release for this OS/arch
         --hex           Start in Hex view mode
         --no-explorer   Start with the Folder Explorer sidebar hidden
         --lsp <CMD>     Attach a language server (trusts opened workspace)
@@ -124,6 +125,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "dream-tui {} (dream-kernel ABI {maj}.{min}.{pat})",
                         env!("CARGO_PKG_VERSION")
                     );
+                    return Ok(());
+                }
+                "--update" => {
+                    if let Err(e) = dream_tui::update::run_self_update() {
+                        eprintln!("dream-tui: update failed: {e}");
+                        std::process::exit(1);
+                    }
                     return Ok(());
                 }
                 "--hex" => {

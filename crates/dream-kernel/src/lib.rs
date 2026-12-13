@@ -24,6 +24,7 @@ pub mod inbox;
 #[cfg(feature = "extensibility")]
 pub mod registry;
 
+pub use dream_buffer::hash::Sha256;
 pub use dream_buffer::{
     Bias, BufferRev, CaretSnapshot, CharsetId, DiskFingerprint, Editability, LineEnding, MarkId,
 };
