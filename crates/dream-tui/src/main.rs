@@ -29,6 +29,7 @@ OPTIONS:
     -V, --version       Print version and dream-kernel ABI version
         --hex           Start in Hex view mode
         --no-explorer   Start with the Folder Explorer sidebar hidden
+        --lsp <CMD>     Attach a language server (e.g. --lsp rust-analyzer)
         --              End of options (allows opening filenames starting with '-')
 
 KEYBINDINGS:
@@ -38,6 +39,7 @@ KEYBINDINGS:
     F6 / Ctrl+W         Switch focus between Folder Explorer and Editor
     Ctrl+S / F2         Save / Save As (atomic write)
     F4                  Toggle Text / Hex view (binary files auto-open in Hex)
+    F5                  Enable editing on >64 MiB read-only files
     Ctrl+Q              Quit (press twice if buffer has unsaved changes)
 
   Editor (Modern + QEmacs-style):
@@ -95,11 +97,13 @@ fn restore_terminal() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut file_arg: Option<PathBuf> = None;
+    let mut lsp_program: Option<String> = None;
     let mut start_hex = false;
     let mut hide_explorer = false;
     let mut after_double_dash = false;
 
-    for arg in std::env::args_os().skip(1) {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         if !after_double_dash
             && let Some(s) = arg.to_str()
         {
@@ -126,6 +130,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "--no-explorer" => {
                     hide_explorer = true;
+                    continue;
+                }
+                "--lsp" => {
+                    if let Some(prog) = args.next() {
+                        lsp_program = Some(prog.to_string_lossy().into_owned());
+                    }
                     continue;
                 }
                 _ if s.starts_with('-') => {
@@ -159,6 +169,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if hide_explorer {
         app.show_explorer = false;
+    }
+    if let Some(ref prog) = lsp_program
+        && let Err(e) = app.attach_lsp(prog)
+    {
+        app.status_message = format!("LSP launch failed: {e}");
     }
 
     let orig_hook = std::panic::take_hook();
@@ -276,6 +291,11 @@ fn run_loop(
             if should_quit {
                 break;
             }
+        }
+
+        // Pump background worker messages (e.g. comp-lsp diagnostics/semantic tokens)
+        if app.kernel.pump_inbox() > 0 {
+            needs_redraw = true;
         }
 
         // True 2-second post-edit debounce for crash-recovery snapshots

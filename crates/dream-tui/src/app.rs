@@ -1,8 +1,10 @@
 use crate::explorer::FolderExplorer;
+use comp_lsp::{LspClient, LspComponent};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dream_kernel::{
-    BufferId, BufferInfo, BufferSource, CaretSnapshot, ConflictResolution, EditOp, Editability,
-    ExternalChangeOutcome, Kernel, KernelError, PendingRecovery, PositionEncoding, TextPosition,
+    BufferId, BufferInfo, BufferSource, CaretSnapshot, ComponentId, ConflictResolution, EditOp,
+    Editability, ExternalChangeOutcome, Kernel, KernelError, PendingRecovery, PositionEncoding,
+    TextPosition,
 };
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -28,6 +30,7 @@ pub enum PromptState {
     PendingRecovery(PendingRecovery),
     DiskConflict,
     ConfirmDiscardAndOpen { path: PathBuf },
+    ConfirmCreateNewFile { base_dir: PathBuf, target: PathBuf },
     ConfirmOverwriteSaveAs { path: PathBuf },
     NewFile { base_dir: PathBuf, input: String },
     NewFolder { base_dir: PathBuf, input: String },
@@ -68,6 +71,8 @@ pub struct TuiApp {
     quit_armed: bool,
     pending_crlf_lf: bool,
     opened_canonical_parent: Option<PathBuf>,
+    pub lsp_component_id: ComponentId,
+    lsp_client: Option<(LspClient, Option<String>)>,
     pub viewport_height: usize,
 }
 
@@ -81,6 +86,7 @@ impl TuiApp {
     /// `recovery_dir` for any matching crash-recovery snapshot.
     pub fn open(path: Option<PathBuf>, recovery_dir: PathBuf) -> Result<Self, KernelError> {
         let mut kernel = Kernel::new();
+        let lsp_component_id = kernel.register_component(LspComponent);
 
         let (initial_file, symlink_resolved_note, explorer_root, open_in_explorer) = match path {
             Some(p) if p.is_dir() => (None, None, p, true),
@@ -136,6 +142,8 @@ impl TuiApp {
             quit_armed: false,
             pending_crlf_lf: false,
             opened_canonical_parent: initial_file.as_deref().and_then(canonical_parent_of),
+            lsp_component_id,
+            lsp_client: None,
             viewport_height: 20,
         };
 
@@ -214,7 +222,7 @@ impl TuiApp {
             ),
             Editability::LargeFileReadOnly => (
                 ViewMode::Text,
-                "Large file (>64 MiB) — read-only viewport mode".to_owned(),
+                "Large file (>64 MiB) — read-only viewport (press F5 to enable editing)".to_owned(),
             ),
             _ => (
                 ViewMode::Text,
@@ -252,6 +260,39 @@ impl TuiApp {
         self.status_message = status_message;
         self.prompt = prompt;
         self.cursor_byte = self.cursor_byte.max(self.bom_floor());
+        Ok(())
+    }
+
+    /// Attaches an external LSP server subprocess (explicitly requested by the user via `--lsp`),
+    /// minting a workspace-bound [`TrustToken`] and sending `textDocument/didOpen` for the active buffer.
+    pub fn attach_lsp(&mut self, program: &str) -> Result<(), String> {
+        let ws = self.kernel.open_workspace(self.explorer.root.clone());
+        self.kernel
+            .set_workspace_trusted(ws, true)
+            .map_err(|e| e.to_string())?;
+        let token = self
+            .kernel
+            .mint_trust_token(ws)
+            .map_err(|e| e.to_string())?;
+        let client = LspClient::spawn(
+            &token,
+            program,
+            [""; 0],
+            self.lsp_component_id,
+            self.kernel.inbox(),
+        )
+        .map_err(|e| e.to_string())?;
+        let uri = if let Ok(info) = self.buffer_info()
+            && let Some(path) = info.path
+            && let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id)
+        {
+            let lang = language_id_for_path(&path);
+            client.did_open(&path, lang, self.buffer_id, snap).ok()
+        } else {
+            None
+        };
+        self.lsp_client = Some((client, uri));
+        self.status_message = format!("LSP attached: {program}");
         Ok(())
     }
 
@@ -437,6 +478,19 @@ impl TuiApp {
                 };
                 return false;
             }
+            KeyCode::F(5) => {
+                self.quit_armed = false;
+                if self
+                    .buffer_info()
+                    .is_ok_and(|i| i.editability == Editability::LargeFileReadOnly)
+                    && self.kernel.allow_large_file_editing(self.buffer_id).is_ok()
+                {
+                    self.status_message =
+                        "Large-file editing enabled (O(log N) rope + incremental journal)"
+                            .to_owned();
+                }
+                return false;
+            }
             KeyCode::F(6) => {
                 if self.show_explorer {
                     self.toggle_focus();
@@ -517,6 +571,9 @@ impl TuiApp {
                                 }
                                 self.recovery_dirty = false;
                                 self.explorer.refresh(&self.kernel);
+                                if let Some((ref client, Some(ref uri))) = self.lsp_client {
+                                    let _ = client.did_save(uri);
+                                }
                                 self.status_message = "Saved".to_owned();
                             }
                             Err(KernelError::DiskConflict) => {
@@ -720,6 +777,35 @@ impl TuiApp {
                 }
                 Some(false)
             }
+            PromptState::ConfirmCreateNewFile { base_dir, target } => {
+                if plain {
+                    match key.code {
+                        KeyCode::Char('y' | 'Y') => {
+                            self.prompt = PromptState::None;
+                            match self.kernel.create_file(&target) {
+                                Ok(()) => {
+                                    self.explorer.expanded.insert(base_dir);
+                                    self.explorer.refresh(&self.kernel);
+                                    self.explorer.select_path(&target);
+                                    if let Err(e) = self.open_file_in_editor(&target) {
+                                        self.status_message =
+                                            format!("Created, open failed: {e}");
+                                    }
+                                }
+                                Err(e) => {
+                                    self.status_message = format!("Create file failed: {e}");
+                                }
+                            }
+                        }
+                        KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                            self.prompt = PromptState::None;
+                            self.status_message = "New file cancelled — kept current edits".to_owned();
+                        }
+                        _ => {}
+                    }
+                }
+                Some(false)
+            }
             PromptState::ConfirmOverwriteSaveAs { path } => {
                 if plain {
                     match key.code {
@@ -746,31 +832,38 @@ impl TuiApp {
                         let trimmed = input.trim();
                         if !trimmed.is_empty() {
                             match confine_relative_path(&base_dir, &self.explorer.root, trimmed) {
-                                Ok(target) => match self.kernel.create_file(&target) {
-                                    Ok(()) => {
-                                        self.explorer.expanded.insert(base_dir);
-                                        self.explorer.refresh(&self.kernel);
-                                        self.explorer.select_path(&target);
-                                        self.prompt = PromptState::None;
-                                        let dirty = self
-                                            .buffer_info()
-                                            .map(|i| i.is_dirty)
-                                            .unwrap_or(false);
-                                        if dirty {
-                                            self.status_message = format!(
-                                                "Created {} (kept dirty buffer open)",
-                                                target.display()
-                                            );
-                                        } else if let Err(e) = self.open_file_in_editor(&target) {
-                                            self.status_message =
-                                                format!("Created, open failed: {e}");
+                                Ok(target) => {
+                                    let dirty = self
+                                        .buffer_info()
+                                        .map(|i| i.is_dirty)
+                                        .unwrap_or(false);
+                                    if dirty {
+                                        // Prompt BEFORE creating the file on disk (no side-effect before confirmation)
+                                        self.prompt =
+                                            PromptState::ConfirmCreateNewFile { base_dir, target };
+                                        self.status_message =
+                                            "Unsaved changes — create new file and discard edits? [y]es / [n]o"
+                                                .to_owned();
+                                    } else {
+                                        match self.kernel.create_file(&target) {
+                                            Ok(()) => {
+                                                self.explorer.expanded.insert(base_dir);
+                                                self.explorer.refresh(&self.kernel);
+                                                self.explorer.select_path(&target);
+                                                self.prompt = PromptState::None;
+                                                if let Err(e) = self.open_file_in_editor(&target) {
+                                                    self.status_message =
+                                                        format!("Created, open failed: {e}");
+                                                }
+                                            }
+                                            Err(e) => {
+                                                self.prompt = PromptState::None;
+                                                self.status_message =
+                                                    format!("Create file failed: {e}");
+                                            }
                                         }
                                     }
-                                    Err(e) => {
-                                        self.prompt = PromptState::None;
-                                        self.status_message = format!("Create file failed: {e}");
-                                    }
-                                },
+                                }
                                 Err(msg) => {
                                     self.prompt = PromptState::None;
                                     self.status_message = format!("Blocked: {msg}");
@@ -1287,6 +1380,17 @@ impl TuiApp {
                 let bytes = ch.encode_utf8(&mut buf).as_bytes();
                 self.insert_bytes(bytes);
             }
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab
+                if plain
+                    && !self.is_editable_text()
+                    && self
+                        .kernel
+                        .buffer_info(self.buffer_id)
+                        .is_ok_and(|i| i.editability == Editability::LargeFileReadOnly) =>
+            {
+                self.status_message =
+                    "Large file (>64 MiB) is read-only — press F5 to enable editing".to_owned();
+            }
             _ => {}
         }
     }
@@ -1583,4 +1687,20 @@ fn file_or_new_source(p: &Path) -> BufferSource {
 
 fn doc_id_for_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn language_id_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("rs") => "rust",
+        Some("py") => "python",
+        Some("js" | "mjs" | "cjs") => "javascript",
+        Some("ts" | "mts" | "cts") => "typescript",
+        Some("c" | "h") => "c",
+        Some("cc" | "cpp" | "cxx" | "hpp") => "cpp",
+        Some("go") => "go",
+        Some("json") => "json",
+        Some("toml") => "toml",
+        Some("md") => "markdown",
+        _ => "plaintext",
+    }
 }

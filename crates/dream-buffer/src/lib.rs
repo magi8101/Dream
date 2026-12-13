@@ -409,6 +409,11 @@ impl EditBuffer {
         self.journal_force_snapshot
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_journal_force_snapshot(&mut self) {
+        self.journal_force_snapshot = true;
+    }
+
     /// Drains unflushed byte-edit deltas for incremental crash-recovery journaling,
     /// returning `(needs_header_reset, deltas)`.
     pub fn take_pending_journal_edits(&mut self) -> (bool, Vec<ByteEdit>) {
@@ -1380,5 +1385,77 @@ mod tests {
         let on_disk = EditBuffer::load_path(&file_path).unwrap();
         assert_eq!(on_disk.raw_bytes(), expected_before_crash);
         assert!(recovery::scan_pending_recoveries(&rec_dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_binary_journal_no_inflation_compaction_and_orphan_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let file = dir.path().join("paste.txt");
+        std::fs::write(&file, b"base\n").unwrap();
+
+        let mut buf = EditBuffer::load_path(&file).unwrap();
+        let paste = vec![b'A'; 100 * 1024];
+        buf.commit_transaction(
+            5..5,
+            &paste,
+            CaretSnapshot { anchor: 5, focus: 5 },
+            CaretSnapshot { anchor: 5 + paste.len(), focus: 5 + paste.len() },
+        )
+        .unwrap();
+
+        let jpath = recovery::flush_incremental_journal(&rec_dir, "paste-doc", Some(&file), &mut buf)
+            .unwrap();
+        assert_eq!(jpath.extension().and_then(|e| e.to_str()), Some("dream-journal"));
+        let jlen = std::fs::metadata(&jpath).unwrap().len();
+        // DRMJRN02 binary format must be ~1.0x (~102.5 KiB), not ~4.0x (400 KiB JSON array)
+        assert!(
+            jlen < 110 * 1024,
+            "expected compact binary journal < 110 KiB, got {jlen} bytes"
+        );
+
+        // Trigger compaction by repeatedly replacing the 100 KiB range so the journal grows
+        // past max(256 KiB, 2 * buf.len()) while buf.len() stays ~100 KiB.
+        for b in *b"BCD" {
+            buf.commit_transaction(
+                5..5 + 100 * 1024,
+                &vec![b; 100 * 1024],
+                CaretSnapshot { anchor: 5, focus: 5 },
+                CaretSnapshot { anchor: 5 + 100 * 1024, focus: 5 + 100 * 1024 },
+            )
+            .unwrap();
+            let _ = recovery::flush_incremental_journal(&rec_dir, "paste-doc", Some(&file), &mut buf)
+                .unwrap();
+        }
+        // Compacted to a single DRMRCV01 snapshot and deleted the bloated .dream-journal
+        assert!(!jpath.exists(), "bloated journal should be compacted away");
+        let pending = recovery::scan_pending_recoveries(&rec_dir).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].bytes, buf.raw_bytes());
+        recovery::clear_snapshot(&pending[0].snapshot_path).unwrap();
+
+        // Orphan cleanup: create a fresh journal, then delete the base file -> scan must delete orphan
+        let file2 = dir.path().join("orphan.txt");
+        std::fs::write(&file2, b"hello\n").unwrap();
+        let mut buf2 = EditBuffer::load_path(&file2).unwrap();
+        buf2.commit_transaction(
+            0..0,
+            b"edit ",
+            CaretSnapshot { anchor: 0, focus: 0 },
+            CaretSnapshot { anchor: 5, focus: 5 },
+        )
+        .unwrap();
+        let orphan_j =
+            recovery::flush_incremental_journal(&rec_dir, "orphan-doc", Some(&file2), &mut buf2)
+                .unwrap();
+        assert!(orphan_j.exists());
+        std::fs::remove_file(&file2).unwrap();
+
+        let pending_after = recovery::scan_pending_recoveries(&rec_dir).unwrap();
+        assert!(pending_after.is_empty());
+        assert!(
+            !orphan_j.exists(),
+            "unreplayable orphaned journal should be removed during scan"
+        );
     }
 }

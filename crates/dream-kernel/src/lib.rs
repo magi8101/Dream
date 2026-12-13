@@ -437,6 +437,14 @@ impl Kernel {
         Ok(entry.buffer.slice_bytes(range))
     }
 
+    /// Explicitly upgrades a `LargeFileReadOnly` buffer into `EditableText`
+    /// (backing an explicit user opt-in for editing files > 64 MiB).
+    pub fn allow_large_file_editing(&mut self, id: BufferId) -> Result<(), KernelError> {
+        let entry = self.get_buffer_mut(id)?;
+        entry.buffer.allow_large_file_editing();
+        Ok(())
+    }
+
     /// Streams over 4 KiB rope leaves to find `needle` at or after `start_offset`
     /// with O(1) extra memory (never flattens the buffer).
     pub fn find_bytes(

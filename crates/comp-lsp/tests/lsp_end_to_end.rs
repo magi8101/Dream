@@ -282,3 +282,95 @@ fn test_lsp_resilient_reader_and_stale_diagnostic_drop() {
     assert_eq!(decs.len(), 1);
     assert_eq!(decs[0].message.as_deref(), Some("fresh"));
 }
+
+#[test]
+fn test_lsp_bounded_stream_diagnostics_and_proactive_idle_revocation() {
+    // 1. Streaming parser must cap diagnostics at 10,000 without full-DOM allocation
+    let mut raw = Vec::new();
+    let mut diags = Vec::with_capacity(12_000);
+    for i in 0..12_000u32 {
+        diags.push(json!({
+            "range": {
+                "start": { "line": i % 100, "character": 0 },
+                "end": { "line": i % 100, "character": 1 }
+            },
+            "severity": 1,
+            "message": "flood"
+        }));
+    }
+    jsonrpc::write_message(
+        &mut raw,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///tmp/flood.rs",
+                "version": 1,
+                "diagnostics": diags
+            }
+        }),
+    )
+    .unwrap();
+    let mut cursor = BufReader::new(Cursor::new(raw));
+    match jsonrpc::read_frame(&mut cursor).unwrap() {
+        jsonrpc::FrameRead::PublishDiagnostics(p) => {
+            assert_eq!(p.uri, "file:///tmp/flood.rs");
+            assert_eq!(p.version, Some(1));
+            assert_eq!(p.diagnostics.len(), 10_000);
+        }
+        other => panic!("expected fast-path PublishDiagnostics, got {other:?}"),
+    }
+
+    // 2. Proactive idle-server revocation (Unix): revoking workspace trust must kill an idle
+    // server within ~250ms WITHOUT any subsequent outbound LSP call.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("lsp.pid");
+        let script = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+
+        let mut k = Kernel::new();
+        let comp_id = k.register_component(LspComponent);
+        let ws = k.open_workspace(dir.path().to_path_buf());
+        k.set_workspace_trusted(ws, true).unwrap();
+        let token = k.mint_trust_token(ws).unwrap();
+
+        let _client = LspClient::spawn(&token, "sh", ["-c", &script], comp_id, k.inbox()).unwrap();
+
+        // Wait until the child has written its PID
+        let pid_deadline = Instant::now() + Duration::from_secs(2);
+        let mut pid = String::new();
+        while Instant::now() < pid_deadline {
+            if let Ok(s) = std::fs::read_to_string(&pid_file) {
+                let trimmed = s.trim().to_string();
+                if !trimmed.is_empty() {
+                    pid = trimmed;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pid.is_empty(), "child should have written its PID");
+
+        // Revoke trust and make ZERO outbound LSP calls on `_client`
+        k.set_workspace_trusted(ws, false).unwrap();
+
+        // Wait for the 50ms watchdog in writer_thread to kill & reap the idle child
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited = false;
+        while Instant::now() < kill_deadline {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(exited, "idle LSP server (pid {pid}) should be killed proactively on revocation without any outbound call");
+    }
+}

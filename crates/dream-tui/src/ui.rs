@@ -78,6 +78,10 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 " UNSAVED CHANGES: Discard edits and open '{}'? [y]es / [n]o ",
                 sanitize_for_terminal(&path.display().to_string())
             ),
+            PromptState::ConfirmCreateNewFile { target, .. } => format!(
+                " UNSAVED CHANGES: Create '{}' and discard edits? [y]es / [n]o ",
+                sanitize_for_terminal(&target.display().to_string())
+            ),
             PromptState::ConfirmOverwriteSaveAs { path } => format!(
                 " OVERWRITE '{}'? File already exists — [y]es / [n]o ",
                 sanitize_for_terminal(&path.display().to_string())
@@ -181,6 +185,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  F6 / Ctrl+W         Switch focus between Explorer and Editor"),
         Line::from("  Ctrl+S / F2         Save / Save As (atomic write)"),
         Line::from("  F4                  Toggle Text / Hex view (binary auto-Hex)"),
+        Line::from("  F5                  Enable editing on >64 MiB read-only files"),
         Line::from("  Ctrl+Q              Quit (press twice if unsaved changes)"),
         Line::from(""),
         Line::from(Span::styled(
@@ -428,9 +433,26 @@ fn render_status_bar(app: &TuiApp, frame: &mut Frame<'_>, status_area: Rect) {
         FocusPane::Explorer => "EXPLORER (n:file m:dir r:rename d:del .:hidden)",
         FocusPane::Editor => "EDITOR",
     };
+    let diag_str = if let Ok(decs) = app.kernel.decorations_for(app.buffer_id) {
+        let errs = decs
+            .iter()
+            .filter(|d| d.kind == dream_kernel::DecorationKind::Error)
+            .count();
+        let warns = decs
+            .iter()
+            .filter(|d| d.kind == dream_kernel::DecorationKind::Warning)
+            .count();
+        if errs > 0 || warns > 0 {
+            format!(" | E:{errs} W:{warns}")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     let (ln, col) = app.cursor_line_col();
     let status = format!(
-        " {}{} | Ln {}, Col {} | {:?} {} | {} | {} | {} ",
+        " {}{} | Ln {}, Col {} | {:?} {} | {}{} | {} | {} ",
         sanitize_for_terminal(&info.name),
         dirty_mark,
         ln + 1,
@@ -438,6 +460,7 @@ fn render_status_bar(app: &TuiApp, frame: &mut Frame<'_>, status_area: Rect) {
         info.charset,
         eol,
         mode,
+        diag_str,
         pane,
         sanitize_for_terminal(&app.status_message)
     );

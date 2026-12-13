@@ -5,7 +5,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"DRMRCV01";
-const MAGIC_JOURNAL: &[u8; 8] = b"DRMJRN01";
+const MAGIC_JOURNAL_V1: &[u8; 8] = b"DRMJRN01";
+const MAGIC_JOURNAL_V2: &[u8; 8] = b"DRMJRN02";
 
 /// Maximum single recovery snapshot file size scanned on startup (64 MiB).
 pub const MAX_RECOVERY_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
@@ -90,7 +91,7 @@ pub fn flush_incremental_journal(
         hasher.update(&header_bytes);
         let digest = hasher.finalize();
 
-        let chunks: [&[u8]; 4] = [MAGIC_JOURNAL, &digest, &header_len_bytes, &header_bytes];
+        let chunks: [&[u8]; 4] = [MAGIC_JOURNAL_V2, &digest, &header_len_bytes, &header_bytes];
         dream_platform::atomic_write_chunks(&jrn_path, chunks).map_err(|e| match e {
             dream_platform::SaveError::Io(err) => err,
             other => io::Error::other(other.to_string()),
@@ -103,16 +104,37 @@ pub fn flush_incremental_journal(
     }
 
     if !pending_edits.is_empty() {
-        let deltas: Vec<JournalDelta> = pending_edits
-            .into_iter()
-            .map(|e| JournalDelta {
-                start: e.deleted_range.start,
-                end: e.deleted_range.end,
-                inserted: e.inserted_bytes,
-            })
-            .collect();
-        let payload = serde_json::to_vec(&deltas)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Encode deltas in compact binary (1.0x size, avoiding 4x JSON Vec<u8> inflation):
+        // [count: u32 LE] + count * ([start: u64 LE][end: u64 LE][ins_len: u32 LE][raw bytes])
+        let raw_inserted_sum: usize = pending_edits.iter().map(|e| e.inserted_bytes.len()).sum();
+        let mut payload = Vec::with_capacity(4 + pending_edits.len() * 20 + raw_inserted_sum);
+        let count = u32::try_from(pending_edits.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many journal deltas"))?;
+        payload.extend_from_slice(&count.to_le_bytes());
+        for e in pending_edits {
+            let start = e.deleted_range.start as u64;
+            let end = e.deleted_range.end as u64;
+            let ins_len = u32::try_from(e.inserted_bytes.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "journal delta too large")
+            })?;
+            payload.extend_from_slice(&start.to_le_bytes());
+            payload.extend_from_slice(&end.to_le_bytes());
+            payload.extend_from_slice(&ins_len.to_le_bytes());
+            payload.extend_from_slice(&e.inserted_bytes);
+        }
+
+        // Compaction: if journal growth exceeds 2x the buffer size (min 256 KiB threshold)
+        // for <= 8 MiB buffers, compact into a single clean DRMRCV01 snapshot.
+        let existing_len = fs::metadata(&jrn_path).map(|m| m.len()).unwrap_or(0);
+        let compact_threshold = (buf.len() as u64).saturating_mul(2).max(256 * 1024);
+        if buf.len() <= 8 * 1024 * 1024
+            && existing_len.saturating_add(payload.len() as u64) > compact_threshold
+        {
+            let _ = clear_snapshot(&jrn_path);
+            buf.set_journal_force_snapshot();
+            return write_snapshot(recovery_dir, doc_id, original_path, buf);
+        }
+
         let rec_len = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "journal record too large"))?;
         let rec_digest = crate::hash::sha256(&payload);
@@ -274,8 +296,45 @@ fn expected_journal_filename(doc_id: &str) -> String {
     format!("rec-{hex_id}.dream-journal")
 }
 
+fn decode_binary_deltas(payload: &[u8]) -> Option<Vec<JournalDelta>> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        if pos + 20 > payload.len() {
+            return None;
+        }
+        let start = u64::from_le_bytes(payload[pos..pos + 8].try_into().ok()?) as usize;
+        let end = u64::from_le_bytes(payload[pos + 8..pos + 16].try_into().ok()?) as usize;
+        let ins_len = u32::from_le_bytes(payload[pos + 16..pos + 20].try_into().ok()?) as usize;
+        pos += 20;
+        let ins_end = pos.checked_add(ins_len)?;
+        if ins_end > payload.len() {
+            return None;
+        }
+        out.push(JournalDelta {
+            start,
+            end,
+            inserted: payload[pos..ins_end].to_vec(),
+        });
+        pos = ins_end;
+    }
+    if pos != payload.len() {
+        return None;
+    }
+    Some(out)
+}
+
 fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<PendingRecovery> {
-    if data.len() < MAGIC_JOURNAL.len() + 32 + 4 || &data[..8] != MAGIC_JOURNAL {
+    if data.len() < 8 + 32 + 4 {
+        return None;
+    }
+    let is_v2 = &data[..8] == MAGIC_JOURNAL_V2;
+    let is_v1 = &data[..8] == MAGIC_JOURNAL_V1;
+    if !is_v2 && !is_v1 {
         return None;
     }
     let stored_hdr_hash = &data[8..40];
@@ -292,9 +351,14 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
     if actual_name != expected_journal_filename(&header.doc_id) {
         return None;
     }
-    // Verify base file on disk still matches base_fingerprint so stale offsets never corrupt
-    let on_disk_fp = DiskFingerprint::from_path(&header.original_path).ok()?;
+    // Verify base file on disk still exists and matches base_fingerprint; if the base file
+    // was deleted or externally modified, clean up the orphaned unreplayable journal.
+    let Ok(on_disk_fp) = DiskFingerprint::from_path(&header.original_path) else {
+        let _ = clear_snapshot(&journal_path);
+        return None;
+    };
     if on_disk_fp != header.base_fingerprint {
+        let _ = clear_snapshot(&journal_path);
         return None;
     }
 
@@ -316,7 +380,11 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
         if crate::hash::sha256(payload) != rec_digest {
             break;
         }
-        let Ok(deltas) = serde_json::from_slice::<Vec<JournalDelta>>(payload) else {
+        let Some(deltas) = (if is_v2 {
+            decode_binary_deltas(payload)
+        } else {
+            serde_json::from_slice::<Vec<JournalDelta>>(payload).ok()
+        }) else {
             break;
         };
         for d in deltas {

@@ -136,10 +136,10 @@ pub struct LspClient {
     tx: Mutex<Option<mpsc::Sender<Outbound>>>,
     next_id: AtomicU64,
     init_req_id: Arc<AtomicU64>,
-    trust_status: Option<TrustStatus>,
+    trust_status: Arc<Mutex<Option<TrustStatus>>>,
     docs: Arc<Mutex<HashMap<String, TrackedDoc>>>,
     pending_semantic_reqs: Arc<Mutex<HashMap<u64, String>>>,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     writer_thread: Option<JoinHandle<()>>,
     _reader_thread: Option<JoinHandle<()>>,
 }
@@ -148,8 +148,8 @@ impl LspClient {
     /// Spawns a language server subprocess gated strictly by an active [`TrustToken`].
     ///
     /// Returns [`LspError::Trust`] immediately if workspace trust was revoked.
-    /// Also retains a read-only [`TrustStatus`] handle so revoking workspace trust
-    /// later immediately blocks further RPCs and terminates the running server.
+    /// Also retains a read-only [`TrustStatus`] handle watched every 50 ms so revoking
+    /// workspace trust proactively terminates even an idle language server.
     pub fn spawn<S, I>(
         token: &TrustToken,
         program: impl AsRef<OsStr>,
@@ -177,8 +177,10 @@ impl LspClient {
             .take()
             .ok_or_else(|| io::Error::other("failed to capture LSP stdout"))?;
 
-        let mut client = Self::from_transport(BufReader::new(stdout), stdin, component_id, inbox);
-        client.trust_status = Some(token.status_handle());
+        let client = Self::from_transport(BufReader::new(stdout), stdin, component_id, inbox);
+        if let Ok(mut guard) = client.trust_status.lock() {
+            *guard = Some(token.status_handle());
+        }
         if let Ok(mut guard) = client.child.lock() {
             *guard = Some(child);
         }
@@ -206,6 +208,8 @@ impl LspClient {
     {
         let (tx, rx) = mpsc::channel::<Outbound>();
         let init_req_id = Arc::new(AtomicU64::new(0));
+        let trust_status: Arc<Mutex<Option<TrustStatus>>> = Arc::new(Mutex::new(None));
+        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let token_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
             DEFAULT_TOKEN_LEGEND.iter().map(|&s| s.to_owned()).collect(),
         ));
@@ -213,19 +217,39 @@ impl LspClient {
         let pending_semantic_reqs: Arc<Mutex<HashMap<u64, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
+        let trust_writer = Arc::clone(&trust_status);
+        let child_writer = Arc::clone(&child);
         let writer_thread = thread::spawn(move || {
-            while let Ok(item) = rx.recv() {
-                match item {
-                    Outbound::Msg(msg) => {
+            loop {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Outbound::Msg(msg)) => {
                         if jsonrpc::write_message(&mut writer, &msg).is_err() {
                             break;
                         }
                     }
-                    Outbound::ShutdownAndExit { shutdown, exit } => {
+                    Ok(Outbound::ShutdownAndExit { shutdown, exit }) => {
                         let _ = jsonrpc::write_message(&mut writer, &shutdown);
                         let _ = jsonrpc::write_message(&mut writer, &exit);
                         break;
                     }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Proactively terminate even an idle language server when trust is revoked
+                        let revoked = trust_writer
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| !s.is_active()))
+                            .unwrap_or(false);
+                        if revoked {
+                            if let Ok(mut cg) = child_writer.lock()
+                                && let Some(ref mut c) = *cg
+                            {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                            }
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
@@ -238,6 +262,9 @@ impl LspClient {
         let reader_thread = thread::spawn(move || {
             loop {
                 match jsonrpc::read_frame(&mut reader) {
+                    Ok(jsonrpc::FrameRead::PublishDiagnostics(params)) => {
+                        handle_bounded_diagnostics(params, component_id, &inbox, &docs_reader);
+                    }
                     Ok(jsonrpc::FrameRead::Message(msg)) => {
                         handle_server_message(
                             &msg,
@@ -263,19 +290,23 @@ impl LspClient {
             tx: Mutex::new(Some(tx)),
             next_id: AtomicU64::new(1),
             init_req_id,
-            trust_status: None,
+            trust_status,
             docs,
             pending_semantic_reqs,
-            child: Mutex::new(None),
+            child,
             writer_thread: Some(writer_thread),
             _reader_thread: Some(reader_thread),
         }
     }
 
     fn send_msg(&self, msg: Value) -> Result<(), LspError> {
-        if let Some(ref status) = self.trust_status
-            && !status.is_active()
-        {
+        let revoked = self
+            .trust_status
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| !s.is_active()))
+            .unwrap_or(false);
+        if revoked {
             // Workspace trust was revoked: stop the running server immediately
             if let Ok(mut tx_guard) = self.tx.lock() {
                 let _ = tx_guard.take();
@@ -489,6 +520,59 @@ impl Drop for LspClient {
                 let _ = child.wait();
             }
         }
+    }
+}
+
+fn handle_bounded_diagnostics(
+    params: jsonrpc::BoundedPublishDiagnosticsParams,
+    component_id: ComponentId,
+    inbox: &KernelInbox,
+    docs: &Mutex<HashMap<String, TrackedDoc>>,
+) {
+    let mut payload: Option<(BufferId, BufferRev, Vec<DecorationItem>)> = None;
+    if let Ok(mut map) = docs.lock()
+        && let Some(doc) = map.get_mut(&params.uri)
+    {
+        if let Some(v) = params.version
+            && v != doc.snapshot.rev.0
+        {
+            return;
+        }
+        let line_index = utf16::LineOffsetIndex::build(&doc.snapshot.bytes);
+        let mut out = Vec::with_capacity(params.diagnostics.len().min(MAX_LSP_DIAGNOSTICS));
+        for d in params.diagnostics.into_iter().take(MAX_LSP_DIAGNOSTICS) {
+            let start = line_index.utf16_pos_to_byte(
+                &doc.snapshot.bytes,
+                d.range.start.line,
+                d.range.start.character,
+            );
+            let end = line_index
+                .utf16_pos_to_byte(&doc.snapshot.bytes, d.range.end.line, d.range.end.character)
+                .max(start);
+            let kind = match d.severity {
+                Some(1) => DecorationKind::Error,
+                Some(2) => DecorationKind::Warning,
+                Some(3) => DecorationKind::Info,
+                _ => DecorationKind::Hint,
+            };
+            out.push(DecorationItem {
+                range: start..end,
+                kind,
+                message: d.message,
+            });
+        }
+        doc.diagnostics = out;
+        let mut combined = doc.diagnostics.clone();
+        combined.extend(doc.semantic_tokens.iter().cloned());
+        payload = Some((doc.buffer_id, doc.snapshot.rev, combined));
+    }
+    if let Some((buffer_id, rev, items)) = payload {
+        let _ = inbox.send(InboxMessage::SetDecorations {
+            component_id,
+            buffer_id,
+            rev,
+            items,
+        });
     }
 }
 

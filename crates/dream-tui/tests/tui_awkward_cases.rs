@@ -525,3 +525,110 @@ fn test_tui_unbracketed_crlf_coalescing_and_save_as_confinement_toctou() {
         assert_eq!(std::fs::read(&out_precious).unwrap(), b"OUTSIDE_PRECIOUS\n");
     }
 }
+
+#[test]
+fn test_tui_v023_dirty_new_file_prompt_and_lsp_diagnostic_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let mut app = TuiApp::open(Some(file.clone()), rec_dir).unwrap();
+    // Make buffer dirty
+    app.handle_key(key(KeyCode::Char(' ')));
+    assert!(app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+
+    // Focus explorer and press 'n' -> type "brand_new.rs" -> Enter
+    app.handle_key(key(KeyCode::F(6)));
+    app.handle_key(key(KeyCode::Char('n')));
+    for ch in "brand_new.rs".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+
+    // Must prompt BEFORE creating the file on disk!
+    let target = dir.path().join("brand_new.rs");
+    assert!(matches!(
+        app.prompt,
+        PromptState::ConfirmCreateNewFile { .. }
+    ));
+    assert!(
+        !target.exists(),
+        "new file must NOT be created on disk before user confirms discard"
+    );
+
+    // Cancel with 'n' -> file still must not exist and dirty buffer stays intact
+    app.handle_key(key(KeyCode::Char('n')));
+    assert!(!target.exists());
+    assert!(app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+
+    // Repeat and confirm with 'y' -> file is created and opened
+    app.handle_key(key(KeyCode::Char('n')));
+    for ch in "brand_new.rs".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('y')));
+    assert!(target.exists());
+    assert!(!app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+
+    // Deliver LSP decorations via KernelInbox and verify status bar renders E:1 W:1
+    let rev = app.kernel.buffer_info(app.buffer_id).unwrap().rev;
+    app.kernel.inbox().send(dream_kernel::InboxMessage::SetDecorations {
+        component_id: app.lsp_component_id,
+        buffer_id: app.buffer_id,
+        rev,
+        items: vec![
+            dream_kernel::DecorationItem {
+                range: 0..0,
+                kind: dream_kernel::DecorationKind::Error,
+                message: Some("err".into()),
+            },
+            dream_kernel::DecorationItem {
+                range: 0..0,
+                kind: dream_kernel::DecorationKind::Warning,
+                message: Some("warn".into()),
+            },
+        ],
+    }).unwrap();
+    assert_eq!(app.kernel.pump_inbox(), 1);
+    let backend = TestBackend::new(100, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| dream_tui::ui::render(&mut app, f)).unwrap();
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("E:1 W:1"), "status bar should show E:1 W:1");
+}
+
+#[test]
+fn test_tui_v023_f5_enables_large_file_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    let big = dir.path().join("big65m.txt");
+    // 65 MiB sparse/zero-filled ASCII file -> opens as LargeFileReadOnly
+    let chunk = vec![b'a'; 1024 * 1024];
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&big).unwrap();
+        for _ in 0..65 {
+            f.write_all(&chunk).unwrap();
+        }
+    }
+    let mut app = TuiApp::open(Some(big), rec_dir).unwrap();
+    assert_eq!(
+        app.kernel.buffer_info(app.buffer_id).unwrap().editability,
+        dream_kernel::Editability::LargeFileReadOnly
+    );
+    // Typing before F5 is refused
+    app.handle_key(key(KeyCode::Char('Z')));
+    assert!(app.status_message.contains("F5"));
+    assert!(!app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+
+    // Pressing F5 enables editing
+    app.handle_key(key(KeyCode::F(5)));
+    assert_eq!(
+        app.kernel.buffer_info(app.buffer_id).unwrap().editability,
+        dream_kernel::Editability::EditableText
+    );
+    app.handle_key(key(KeyCode::Char('Z')));
+    assert!(app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+}

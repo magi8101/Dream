@@ -2,6 +2,18 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.2.3] - 2026-12-13
+
+### Fixed & Added
+- **Compact binary recovery journal (`DRMJRN02`) + compaction + orphan cleanup (`dream-buffer`):** Replaced JSON `Vec<u8>` byte-array delta encoding (~4× inflation) with compact binary records (`1.0×` raw byte size), added automatic compaction to `DRMRCV01` when a journal grows past `max(256 KiB, 2 × file_size)` on `<= 8 MiB` buffers, and cleaned up orphaned `.dream-journal` files when their base file is deleted or externally modified.
+- **Proactive idle-server revocation & streaming diagnostic parser (`comp-lsp`):**
+  - Added a 50 ms `TrustStatus` watchdog in the writer thread so revoking workspace trust immediately kills even an idle language server without waiting for the next outbound call.
+  - Stream-deserialized `textDocument/publishDiagnostics` directly into a bounded `10,000`-item `Vec` (skipping excess items with `serde::de::IgnoredAny` without allocating a `serde_json::Value` DOM), cutting 100k-diagnostic flood RSS spikes dramatically.
+- **TUI `>64 MiB` opt-in (`F5`), dirty New File prompt-first, & `--lsp` wiring (`dream-kernel` + `dream-tui`):**
+  - Exposed `Kernel::allow_large_file_editing(id)` and bound `F5` in `dream-tui` to opt into editing `>64 MiB` `LargeFileReadOnly` files.
+  - Prompted *before* touching disk when pressing `n` (New File) in the Explorer with an unsaved buffer (`ConfirmCreateNewFile`).
+  - Wired `comp-lsp` (`LspComponent`) into `dream-tui` with `--lsp <program>`, `did_save` notifications, `kernel.pump_inbox()` in the event loop, and live `E:<n> W:<n>` diagnostic counts in the status bar.
+
 ## [0.2.2] - 2026-12-12
 
 ### Performance & Reliability
