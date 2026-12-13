@@ -399,6 +399,32 @@ impl LspClient {
         Ok(uri)
     }
 
+    /// Sends a full-document `textDocument/didChange` notification and updates
+    /// the tracked [`KernelSnapshot`] for future decorations.
+    pub fn did_change_full(
+        &self,
+        uri: &str,
+        new_snapshot: KernelSnapshot,
+    ) -> Result<(), LspError> {
+        let version = new_snapshot.rev.0;
+        let text = String::from_utf8_lossy(&new_snapshot.bytes).into_owned();
+        if let Ok(mut map) = self.docs.lock()
+            && let Some(doc) = map.get_mut(uri)
+        {
+            doc.snapshot = new_snapshot;
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }
+        });
+        self.send_msg(msg)?;
+        Ok(())
+    }
+
     /// Sends an incremental `textDocument/didChange` notification with UTF-16 range
     /// coordinates and updates the tracked [`KernelSnapshot`] for future decorations.
     #[allow(clippy::too_many_arguments)]

@@ -73,6 +73,7 @@ pub struct TuiApp {
     opened_canonical_parent: Option<PathBuf>,
     pub lsp_component_id: ComponentId,
     lsp_client: Option<(LspClient, Option<String>)>,
+    last_lsp_rev: Option<(BufferId, dream_kernel::BufferRev)>,
     pub viewport_height: usize,
 }
 
@@ -144,6 +145,7 @@ impl TuiApp {
             opened_canonical_parent: initial_file.as_deref().and_then(canonical_parent_of),
             lsp_component_id,
             lsp_client: None,
+            last_lsp_rev: None,
             viewport_height: 20,
         };
 
@@ -196,6 +198,17 @@ impl TuiApp {
         self.opened_canonical_parent = canonical_parent_of(&resolved);
         self.focus = FocusPane::Editor;
         self.sync_mode_and_recovery(Some(&resolved))?;
+        if let Some((ref client, ref mut active_uri)) = self.lsp_client {
+            if let Some(old_uri) = active_uri.take() {
+                let _ = client.did_close(&old_uri);
+            }
+            if let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id) {
+                let rev = snap.rev;
+                let lang = language_id_for_path(&resolved);
+                *active_uri = client.did_open(&resolved, lang, self.buffer_id, snap).ok();
+                self.last_lsp_rev = Some((self.buffer_id, rev));
+            }
+        }
         if let Some(note) = symlink_note {
             self.status_message = note;
         }
@@ -265,7 +278,7 @@ impl TuiApp {
 
     /// Attaches an external LSP server subprocess (explicitly requested by the user via `--lsp`),
     /// minting a workspace-bound [`TrustToken`] and sending `textDocument/didOpen` for the active buffer.
-    pub fn attach_lsp(&mut self, program: &str) -> Result<(), String> {
+    pub fn attach_lsp(&mut self, program: &str, args: &[String]) -> Result<(), String> {
         let ws = self.kernel.open_workspace(self.explorer.root.clone());
         self.kernel
             .set_workspace_trusted(ws, true)
@@ -277,23 +290,44 @@ impl TuiApp {
         let client = LspClient::spawn(
             &token,
             program,
-            [""; 0],
+            args.iter().map(String::as_str),
             self.lsp_component_id,
             self.kernel.inbox(),
         )
         .map_err(|e| e.to_string())?;
-        let uri = if let Ok(info) = self.buffer_info()
+        let (uri, opened_rev) = if let Ok(info) = self.buffer_info()
             && let Some(path) = info.path
             && let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id)
         {
+            let rev = snap.rev;
             let lang = language_id_for_path(&path);
-            client.did_open(&path, lang, self.buffer_id, snap).ok()
+            (client.did_open(&path, lang, self.buffer_id, snap).ok(), Some((self.buffer_id, rev)))
         } else {
-            None
+            (None, None)
         };
         self.lsp_client = Some((client, uri));
+        self.last_lsp_rev = opened_rev;
         self.status_message = format!("LSP attached: {program}");
         Ok(())
+    }
+
+    /// Sends `textDocument/didChange` to the attached LSP server whenever the active buffer's
+    /// revision has advanced since the last notification (Emacs Eglot `after-change` sync).
+    pub fn sync_lsp_did_change(&mut self) {
+        let Some((ref client, Some(ref uri))) = self.lsp_client else {
+            return;
+        };
+        let Ok(info) = self.kernel.buffer_info(self.buffer_id) else {
+            return;
+        };
+        let cur = (self.buffer_id, info.rev);
+        if self.last_lsp_rev == Some(cur) {
+            return;
+        }
+        if let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id) {
+            let _ = client.did_change_full(uri, snap);
+            self.last_lsp_rev = Some(cur);
+        }
     }
 
     /// Returns current metadata for the active buffer.
@@ -318,6 +352,7 @@ impl TuiApp {
             ExternalChangeOutcome::Reloaded => {
                 let len = self.kernel.buffer_info(self.buffer_id)?.byte_len;
                 self.cursor_byte = self.cursor_byte.min(len);
+                self.sync_lsp_did_change();
                 self.ensure_cursor_visible();
                 self.status_message = "File changed on disk — reloaded".to_owned();
             }
@@ -596,6 +631,7 @@ impl TuiApp {
                             self.ensure_cursor_visible();
                             self.recovery_dirty = true;
                             self.status_message = "Undid last edit".to_owned();
+                            self.sync_lsp_did_change();
                         }
                         Ok(None) => self.status_message = "Nothing to undo".to_owned(),
                         Err(e) => self.status_message = format!("Undo error: {e}"),
@@ -609,6 +645,7 @@ impl TuiApp {
                             self.ensure_cursor_visible();
                             self.recovery_dirty = true;
                             self.status_message = "Redid edit".to_owned();
+                            self.sync_lsp_did_change();
                         }
                         Ok(None) => self.status_message = "Nothing to redo".to_owned(),
                         Err(e) => self.status_message = format!("Redo error: {e}"),
@@ -686,6 +723,7 @@ impl TuiApp {
             FocusPane::Explorer => self.handle_explorer_key(key),
             FocusPane::Editor => self.handle_editor_key(key),
         }
+        self.sync_lsp_did_change();
 
         false
     }
@@ -1476,6 +1514,7 @@ impl TuiApp {
                 self.ensure_cursor_visible();
                 self.recovery_dirty = true;
                 self.last_edit_at = Some(Instant::now());
+                self.sync_lsp_did_change();
             }
             Err(e) => self.status_message = format!("Edit failed: {e}"),
         }
@@ -1502,6 +1541,7 @@ impl TuiApp {
                 self.ensure_cursor_visible();
                 self.recovery_dirty = true;
                 self.last_edit_at = Some(Instant::now());
+                self.sync_lsp_did_change();
             }
             Err(e) => self.status_message = format!("Delete failed: {e}"),
         }

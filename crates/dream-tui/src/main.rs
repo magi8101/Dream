@@ -29,7 +29,8 @@ OPTIONS:
     -V, --version       Print version and dream-kernel ABI version
         --hex           Start in Hex view mode
         --no-explorer   Start with the Folder Explorer sidebar hidden
-        --lsp <CMD>     Attach a language server (e.g. --lsp rust-analyzer)
+        --lsp <CMD>     Attach a language server (trusts opened workspace)
+        --lsp-arg <ARG> Pass an argument to --lsp (repeatable, no shell expansion)
         --              End of options (allows opening filenames starting with '-')
 
 KEYBINDINGS:
@@ -98,6 +99,7 @@ fn restore_terminal() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut file_arg: Option<PathBuf> = None;
     let mut lsp_program: Option<String> = None;
+    let mut lsp_args: Vec<String> = Vec::new();
     let mut start_hex = false;
     let mut hide_explorer = false;
     let mut after_double_dash = false;
@@ -138,6 +140,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     continue;
                 }
+                "--lsp-arg" => {
+                    if let Some(a) = args.next() {
+                        lsp_args.push(a.to_string_lossy().into_owned());
+                    }
+                    continue;
+                }
                 _ if s.starts_with('-') => {
                     eprintln!(
                         "dream-tui: unknown option '{}'\nRun `dream-tui --help` for usage.",
@@ -171,7 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.show_explorer = false;
     }
     if let Some(ref prog) = lsp_program
-        && let Err(e) = app.attach_lsp(prog)
+        && let Err(e) = app.attach_lsp(prog, &lsp_args)
     {
         app.status_message = format!("LSP launch failed: {e}");
     }
@@ -209,6 +217,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+enum PollOutcome {
+    Ready,
+    Timeout,
+    Hangup,
+}
+
+#[cfg(unix)]
+fn wait_for_input_or_hangup(timeout: Duration) -> PollOutcome {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    let ts = Timespec {
+        tv_sec: timeout.as_secs() as _,
+        tv_nsec: timeout.subsec_nanos() as _,
+    };
+    match poll(&mut fds, Some(&ts)) {
+        Ok(0) => PollOutcome::Timeout,
+        Ok(_) => {
+            let revents = fds[0].revents();
+            if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+                PollOutcome::Hangup
+            } else if revents.contains(PollFlags::IN) {
+                PollOutcome::Ready
+            } else {
+                PollOutcome::Timeout
+            }
+        }
+        Err(e) if e == rustix::io::Errno::INTR => PollOutcome::Timeout,
+        Err(_) => PollOutcome::Hangup,
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_input_or_hangup(timeout: Duration) -> PollOutcome {
+    match event::poll(timeout) {
+        Ok(true) => PollOutcome::Ready,
+        Ok(false) => PollOutcome::Timeout,
+        Err(_) => PollOutcome::Hangup,
+    }
+}
+
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
@@ -216,17 +265,52 @@ fn run_loop(
 ) -> io::Result<()> {
     let mut last_disk_check = Instant::now();
     let mut needs_redraw = true;
+    // Track consecutive immediate Timeout returns as a cross-platform fallback.
+    let mut rapid_empty_polls = 0u32;
 
     loop {
         if term_flag.load(Ordering::Relaxed) {
             break;
         }
         if needs_redraw {
-            terminal.draw(|frame| ui::render(app, frame))?;
+            if terminal.draw(|frame| ui::render(app, frame)).is_err() {
+                break;
+            }
             needs_redraw = false;
         }
 
-        if event::poll(Duration::from_millis(100))? {
+        let poll_start = Instant::now();
+        let has_event = match wait_for_input_or_hangup(Duration::ZERO) {
+            PollOutcome::Hangup => break,
+            PollOutcome::Ready => match event::poll(Duration::ZERO) {
+                Ok(ready) => ready,
+                Err(_) => break,
+            },
+            PollOutcome::Timeout => match event::poll(Duration::ZERO) {
+                Ok(true) => true,
+                Err(_) => break,
+                Ok(false) => match wait_for_input_or_hangup(Duration::from_millis(100)) {
+                    PollOutcome::Hangup => break,
+                    PollOutcome::Timeout => false,
+                    PollOutcome::Ready => match event::poll(Duration::ZERO) {
+                        Ok(ready) => ready,
+                        Err(_) => break,
+                    },
+                },
+            },
+        };
+
+        if !has_event {
+            if poll_start.elapsed() < Duration::from_millis(5) {
+                rapid_empty_polls = rapid_empty_polls.saturating_add(1);
+                if rapid_empty_polls >= 16 || !io::stdin().is_terminal() {
+                    break;
+                }
+            } else {
+                rapid_empty_polls = 0;
+            }
+        } else {
+            rapid_empty_polls = 0;
             // Bounded input coalescing (Vim/Helix event batching + Emacs input-pending-p):
             // drain immediately ready events (up to 128 events or 8 ms) before redrawing,
             // and coalesce runs of plain editor characters into a single rope edit.
@@ -237,7 +321,14 @@ fn run_loop(
             let mut should_quit = false;
 
             loop {
-                match event::read()? {
+                let ev = match event::read() {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        should_quit = true;
+                        break;
+                    }
+                };
+                match ev {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         let is_plain_char = matches!(key.code, crossterm::event::KeyCode::Char(_))
                             && !key.modifiers.intersects(
@@ -276,9 +367,16 @@ fn run_loop(
                 }
 
                 batch_count += 1;
+                let more_ready = match event::poll(Duration::ZERO) {
+                    Ok(ready) => ready,
+                    Err(_) => {
+                        should_quit = true;
+                        break;
+                    }
+                };
                 if batch_count >= MAX_BATCH_EVENTS
                     || batch_start.elapsed() >= Duration::from_millis(8)
-                    || !event::poll(Duration::ZERO)?
+                    || !more_ready
                 {
                     break;
                 }

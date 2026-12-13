@@ -2,6 +2,13 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.2.4] - 2026-12-13
+
+### Fixed & Added
+- **Terminal EOF / PTY hangup exit (`dream-tui`):** Treated `crossterm::event::poll`/`read` errors and rapid `POLLHUP` immediate `Ok(false)` returns as clean hangup exits (Emacs `tty_eof` behavior), restoring the terminal and flushing crash recovery instead of spinning at 100% CPU when the PTY master closes without `SIGHUP`.
+- **Live LSP `textDocument/didChange` & `--lsp-arg` (`comp-lsp` + `dream-tui`):** Added `LspClient::did_change_full`, wired live `didChange` notifications on edits/undo/redo/reload (and `didClose`/`didOpen` on Explorer file switches), added repeatable `--lsp-arg <ARG>` without shell expansion, and documented `--lsp` workspace trust in `--help`.
+- **Clean feature builds (`dream-kernel`):** Gated optional `dream-platform` behind the `workspace` feature and moved `serde_json` to `[dev-dependencies]`, eliminating unused-dependency warnings under `--features core`.
+
 ## [0.2.3] - 2026-12-13
 
 ### Fixed & Added

@@ -632,3 +632,48 @@ fn test_tui_v023_f5_enables_large_file_editing() {
     app.handle_key(key(KeyCode::Char('Z')));
     assert!(app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_tui_v024_lsp_args_and_live_did_change_on_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    let file = dir.path().join("hello.rs");
+    let log_file = dir.path().join("lsp.log");
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+
+    // Small sh script passed as an argument to `sh` (proving --lsp-arg works without a shebang)
+    let script = format!("cat > {}", log_file.display());
+    let mut app = TuiApp::open(Some(file), rec_dir).unwrap();
+    app.attach_lsp("sh", &["-c".to_owned(), script]).unwrap();
+
+    // Edit and undo -> must send live textDocument/didChange notifications
+    app.handle_key(key(KeyCode::Char('X')));
+    app.handle_key(ctrl('z'));
+    // Drop app to trigger shutdown/exit and close stdin so `cat` exits cleanly
+    drop(app);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut logged = String::new();
+    while std::time::Instant::now() < deadline {
+        if let Ok(s) = std::fs::read_to_string(&log_file)
+            && s.contains("textDocument/didChange")
+        {
+            logged = s;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        logged.contains("textDocument/didOpen"),
+        "expected didOpen in LSP wire log"
+    );
+    assert!(
+        logged.contains("textDocument/didChange"),
+        "expected live didChange in LSP wire log"
+    );
+    assert!(
+        logged.contains("Xfn a() {}"),
+        "expected edited text in didChange payload"
+    );
+}
