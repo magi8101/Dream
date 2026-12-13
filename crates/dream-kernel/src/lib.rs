@@ -216,9 +216,11 @@ pub(crate) struct BufferEntry {
     /// avoid re-reading unchanged files while remaining immune to `utimens` mtime forgery.
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
     pub(crate) last_disk_meta: Option<DiskStatMeta>,
-    /// Canonical parent directory recorded when the buffer was opened/saved (TOCTOU guard).
+    /// Canonical parent directory recorded when the buffer was opened/saved, plus whether
+    /// that parent was already a symlink at open time (preserves legitimate symlinked
+    /// project dirs like `~/projects -> /mnt/data` while blocking post-open swaps).
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-    pub(crate) opened_canonical_parent: Option<PathBuf>,
+    pub(crate) opened_canonical_parent: Option<(PathBuf, bool)>,
     /// Unix `(dev, ino)` file identity used to detect hardlink aliases across open buffers.
     #[cfg(all(unix, feature = "workspace"))]
     pub(crate) file_id: Option<(u64, u64)>,
@@ -294,12 +296,15 @@ pub(crate) fn read_disk_meta(path: &std::path::Path) -> Option<DiskStatMeta> {
 }
 
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-pub(crate) fn canonical_parent_of(path: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn canonical_parent_of(path: &std::path::Path) -> Option<(PathBuf, bool)> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
     };
-    std::fs::canonicalize(parent).ok()
+    let is_symlink = std::fs::symlink_metadata(parent)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    std::fs::canonicalize(parent).ok().map(|c| (c, is_symlink))
 }
 
 #[cfg(all(unix, feature = "workspace"))]

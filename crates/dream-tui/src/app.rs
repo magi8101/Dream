@@ -352,10 +352,16 @@ impl TuiApp {
         if self.last_lsp_rev == Some(cur) {
             return;
         }
-        if let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id)
-            && client.did_change_full(uri, snap).is_ok()
-        {
-            self.last_lsp_rev = Some(cur);
+        if let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id) {
+            if client.did_change_full(uri, snap).is_ok() {
+                self.last_lsp_rev = Some(cur);
+            } else {
+                // Dead pipe / disconnected server: detach immediately so keystrokes never
+                // retry full-document sync against a dead server.
+                self.lsp_client = None;
+                self.last_lsp_rev = None;
+                self.status_message = "LSP server disconnected".to_owned();
+            }
         }
     }
 

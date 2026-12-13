@@ -318,8 +318,9 @@ impl Kernel {
         let path = path.ok_or(KernelError::NoPathAssigned)?;
 
         // Kernel-level parent-directory TOCTOU guard: refuse save if the buffer's parent
-        // directory changed identity or became a symlink since the buffer was opened/saved.
-        if let Some(expected_parent) = opened_parent {
+        // directory changed canonical target or newly became a symlink after open/save
+        // (while preserving pre-existing legitimate symlinked project dirs like ~/projects).
+        if let Some((expected_parent, was_symlink_at_open)) = opened_parent {
             let parent = match path.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p,
                 _ => Path::new("."),
@@ -328,7 +329,8 @@ impl Kernel {
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
             let cur_canon = std::fs::canonicalize(parent).ok();
-            if parent_is_symlink || cur_canon.as_deref() != Some(expected_parent.as_path()) {
+            let newly_symlinked = !was_symlink_at_open && parent_is_symlink;
+            if newly_symlinked || cur_canon.as_deref() != Some(expected_parent.as_path()) {
                 return Err(KernelError::Io(
                     "refused save: parent directory changed or became a symlink".to_owned(),
                 ));
