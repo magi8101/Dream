@@ -90,16 +90,28 @@ impl TuiApp {
         let lsp_component_id = kernel.register_component(LspComponent);
 
         let (initial_file, symlink_resolved_note, explorer_root, open_in_explorer) = match path {
-            Some(p) if p.is_dir() => (None, None, p, true),
+            Some(p) if p.is_dir() => {
+                let abs = absolutize_path(&p);
+                let (root, note) = match std::fs::canonicalize(&abs) {
+                    Ok(canon) if canon != abs => (
+                        canon.clone(),
+                        Some(format!("Opened symlinked directory {}", canon.display())),
+                    ),
+                    Ok(canon) => (canon, None),
+                    Err(_) => (abs, None),
+                };
+                (None, note, root, true)
+            }
             Some(p) => {
-                let root = p
+                let abs = absolutize_path(&p);
+                let root = abs
                     .parent()
                     .filter(|d| !d.as_os_str().is_empty())
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| {
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                     });
-                let (resolved, note) = resolve_symlink_truename(&p, &root);
+                let (resolved, note) = resolve_symlink_truename(&abs, &root);
                 (Some(resolved), note, root, false)
             }
             None => {
@@ -233,10 +245,21 @@ impl TuiApp {
                 "Binary / UTF-16 / invalid UTF-8 detected — opened in Hex view (F4 to toggle)"
                     .to_owned(),
             ),
-            Editability::LargeFileReadOnly => (
-                ViewMode::Text,
-                "Large file (>64 MiB) — read-only viewport (press F5 to enable editing)".to_owned(),
-            ),
+            Editability::LargeFileReadOnly => {
+                if self.kernel.is_file_backed(self.buffer_id).unwrap_or(false) {
+                    (
+                        ViewMode::Text,
+                        "Disk-paged file (>256 MiB) — read-only viewport (4 MiB LRU, OOM-safe)"
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        ViewMode::Text,
+                        "Large file (>64 MiB) — read-only viewport (press F5 to enable editing)"
+                            .to_owned(),
+                    )
+                }
+            }
             _ => (
                 ViewMode::Text,
                 "F1 Help | Ctrl+B Explorer | F6 Focus | Ctrl+F Find | Ctrl+G Goto | Ctrl+S Save | Ctrl+Q Quit"
@@ -279,6 +302,11 @@ impl TuiApp {
     /// Attaches an external LSP server subprocess (explicitly requested by the user via `--lsp`),
     /// minting a workspace-bound [`TrustToken`] and sending `textDocument/didOpen` for the active buffer.
     pub fn attach_lsp(&mut self, program: &str, args: &[String]) -> Result<(), String> {
+        if self.kernel.is_file_backed(self.buffer_id).unwrap_or(false) {
+            self.status_message =
+                "LSP skipped: >256 MiB disk-paged file is read-only".to_owned();
+            return Ok(());
+        }
         let ws = self.kernel.open_workspace(self.explorer.root.clone());
         self.kernel
             .set_workspace_trusted(ws, true)
@@ -324,8 +352,9 @@ impl TuiApp {
         if self.last_lsp_rev == Some(cur) {
             return;
         }
-        if let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id) {
-            let _ = client.did_change_full(uri, snap);
+        if let Ok(snap) = self.kernel.snapshot_buffer(self.buffer_id)
+            && client.did_change_full(uri, snap).is_ok()
+        {
             self.last_lsp_rev = Some(cur);
         }
     }
@@ -1098,11 +1127,23 @@ impl TuiApp {
                         self.prompt = PromptState::None;
                         if let Ok(line_1based) = input.trim().parse::<usize>() {
                             let target = line_1based.saturating_sub(1);
-                            let total = self.buffer_info().map(|i| i.line_count).unwrap_or(1);
-                            let clamped = target.min(total.saturating_sub(1));
-                            self.move_to_line_col(clamped, 0);
-                            self.scroll_top = clamped.saturating_sub(self.viewport_height / 2);
-                            self.status_message = format!("Jumped to line {}", clamped + 1);
+                            let jump_line = if self
+                                .kernel
+                                .is_file_backed(self.buffer_id)
+                                .unwrap_or(false)
+                            {
+                                // Do not clamp against the sentinel line_count on disk-paged files;
+                                // allow scanning forward on demand and land at EOF if past end.
+                                target
+                            } else {
+                                let total = self.buffer_info().map(|i| i.line_count).unwrap_or(1);
+                                target.min(total.saturating_sub(1))
+                            };
+                            self.move_to_line_col(jump_line, 0);
+                            let (actual_line, _) = self.cursor_line_col();
+                            self.scroll_top =
+                                actual_line.saturating_sub(self.viewport_height / 2);
+                            self.status_message = format!("Jumped to line {}", actual_line + 1);
                         } else {
                             self.status_message = "Invalid line number".to_owned();
                         }
@@ -1698,25 +1739,38 @@ fn canonical_parent_of(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(parent).ok()
 }
 
-fn resolve_symlink_truename(path: &Path, explorer_root: &Path) -> (PathBuf, Option<String>) {
-    if std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-        && let Ok(canon) = std::fs::canonicalize(path)
-    {
-        let canon_root =
-            std::fs::canonicalize(explorer_root).unwrap_or_else(|_| explorer_root.to_path_buf());
-        let note = if canon.starts_with(&canon_root) {
-            format!("Opened symlink target {}", canon.display())
-        } else {
-            format!(
-                "Opened symlink target {} (outside workspace)",
-                canon.display()
-            )
-        };
-        return (canon, Some(note));
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
     }
-    (path.to_path_buf(), None)
+}
+
+fn resolve_symlink_truename(path: &Path, explorer_root: &Path) -> (PathBuf, Option<String>) {
+    let abs = absolutize_path(path);
+    let direct_symlink = std::fs::symlink_metadata(&abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        let canon_root =
+            std::fs::canonicalize(explorer_root).unwrap_or_else(|_| absolutize_path(explorer_root));
+        if direct_symlink || canon != abs {
+            let note = if canon.starts_with(&canon_root) {
+                format!("Opened symlink target {}", canon.display())
+            } else {
+                format!(
+                    "Opened symlink target {} (outside workspace)",
+                    canon.display()
+                )
+            };
+            return (canon, Some(note));
+        }
+        return (canon, None);
+    }
+    (abs, None)
 }
 
 fn file_or_new_source(p: &Path) -> BufferSource {

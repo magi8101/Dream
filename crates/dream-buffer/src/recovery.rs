@@ -44,6 +44,12 @@ pub fn flush_incremental_journal(
     original_path: Option<&Path>,
     buf: &mut EditBuffer,
 ) -> io::Result<PathBuf> {
+    if buf.is_file_backed() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot journal read-only file-backed buffer",
+        ));
+    }
     let (Some(orig_path), Some(base_fp)) = (original_path, buf.disk_fingerprint()) else {
         let _ = buf.take_pending_journal_edits();
         return write_snapshot(recovery_dir, doc_id, original_path, buf);
@@ -139,7 +145,7 @@ pub fn flush_incremental_journal(
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "journal record too large"))?;
         let rec_digest = crate::hash::sha256(&payload);
 
-        let mut file = fs::OpenOptions::new().append(true).open(&jrn_path)?;
+        let mut file = dream_platform::open_append_nofollow(&jrn_path)?;
         file.write_all(&rec_len.to_le_bytes())?;
         file.write_all(&rec_digest)?;
         file.write_all(&payload)?;
@@ -170,6 +176,12 @@ pub fn write_snapshot(
     original_path: Option<&Path>,
     buf: &EditBuffer,
 ) -> io::Result<PathBuf> {
+    if buf.is_file_backed() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot snapshot read-only file-backed buffer",
+        ));
+    }
     if let Ok(meta) = fs::symlink_metadata(recovery_dir) {
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -352,13 +364,19 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
         return None;
     }
     // Verify base file on disk still exists and matches base_fingerprint; if the base file
-    // was deleted or externally modified, clean up the orphaned unreplayable journal.
+    // was deleted or externally modified, clean up the orphaned unreplayable journal —
+    // EXCEPT when `original_path` is relative (scanning from another cwd must never delete
+    // a valid journal whose base file simply lives in a different working directory).
     let Ok(on_disk_fp) = DiskFingerprint::from_path(&header.original_path) else {
-        let _ = clear_snapshot(&journal_path);
+        if header.original_path.is_absolute() {
+            let _ = clear_snapshot(&journal_path);
+        }
         return None;
     };
     if on_disk_fp != header.base_fingerprint {
-        let _ = clear_snapshot(&journal_path);
+        if header.original_path.is_absolute() {
+            let _ = clear_snapshot(&journal_path);
+        }
         return None;
     }
 

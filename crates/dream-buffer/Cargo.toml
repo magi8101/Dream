@@ -10,7 +10,7 @@ encoding_rs.workspace = true
 serde.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-dream-platform = { version = "0.2.4", path = "../dream-platform" }
+dream-platform = { version = "0.2.5", path = "../dream-platform" }
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -284,3 +284,77 @@ fn test_trust_token_revocation_and_hardlink_alias_detection() {
         assert!(matches!(k.save_buffer(b2), Err(KernelError::DiskConflict)));
     }
 }
+
+#[test]
+fn test_v025_paged_disk_change_stays_paged_read_bytes_cap_and_kernel_parent_swap_guard() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("paged300m.log");
+    let total_len: u64 = 300 * 1024 * 1024;
+    {
+        let mut f = std::fs::File::create(&big).unwrap();
+        f.set_len(total_len).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"HEAD_V1\nSECOND\n").unwrap();
+    }
+
+    let mut k = Kernel::new();
+    let id = k.open_buffer(BufferSource::FilePath(big.clone())).unwrap();
+    assert!(k.is_file_backed(id).unwrap());
+
+    // read_bytes > 16 MiB on paged buffer must error cleanly instead of silently truncating
+    assert!(matches!(
+        k.read_bytes(id, None, 0..20 * 1024 * 1024),
+        Err(KernelError::InvalidRange)
+    ));
+
+    // External in-place modification on a >256 MiB paged file must reload as paged (NOT into RAM)
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"HEAD_V2\n").unwrap();
+    }
+    assert_eq!(
+        k.check_disk_change(id).unwrap(),
+        ExternalChangeOutcome::Reloaded
+    );
+    assert!(
+        k.is_file_backed(id).unwrap(),
+        "external change on paged file must NOT promote it into RAM"
+    );
+    assert_eq!(k.read_bytes(id, None, 0..8).unwrap(), b"HEAD_V2\n");
+    assert!(matches!(
+        k.allow_large_file_editing(id),
+        Err(KernelError::NotEditableText)
+    ));
+
+    // Kernel-level parent-directory symlink-swap TOCTOU guard (Unix)
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let out_dir = outside.path().join("out");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let target = sub.join("secret.txt");
+        let victim = out_dir.join("secret.txt");
+        std::fs::write(&target, b"hello\n").unwrap();
+        std::fs::write(&victim, b"hello\n").unwrap();
+
+        let b = k.open_buffer(BufferSource::FilePath(target)).unwrap();
+        k.apply_edit(
+            b,
+            EditOp::ReplaceBytes {
+                range: 0..5,
+                bytes: b"PWNED".to_vec(),
+            },
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&out_dir, &sub).unwrap();
+
+        assert!(matches!(k.save_buffer(b), Err(KernelError::Io(_))));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"hello\n");
+    }
+}

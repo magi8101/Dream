@@ -192,6 +192,31 @@ pub fn open_shared_read(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
+/// Opens an existing file for append while atomically refusing symlinks
+/// (`O_NOFOLLOW` on Unix; `symlink_metadata` check on Windows).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_append_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to append through symlink: {}", path.display()),
+            ));
+        }
+        fs::OpenOptions::new().append(true).open(path)
+    }
+}
+
 /// Reads up to `buf.len()` bytes starting at `offset` without mutating the file
 /// cursor. Returns the number of bytes read (`< buf.len()` only on EOF).
 #[cfg(not(target_arch = "wasm32"))]

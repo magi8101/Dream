@@ -2,6 +2,19 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.2.5] - 2026-12-13
+
+### Security & Correctness
+- **Paged-tier external-change OOM bypass & staleness fix (`dream-buffer` + `dream-kernel`):** `check_disk_change` on disk-backed `>256 MiB` buffers now compares `(len, mtime, ctime)` and reopens a fresh `PagedFile` in O(1) time (~1 ms, 4 MiB LRU) instead of calling `std::fs::read` — closing the OOM/editability bypass and clearing stale cached pages on external modify/replace/truncate.
+- **Paged-tier far jumps, bounded line index, & API guards (`dream-buffer` + `dream-kernel` + `dream-tui`):**
+  - Capped `PagedFile` line checkpoints at 65,536 entries (~512 KiB max RAM via 2× dynamic stride thinning) so even 10 GiB files of 2-byte lines stay strictly bounded.
+  - Unclamped `Ctrl+G` and `Kernel::read_lines` far jumps on paged files while preserving 1 ms open on 1 GiB single-line files (`ended_with_newline` short-circuit).
+  - Refused `read_bytes` ranges `>16 MiB` (`KernelError::InvalidRange`) and recovery snapshots on file-backed buffers instead of silently truncating or writing empty snapshots.
+  - Updated paged-file open and `--lsp` status messages to accurately report read-only disk-paged mode; `sync_lsp_did_change` only advances `last_lsp_rev` on `Ok(())`.
+- **Save-hash `ctime` hardening (`dream-kernel`):** Added unrestorable Unix `ctime` (`ctime` + `ctime_nsec`) to pre-save `stat()` validation (and always stream-hashes on non-Unix), closing same-length + `utimens` mtime-restoration clobber attacks.
+- **Journal `O_NOFOLLOW` & relative-path protection (`dream-platform` + `dream-buffer` + `dream-tui`):** Opened `.dream-journal` appends via `open_append_nofollow` (`O_NOFOLLOW` on Unix), absolutized/canonicalized file paths on open in `dream-tui`, and prevented orphan cleanup from deleting journals with relative `original_path`s.
+- **Kernel-level parent-directory TOCTOU guard & linkdir truename warnings (`dream-kernel` + `dream-tui`):** Moved parent-directory symlink-swap refusal directly into `Kernel::save_buffer` for all embedders, and resolved/warned on symlinked ancestor directories (`linkdir/file` and CLI `linkdir`) on open.
+
 ## [0.2.4] - 2026-12-13
 
 ### Fixed & Added

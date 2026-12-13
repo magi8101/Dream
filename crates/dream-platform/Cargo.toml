@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 url.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

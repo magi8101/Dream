@@ -16,17 +16,43 @@ use std::sync::{Arc, Mutex};
 
 const PAGE_SIZE: usize = 64 * 1024;
 const MAX_CACHED_PAGES: usize = 64; // 64 * 64 KiB = 4 MiB hard cache ceiling
-const LINE_CHECKPOINT_STRIDE: usize = 256;
+const INITIAL_CHECKPOINT_STRIDE: usize = 256;
+const MAX_CHECKPOINTS: usize = 65_536; // 65,536 * 8 B = 512 KiB hard line-index ceiling
 
 struct PagedState {
     /// Bounded LRU cache of `(page_index, page_bytes)` (back = most recently used).
     cache: Vec<(u64, Arc<[u8]>)>,
-    /// Byte offset of line `i * LINE_CHECKPOINT_STRIDE`. `checkpoints[0] == 0`.
+    /// Byte offset of line `i * checkpoint_stride`. `checkpoints[0] == 0`.
     checkpoints: Vec<u64>,
+    /// Current line stride between consecutive entries in `checkpoints` (doubles on thinning).
+    checkpoint_stride: usize,
     /// Number of `\n` bytes seen within `0..scanned_bytes`.
     scanned_lines: usize,
     /// High-water mark of bytes scanned for newline checkpoints.
     scanned_bytes: u64,
+}
+
+impl PagedState {
+    fn record_line(&mut self, next_byte_offset: u64) {
+        self.scanned_lines += 1;
+        if self.scanned_lines % self.checkpoint_stride == 0 {
+            if self.checkpoints.len() >= MAX_CHECKPOINTS {
+                // Thin checkpoints in-place (keep even indices) and double stride so
+                // line-index memory stays strictly <= 512 KiB even on 10+ GiB files.
+                let mut write = 0usize;
+                for read in (0..self.checkpoints.len()).step_by(2) {
+                    self.checkpoints[write] = self.checkpoints[read];
+                    write += 1;
+                }
+                self.checkpoints.truncate(write);
+                self.checkpoint_stride = self.checkpoint_stride.saturating_mul(2);
+                if self.scanned_lines % self.checkpoint_stride != 0 {
+                    return;
+                }
+            }
+            self.checkpoints.push(next_byte_offset);
+        }
+    }
 }
 
 /// Read-only, disk-backed lazy paged file storage with a hard 4 MiB page cache.
@@ -65,6 +91,7 @@ impl PagedFile {
         let mut state = PagedState {
             cache: Vec::with_capacity(MAX_CACHED_PAGES),
             checkpoints: vec![0],
+            checkpoint_stride: INITIAL_CHECKPOINT_STRIDE,
             scanned_lines: 0,
             scanned_bytes: 0,
         };
@@ -84,10 +111,7 @@ impl PagedFile {
                 } else {
                     lf += 1;
                 }
-                state.scanned_lines += 1;
-                if state.scanned_lines % LINE_CHECKPOINT_STRIDE == 0 {
-                    state.checkpoints.push((i + 1) as u64);
-                }
+                state.record_line((i + 1) as u64);
             }
         }
         state.scanned_bytes = first_page.len() as u64;
@@ -225,10 +249,7 @@ impl PagedFile {
             let base = state.scanned_bytes;
             for (i, &b) in scratch[..filled].iter().enumerate() {
                 if b == b'\n' {
-                    state.scanned_lines += 1;
-                    if state.scanned_lines % LINE_CHECKPOINT_STRIDE == 0 {
-                        state.checkpoints.push(base + i as u64 + 1);
-                    }
+                    state.record_line(base + i as u64 + 1);
                 }
             }
             state.scanned_bytes += filled as u64;
@@ -236,16 +257,19 @@ impl PagedFile {
         }
     }
 
-    /// Reads at most `max_bytes` of `line` (stopping at `\n`) without scanning past
-    /// `max_bytes` on pathological single-line / binary files.
-    pub(crate) fn read_line_capped(&self, line: usize, max_bytes: usize) -> Option<Vec<u8>> {
+    /// Reads at most `max_bytes` of `line` (stopping at `\n`) and returns
+    /// `(line_bytes, ended_with_newline)`.
+    ///
+    /// Scans forward to `line` on demand (so far jumps like `read_lines(4_000_000, 40)`
+    /// succeed in constant RAM), while returning `ended_with_newline = false` if the line
+    /// hits `max_bytes` without a newline (so pathological 1 GiB single-line files never
+    /// scan past the first 64 KiB on open).
+    pub(crate) fn read_line_capped(&self, line: usize, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let start = if line == 0 {
             0
         } else {
-            // Cap forward scan to 256 KiB per viewport line lookup so a 1 GiB file
-            // without newlines opens and renders in < 2 ms instead of scanning 1 GiB.
-            self.scan_until_locked(&mut state, Some(line), None, Some(256 * 1024));
+            self.scan_until_locked(&mut state, Some(line), None, None);
             if line > state.scanned_lines {
                 return None;
             }
@@ -257,6 +281,7 @@ impl PagedFile {
         let end = start.saturating_add(max_bytes as u64).min(self.len);
         let mut out = Vec::with_capacity(((end - start) as usize).min(4096));
         let mut cursor = start;
+        let mut ended_with_newline = false;
         while cursor < end {
             let page_idx = cursor / PAGE_SIZE as u64;
             let in_page = (cursor % PAGE_SIZE as u64) as usize;
@@ -268,12 +293,13 @@ impl PagedFile {
             let slice = &page[in_page..in_page + avail];
             if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
                 out.extend_from_slice(&slice[..=nl]);
+                ended_with_newline = true;
                 break;
             }
             out.extend_from_slice(slice);
             cursor += avail as u64;
         }
-        Some(out)
+        Some((out, ended_with_newline))
     }
 
     /// Returns the number of known lines (plus 1 sentinel line if unscanned bytes remain
@@ -295,8 +321,9 @@ impl PagedFile {
         if line > state.scanned_lines {
             return self.len;
         }
-        let cp_idx = (line / LINE_CHECKPOINT_STRIDE).min(state.checkpoints.len() - 1);
-        let mut cur_line = cp_idx * LINE_CHECKPOINT_STRIDE;
+        let stride = state.checkpoint_stride;
+        let cp_idx = (line / stride).min(state.checkpoints.len() - 1);
+        let mut cur_line = cp_idx * stride;
         let mut cursor = state.checkpoints[cp_idx];
         while cur_line < line && cursor < self.len {
             let page_idx = cursor / PAGE_SIZE as u64;
@@ -332,11 +359,12 @@ impl PagedFile {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.scan_until_locked(&mut state, None, Some(target), None);
 
+        let stride = state.checkpoint_stride;
         let cp_idx = match state.checkpoints.binary_search(&target) {
-            Ok(i) => return (i * LINE_CHECKPOINT_STRIDE, 0),
+            Ok(i) => return (i * stride, 0),
             Err(i) => i.saturating_sub(1),
         };
-        let mut cur_line = cp_idx * LINE_CHECKPOINT_STRIDE;
+        let mut cur_line = cp_idx * stride;
         let mut line_start = state.checkpoints[cp_idx];
         let mut cursor = line_start;
         while cursor < target {

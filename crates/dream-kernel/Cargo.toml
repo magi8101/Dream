@@ -12,8 +12,8 @@ workspace = ["core", "dep:dream-platform"]
 extensibility = ["core"]
 
 [dependencies]
-dream-buffer = { version = "0.2.4", path = "../dream-buffer" }
-dream-platform = { version = "0.2.4", path = "../dream-platform", optional = true }
+dream-buffer = { version = "0.2.5", path = "../dream-buffer" }
+dream-platform = { version = "0.2.5", path = "../dream-platform", optional = true }
 serde.workspace = true
 
 [dev-dependencies]

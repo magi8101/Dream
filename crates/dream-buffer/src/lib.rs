@@ -192,7 +192,11 @@ impl EditBuffer {
     }
 
     /// Maximum file size loaded into heap memory by [`Self::load_path`] (256 MiB).
+    /// Larger regular files automatically use the disk-backed lazy paged tier (4 MiB LRU).
     pub const MAX_LOAD_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Maximum single byte-range slice read from a file-backed `>256 MiB` buffer (16 MiB).
+    pub const MAX_PAGED_SLICE_BYTES: usize = 16 * 1024 * 1024;
 
     /// Loads a regular file from disk and records its [`DiskFingerprint`].
     ///
@@ -348,9 +352,13 @@ impl EditBuffer {
     }
 
     /// Reads at most `max_bytes` of `line` (including its trailing newline if present)
-    /// for file-backed `>256 MiB` buffers without scanning or allocating multi-MiB lines.
+    /// for file-backed `>256 MiB` buffers, returning `(bytes, ended_with_newline)`.
     #[must_use]
-    pub fn read_file_backed_line_capped(&self, line: usize, max_bytes: usize) -> Option<Vec<u8>> {
+    pub fn read_file_backed_line_capped(
+        &self,
+        line: usize,
+        max_bytes: usize,
+    ) -> Option<(Vec<u8>, bool)> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pf) = &self.paged_file {
             return pf.read_line_capped(line, max_bytes);
@@ -358,6 +366,27 @@ impl EditBuffer {
         #[cfg(target_arch = "wasm32")]
         let _ = (line, max_bytes);
         None
+    }
+
+    /// Reopens a disk-backed `PagedFile` from `path` in O(1) time (dropping stale cached
+    /// pages and refreshing length/line endings while preserving monotonic `rev` and
+    /// keeping `Editability::LargeFileReadOnly` without loading >256 MiB into RAM).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reload_paged_file(&mut self, path: &Path) -> io::Result<()> {
+        let pf = Arc::new(paged_file::PagedFile::open(path)?);
+        self.line_ending = pf.line_ending();
+        self.paged_file = Some(pf);
+        self.rope = ByteRope::new();
+        self.charset = CharsetId::RawBinary;
+        self.editability = Editability::LargeFileReadOnly;
+        self.history = History::new();
+        self.marks = MarkStore::default();
+        self.disk_fingerprint = None;
+        self.pending_journal_edits.clear();
+        self.journal_needs_reset = true;
+        self.journal_force_snapshot = false;
+        self.rev = BufferRev(self.rev.0.saturating_add(1));
+        Ok(())
     }
 
     /// Reads an arbitrary byte range in O(log N + range.len()) or via the 4 MiB page cache.
@@ -1594,5 +1623,42 @@ mod tests {
         buf.allow_large_file_editing();
         assert_eq!(buf.editability(), Editability::LargeFileReadOnly);
         assert!(buf.save_to_path(&big).is_err());
+        assert!(recovery::write_snapshot(dir.path(), "big", Some(&big), &buf).is_err());
+
+        // Unix O_NOFOLLOW journal append guard + relative-path orphan preservation
+        #[cfg(unix)]
+        {
+            let rec_dir = dir.path().join("rec_sec");
+            let orig = dir.path().join("normal.txt");
+            let victim = dir.path().join("victim.txt");
+            std::fs::write(&orig, b"base\n").unwrap();
+            std::fs::write(&victim, b"UNTOUCHED").unwrap();
+            let mut b = EditBuffer::load_path(&orig).unwrap();
+            b.commit_transaction(
+                0..0,
+                b"A",
+                CaretSnapshot { anchor: 0, focus: 0 },
+                CaretSnapshot { anchor: 1, focus: 1 },
+            )
+            .unwrap();
+            let jpath =
+                recovery::flush_incremental_journal(&rec_dir, "sec-doc", Some(&orig), &mut b)
+                    .unwrap();
+            // Swap journal with symlink to victim -> next append MUST fail with O_NOFOLLOW
+            std::fs::remove_file(&jpath).unwrap();
+            std::os::unix::fs::symlink(&victim, &jpath).unwrap();
+            b.commit_transaction(
+                0..0,
+                b"B",
+                CaretSnapshot { anchor: 0, focus: 0 },
+                CaretSnapshot { anchor: 1, focus: 1 },
+            )
+            .unwrap();
+            assert!(
+                recovery::flush_incremental_journal(&rec_dir, "sec-doc", Some(&orig), &mut b)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+        }
     }
 }

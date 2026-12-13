@@ -302,13 +302,14 @@ impl Kernel {
     /// last loaded/saved (closing the polling window).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer(&mut self, id: BufferId) -> Result<(), KernelError> {
-        let (path, conflict, expected_fp, prev_meta) = {
+        let (path, conflict, expected_fp, prev_meta, opened_parent) = {
             let entry = self.get_buffer(id)?;
             (
                 entry.path.clone(),
                 entry.has_disk_conflict,
                 entry.buffer.disk_fingerprint(),
                 entry.last_disk_meta,
+                entry.opened_canonical_parent.clone(),
             )
         };
         if conflict {
@@ -316,17 +317,34 @@ impl Kernel {
         }
         let path = path.ok_or(KernelError::NoPathAssigned)?;
 
-        // Skip redundant full-file pre-save hashing when stat() (len, mtime) matches
-        // and either the file is large (> 2 MiB) or mtime is settled (>= 2s old).
+        // Kernel-level parent-directory TOCTOU guard: refuse save if the buffer's parent
+        // directory changed identity or became a symlink since the buffer was opened/saved.
+        if let Some(expected_parent) = opened_parent {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let parent_is_symlink = std::fs::symlink_metadata(parent)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let cur_canon = std::fs::canonicalize(parent).ok();
+            if parent_is_symlink || cur_canon.as_deref() != Some(expected_parent.as_path()) {
+                return Err(KernelError::Io(
+                    "refused save: parent directory changed or became a symlink".to_owned(),
+                ));
+            }
+        }
+
+        // Skip redundant full-file pre-save hashing ONLY when stat() (len, mtime, ctime)
+        // ALL match AND Unix `ctime` is present (unrestorable via `utimens`) AND mtime is
+        // settled (>= 2s old). On non-Unix (no ctime) or unsettled mtime, always stream-hash.
         let cur_meta = crate::read_disk_meta(&path);
         let stat_unchanged_and_safe =
-            if let (Some((cur_len, cur_mtime)), Some(prev)) = (cur_meta, prev_meta) {
-                if (cur_len, cur_mtime) == prev {
-                    let is_large = cur_len > 2 * 1024 * 1024;
-                    let is_settled = cur_mtime
+            if let (Some(cur), Some(prev)) = (cur_meta, prev_meta) {
+                if cur == prev && cur.ctime.is_some() {
+                    cur.mtime
                         .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-                        .is_some_and(|age| age >= std::time::Duration::from_secs(2));
-                    is_large || is_settled
+                        .is_some_and(|age| age >= std::time::Duration::from_secs(2))
                 } else {
                     false
                 }
@@ -360,6 +378,7 @@ impl Kernel {
             let entry = self.get_buffer_mut(id)?;
             entry.buffer.save_to_path(&path)?;
             entry.last_disk_meta = crate::read_disk_meta(&path);
+            entry.opened_canonical_parent = crate::canonical_parent_of(&path);
             #[cfg(unix)]
             {
                 entry.file_id = crate::read_disk_file_id(&path);
@@ -453,6 +472,7 @@ impl Kernel {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     entry.last_disk_meta = crate::read_disk_meta(&path);
+                    entry.opened_canonical_parent = crate::canonical_parent_of(&path);
                 }
                 #[cfg(unix)]
                 {
@@ -465,6 +485,7 @@ impl Kernel {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     entry.last_disk_meta = None;
+                    entry.opened_canonical_parent = None;
                 }
                 #[cfg(unix)]
                 {
@@ -587,22 +608,50 @@ impl Kernel {
     /// zero disk reads and zero hashing while idle.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn check_disk_change(&mut self, id: BufferId) -> Result<ExternalChangeOutcome, KernelError> {
-        let (path, prev_meta) = {
+        let (path, prev_meta, is_file_backed) = {
             let entry = self.get_buffer(id)?;
             let path = entry.path.clone().ok_or(KernelError::NoPathAssigned)?;
-            (path, entry.last_disk_meta)
+            (path, entry.last_disk_meta, entry.buffer.is_file_backed())
         };
         let cur_meta = crate::read_disk_meta(&path);
-        if let (Some((cur_len, cur_mtime)), Some(prev)) = (cur_meta, prev_meta) {
-            if (cur_len, cur_mtime) == prev {
-                // Racy-mtime guard (Windows 15.6ms timer tick / FAT 2s tick):
-                // Only skip reading on matching (len, mtime) if the file is large (> 2 MiB)
-                // or its mtime is settled (>= 2s old), preventing same-length same-tick misses.
-                let is_large = cur_len > 2 * 1024 * 1024;
-                let is_settled = cur_mtime
+
+        // Disk-backed `>256 MiB` paged buffers MUST NEVER call `std::fs::read` (which would
+        // bypass OOM protection and load hundreds of MiB into RAM). Instead, compare stat()
+        // `(len, mtime, ctime)` and reopen a fresh `PagedFile` in O(1) time (~1 ms, 4 MiB LRU)
+        // whenever the on-disk file changed, was replaced, or was truncated.
+        if is_file_backed {
+            if cur_meta.is_some() && cur_meta == prev_meta {
+                return Ok(ExternalChangeOutcome::Unchanged);
+            }
+            {
+                let entry = self.get_buffer_mut(id)?;
+                entry.buffer.reload_paged_file(&path)?;
+                entry.last_disk_meta = cur_meta;
+                #[cfg(unix)]
+                {
+                    entry.file_id = crate::read_disk_file_id(&path);
+                }
+                entry.has_disk_conflict = false;
+                entry.invalidate_snapshot_cache();
+            }
+            #[cfg(feature = "extensibility")]
+            {
+                self.decorations.clear_buffer(id);
+                self.events.push(crate::KernelEvent::DiskChanged {
+                    buffer_id: id,
+                    outcome: ExternalChangeOutcome::Reloaded,
+                });
+            }
+            return Ok(ExternalChangeOutcome::Reloaded);
+        }
+
+        if let (Some(cur), Some(prev)) = (cur_meta, prev_meta) {
+            if cur == prev && cur.ctime.is_some() {
+                let is_settled = cur
+                    .mtime
                     .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
                     .is_some_and(|age| age >= std::time::Duration::from_secs(2));
-                if is_large || is_settled {
+                if is_settled {
                     return Ok(ExternalChangeOutcome::Unchanged);
                 }
             }

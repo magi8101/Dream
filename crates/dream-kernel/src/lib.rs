@@ -212,18 +212,33 @@ pub(crate) struct BufferEntry {
     pub(crate) has_disk_conflict: bool,
     /// Cached `Arc<[u8]>` for O(1) repeated `snapshot_buffer` calls at the same revision.
     pub(crate) cached_snapshot: Option<(BufferRev, Arc<[u8]>)>,
-    /// Last observed `(len, mtime)` on disk so idle polling avoids re-reading unchanged files.
+    /// Last observed `(len, mtime, ctime)` on disk so idle polling and pre-save checks
+    /// avoid re-reading unchanged files while remaining immune to `utimens` mtime forgery.
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-    pub(crate) last_disk_meta: Option<(u64, Option<std::time::SystemTime>)>,
+    pub(crate) last_disk_meta: Option<DiskStatMeta>,
+    /// Canonical parent directory recorded when the buffer was opened/saved (TOCTOU guard).
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    pub(crate) opened_canonical_parent: Option<PathBuf>,
     /// Unix `(dev, ino)` file identity used to detect hardlink aliases across open buffers.
     #[cfg(all(unix, feature = "workspace"))]
     pub(crate) file_id: Option<(u64, u64)>,
+}
+
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskStatMeta {
+    pub(crate) len: u64,
+    pub(crate) mtime: Option<std::time::SystemTime>,
+    /// Unix inode change time `(ctime_sec, ctime_nsec)` — unrestorable via `utimens`.
+    pub(crate) ctime: Option<(i64, i64)>,
 }
 
 impl BufferEntry {
     fn new(name: String, path: Option<PathBuf>, buffer: EditBuffer) -> Self {
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
         let last_disk_meta = path.as_deref().and_then(read_disk_meta);
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        let opened_canonical_parent = path.as_deref().and_then(canonical_parent_of);
         #[cfg(all(unix, feature = "workspace"))]
         let file_id = path.as_deref().and_then(read_disk_file_id);
         Self {
@@ -234,6 +249,8 @@ impl BufferEntry {
             cached_snapshot: None,
             #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
             last_disk_meta,
+            #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+            opened_canonical_parent,
             #[cfg(all(unix, feature = "workspace"))]
             file_id,
         }
@@ -260,9 +277,29 @@ impl BufferEntry {
 }
 
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-pub(crate) fn read_disk_meta(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+pub(crate) fn read_disk_meta(path: &std::path::Path) -> Option<DiskStatMeta> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+    #[cfg(unix)]
+    let ctime = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.ctime(), meta.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let ctime = None;
+    Some(DiskStatMeta {
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+        ctime,
+    })
+}
+
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+pub(crate) fn canonical_parent_of(path: &std::path::Path) -> Option<PathBuf> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::canonicalize(parent).ok()
 }
 
 #[cfg(all(unix, feature = "workspace"))]
@@ -407,7 +444,7 @@ impl Kernel {
             const MAX_PAGED_LINE_BYTES: usize = 64 * 1024;
             let mut out = Vec::with_capacity(count.min(256));
             for line in start_line..start_line.saturating_add(count) {
-                let Some(mut raw) = entry
+                let Some((mut raw, ended_with_nl)) = entry
                     .buffer
                     .read_file_backed_line_capped(line, MAX_PAGED_LINE_BYTES)
                 else {
@@ -421,6 +458,9 @@ impl Kernel {
                 match String::from_utf8(raw) {
                     Ok(s) => out.push(LineText::Utf8(s)),
                     Err(e) => out.push(LineText::Raw(e.into_bytes())),
+                }
+                if !ended_with_nl {
+                    break;
                 }
             }
             return Ok(out);
@@ -452,6 +492,9 @@ impl Kernel {
     }
 
     /// Reads raw bytes in `range`, optionally checking `expected_rev`.
+    ///
+    /// Returns [`KernelError::InvalidRange`] if `range` is out of bounds or exceeds
+    /// [`EditBuffer::MAX_PAGED_SLICE_BYTES`] (16 MiB) on a file-backed `>256 MiB` buffer.
     pub fn read_bytes(
         &self,
         id: BufferId,
@@ -463,7 +506,16 @@ impl Kernel {
         if range.start > range.end || range.end > entry.buffer.len() {
             return Err(KernelError::InvalidRange);
         }
+        if entry.buffer.is_file_backed() && range.len() > EditBuffer::MAX_PAGED_SLICE_BYTES {
+            return Err(KernelError::InvalidRange);
+        }
         Ok(entry.buffer.slice_bytes(range))
+    }
+
+    /// Returns `true` if `id` is backed by a disk-paged `>256 MiB` file rather than
+    /// an in-memory `ByteRope`.
+    pub fn is_file_backed(&self, id: BufferId) -> Result<bool, KernelError> {
+        Ok(self.get_buffer(id)?.buffer.is_file_backed())
     }
 
     /// Explicitly upgrades a `LargeFileReadOnly` buffer into `EditableText`
