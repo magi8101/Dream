@@ -8,17 +8,17 @@ license.workspace = true
 [features]
 default = ["core", "workspace", "extensibility"]
 core = []
-workspace = ["core"]
+workspace = ["core", "dep:dream-platform"]
 extensibility = ["core"]
 
 [dependencies]
 dream-buffer = { version = "0.2.3", path = "../dream-buffer" }
-dream-platform = { version = "0.2.3", path = "../dream-platform" }
+dream-platform = { version = "0.2.3", path = "../dream-platform", optional = true }
 serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]
