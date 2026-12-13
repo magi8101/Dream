@@ -8,7 +8,7 @@
 
 **Dream** is an embeddable, pure-Rust (`#![forbid(unsafe_code)]`) editor core and microkernel that reimagines QEmacs's raw-byte editing model for modern cross-platform applications.
 
-> **Stability:** `v0.2.x` — Core crates (`dream-platform`, `dream-buffer`, `dream-kernel`), `dream-tui`, and `comp-lsp` are tested and released with signed cross-platform binaries. See [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/magi8101/Dream/releases).
+> **Stability:** `v0.3.x` — Core crates (`dream-platform`, `dream-buffer`, `dream-kernel`), `dream-tui` (with `--update` self-updater), and `comp-lsp` are tested and released with signed cross-platform binaries. See [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/magi8101/Dream/releases).
 
 ## Why In-Process?
 
@@ -78,7 +78,7 @@ Measured on Linux x86_64 (4 vCPU / 8 GB, PTY 120×40, warm page cache, median of
 
 - **NG1. Executable Node.js `.vsix` extension host in v1** — v1 supports pure-Rust declarative `.vsix` assets from local files / Open VSX (color themes, icon packs, snippets, TextMate grammars, language configs) with zero Node.js; an opt-in out-of-process Node/Bun `vscode.*` sidecar is explicitly deferred to post-v1.
 - **NG2. Embedded Chromium browser engine** — Preview uses Rune's native Markdown + Mermaid + math + structured HTML/XML renderer.
-- **NG3. Editable multi-GB files in v1** — Files up to 64 MiB stream-validate and open directly editable (`F5` opts into editing up to 256 MiB); files `>256 MiB` open instantaneously in a disk-backed read-only lazy paged tier (4 MiB LRU cache, streaming search, hex/text viewport, zero OOM).
+- **NG3. Unlimited dirty-RAM edits on multi-GB files in v1** — Files up to 64 MiB stream-validate and open directly editable; files `>64 MiB` (100 MiB – multi-GiB) open instantaneously in a QEmacs-style disk-backed Piece-Table tier (`4 MiB` LRU read cache, `512 KiB` line index) where `F5` unlocks OOM-safe editing capped at 256 MiB of dirty RAM with atomic streaming save and rebase.
 - **NG4. Built-in Debug Adapter Protocol (DAP) UI in v1** — Component slots are reserved for post-v1.
 
 ## Building & Testing

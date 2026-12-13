@@ -2,7 +2,7 @@
 
 All notable changes to **Dream** are documented in this file.
 
-## [0.2.6] - 2026-12-13
+## [0.3.0] - 2026-12-13
 
 ### Added & Performance
 - **Self-updater (`dream-tui --update`):** Downloads the newest OS/arch release binary from GitHub Releases over HTTPS/TLS 1.2+, verifies its SHA-256 digest against `SHA256SUMS.txt`, and atomically replaces the running executable (Windows `.old` rename dance; zero extra crates).
