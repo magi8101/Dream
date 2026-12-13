@@ -143,9 +143,9 @@ impl ByteRope {
     /// Streams bytes from `reader` directly into 4 KiB leaves without allocating
     /// a contiguous full-file `Vec<u8>`, returning the balanced rope and its
     /// streaming SHA-256 digest + total byte length.
-    pub fn from_reader(mut reader: impl std::io::Read) -> std::io::Result<(Self, u64, [u8; 32])> {
+    pub fn from_reader(mut reader: impl std::io::Read) -> std::io::Result<(Self, u64, [u8; 16])> {
         let mut leaves = Vec::new();
-        let mut hasher = crate::hash::Sha256::new();
+        let mut hasher = crate::hash::FastHash128::new();
         let mut total_len = 0u64;
 
         loop {

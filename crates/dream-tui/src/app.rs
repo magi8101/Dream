@@ -245,21 +245,11 @@ impl TuiApp {
                 "Binary / UTF-16 / invalid UTF-8 detected — opened in Hex view (F4 to toggle)"
                     .to_owned(),
             ),
-            Editability::LargeFileReadOnly => {
-                if self.kernel.is_file_backed(self.buffer_id).unwrap_or(false) {
-                    (
-                        ViewMode::Text,
-                        "Disk-paged file (>256 MiB) — read-only viewport (4 MiB LRU, OOM-safe)"
-                            .to_owned(),
-                    )
-                } else {
-                    (
-                        ViewMode::Text,
-                        "Large file (>64 MiB) — read-only viewport (press F5 to enable editing)"
-                            .to_owned(),
-                    )
-                }
-            }
+            Editability::LargeFileReadOnly => (
+                ViewMode::Text,
+                "Disk-paged file (>64 MiB) — read-only viewport (press F5 to edit with 4 MiB LRU)"
+                    .to_owned(),
+            ),
             _ => (
                 ViewMode::Text,
                 "F1 Help | Ctrl+B Explorer | F6 Focus | Ctrl+F Find | Ctrl+G Goto | Ctrl+S Save | Ctrl+Q Quit"
@@ -557,12 +547,11 @@ impl TuiApp {
                     match self.kernel.allow_large_file_editing(self.buffer_id) {
                         Ok(()) => {
                             self.status_message =
-                                "Large-file editing enabled (O(log N) rope + incremental journal)"
+                                "Disk-paged editing enabled (Piece-Table, 4 MiB LRU, OOM-safe)"
                                     .to_owned();
                         }
-                        Err(_) => {
-                            self.status_message =
-                                "File >256 MiB is disk-paged read-only (OOM protection)".to_owned();
+                        Err(e) => {
+                            self.status_message = format!("Cannot enable editing: {e}");
                         }
                     }
                 }

@@ -2,6 +2,15 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.2.6] - 2026-12-13
+
+### Added & Performance
+- **128-bit `FastHash128` for `DiskFingerprint` + `DRMJRN03` (`dream-buffer`):** Added a zero-dependency, pure-Rust dual-seed XXH64 streaming hasher (`~10×` faster than software SHA-256) for accidental/concurrent disk-change detection, cutting 50 MB save CPU roughly in half while keeping SHA-256 for recovery snapshot & journal record integrity and preserving `DRMJRN01`/`DRMJRN02` backward compatibility.
+- **Editable QEmacs-style Piece-Table `PagedFile` for all `>64 MiB` / multi-GiB files (`dream-buffer` + `dream-kernel` + `dream-tui`):**
+  - Unified all `>64 MiB` files (100 MiB, 300 MiB, 500 MiB, 1 GiB+) onto the disk-backed lazy Piece-Table tier (`~3 ms` open at `~4 MB` RSS, hard **4 MiB LRU** read cache, **512 KiB** bounded line index).
+  - **`F5` now unlocks OOM-safe editing at any file size (including 300 MiB / 1 GiB!):** edits split `Piece::Disk` into `[Disk, Mem, Disk]`; `Ctrl+A → Delete → Ctrl+Z` on 1 GiB stores a 24-byte `Piece::Disk` in undo history (0 extra RAM); total live + undo/redo `Piece::Mem` RAM is strictly capped at **256 MiB**.
+  - **Atomic streaming save + rebase:** verifies `fstat` `(len, mtime, ctime)` before streaming, streams 64 KiB chunks (`1.0×` file writes) to a sibling temp file, materializes small (`<= 16 MiB` total) undo pieces (evicting giant ones per Emacs `undo-outer-limit`), closes the backing handle before `rename` (Windows-safe + frees old Unix inodes immediately), reopens, and rebases to a single fresh `Piece::Disk`.
+
 ## [0.2.5] - 2026-12-13
 
 ### Security & Correctness

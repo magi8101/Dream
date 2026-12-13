@@ -523,13 +523,10 @@ impl Kernel {
         Ok(self.get_buffer(id)?.buffer.is_file_backed())
     }
 
-    /// Explicitly upgrades a `LargeFileReadOnly` buffer into `EditableText`
-    /// (backing an explicit user opt-in for editing files > 64 MiB).
+    /// Explicitly upgrades a `LargeFileReadOnly` buffer (including `>64 MiB` disk-backed
+    /// Piece-Table buffers) into `EditableText` with OOM-safe dirty-RAM caps.
     pub fn allow_large_file_editing(&mut self, id: BufferId) -> Result<(), KernelError> {
         let entry = self.get_buffer_mut(id)?;
-        if entry.buffer.is_file_backed() {
-            return Err(KernelError::NotEditableText);
-        }
         entry.buffer.allow_large_file_editing();
         Ok(())
     }

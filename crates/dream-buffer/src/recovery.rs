@@ -7,6 +7,22 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 8] = b"DRMRCV01";
 const MAGIC_JOURNAL_V1: &[u8; 8] = b"DRMJRN01";
 const MAGIC_JOURNAL_V2: &[u8; 8] = b"DRMJRN02";
+/// V3 journal: compact binary deltas + 128-bit `FastHash128` base fingerprint
+/// (accidental-change check; per-record payload checksums remain SHA-256).
+const MAGIC_JOURNAL_V3: &[u8; 8] = b"DRMJRN03";
+
+#[derive(Debug, Deserialize)]
+struct LegacySha256Fingerprint {
+    len: u64,
+    sha256: [u8; 32],
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyJournalHeader {
+    doc_id: String,
+    original_path: PathBuf,
+    base_fingerprint: LegacySha256Fingerprint,
+}
 
 /// Maximum single recovery snapshot file size scanned on startup (64 MiB).
 pub const MAX_RECOVERY_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
@@ -97,7 +113,7 @@ pub fn flush_incremental_journal(
         hasher.update(&header_bytes);
         let digest = hasher.finalize();
 
-        let chunks: [&[u8]; 4] = [MAGIC_JOURNAL_V2, &digest, &header_len_bytes, &header_bytes];
+        let chunks: [&[u8]; 4] = [MAGIC_JOURNAL_V3, &digest, &header_len_bytes, &header_bytes];
         dream_platform::atomic_write_chunks(&jrn_path, chunks).map_err(|e| match e {
             dream_platform::SaveError::Io(err) => err,
             other => io::Error::other(other.to_string()),
@@ -340,13 +356,32 @@ fn decode_binary_deltas(payload: &[u8]) -> Option<Vec<JournalDelta>> {
     Some(out)
 }
 
+fn legacy_sha256_path(path: &Path) -> io::Result<(u64, [u8; 32])> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut reader = io::BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = crate::hash::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hasher.finalize()))
+}
+
 fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<PendingRecovery> {
     if data.len() < 8 + 32 + 4 {
         return None;
     }
+    let is_v3 = &data[..8] == MAGIC_JOURNAL_V3;
     let is_v2 = &data[..8] == MAGIC_JOURNAL_V2;
     let is_v1 = &data[..8] == MAGIC_JOURNAL_V1;
-    if !is_v2 && !is_v1 {
+    if !is_v3 && !is_v2 && !is_v1 {
         return None;
     }
     let stored_hdr_hash = &data[8..40];
@@ -358,31 +393,53 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
     if crate::hash::sha256(&data[40..hdr_end]) != stored_hdr_hash {
         return None;
     }
-    let header: JournalHeader = serde_json::from_slice(&data[44..hdr_end]).ok()?;
-    let actual_name = journal_path.file_name().and_then(|n| n.to_str())?;
-    if actual_name != expected_journal_filename(&header.doc_id) {
-        return None;
-    }
-    // Verify base file on disk still exists and matches base_fingerprint; if the base file
-    // was deleted or externally modified, clean up the orphaned unreplayable journal —
-    // EXCEPT when `original_path` is relative (scanning from another cwd must never delete
-    // a valid journal whose base file simply lives in a different working directory).
-    let Ok(on_disk_fp) = DiskFingerprint::from_path(&header.original_path) else {
-        if header.original_path.is_absolute() {
-            let _ = clear_snapshot(&journal_path);
-        }
-        return None;
-    };
-    if on_disk_fp != header.base_fingerprint {
-        if header.original_path.is_absolute() {
-            let _ = clear_snapshot(&journal_path);
-        }
-        return None;
-    }
 
-    let mut buf = EditBuffer::load_path(&header.original_path).ok()?;
+    let (doc_id, original_path) = if is_v3 {
+        let header: JournalHeader = serde_json::from_slice(&data[44..hdr_end]).ok()?;
+        let actual_name = journal_path.file_name().and_then(|n| n.to_str())?;
+        if actual_name != expected_journal_filename(&header.doc_id) {
+            return None;
+        }
+        // Verify base file on disk matches 128-bit fast fingerprint; only delete orphans
+        // when `original_path` is absolute (never destroy relative journals from another cwd).
+        let Ok(on_disk_fp) = DiskFingerprint::from_path(&header.original_path) else {
+            if header.original_path.is_absolute() {
+                let _ = clear_snapshot(&journal_path);
+            }
+            return None;
+        };
+        if on_disk_fp != header.base_fingerprint {
+            if header.original_path.is_absolute() {
+                let _ = clear_snapshot(&journal_path);
+            }
+            return None;
+        }
+        (header.doc_id, header.original_path)
+    } else {
+        let header: LegacyJournalHeader = serde_json::from_slice(&data[44..hdr_end]).ok()?;
+        let actual_name = journal_path.file_name().and_then(|n| n.to_str())?;
+        if actual_name != expected_journal_filename(&header.doc_id) {
+            return None;
+        }
+        let Ok((len, sha)) = legacy_sha256_path(&header.original_path) else {
+            if header.original_path.is_absolute() {
+                let _ = clear_snapshot(&journal_path);
+            }
+            return None;
+        };
+        if len != header.base_fingerprint.len || sha != header.base_fingerprint.sha256 {
+            if header.original_path.is_absolute() {
+                let _ = clear_snapshot(&journal_path);
+            }
+            return None;
+        }
+        (header.doc_id, header.original_path)
+    };
+
+    let mut buf = EditBuffer::load_path(&original_path).ok()?;
     let mut pos = hdr_end;
     let mut applied_any = false;
+    let is_binary_deltas = is_v3 || is_v2;
     while pos + 36 <= data.len() {
         let rec_len = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
         let rec_digest = &data[pos + 4..pos + 36];
@@ -398,7 +455,7 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
         if crate::hash::sha256(payload) != rec_digest {
             break;
         }
-        let Some(deltas) = (if is_v2 {
+        let Some(deltas) = (if is_binary_deltas {
             decode_binary_deltas(payload)
         } else {
             serde_json::from_slice::<Vec<JournalDelta>>(payload).ok()
@@ -418,8 +475,8 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
         return None;
     }
     Some(PendingRecovery {
-        doc_id: header.doc_id,
-        original_path: Some(header.original_path),
+        doc_id,
+        original_path: Some(original_path),
         bytes: buf.raw_bytes(),
         snapshot_path: journal_path,
     })

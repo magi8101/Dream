@@ -617,34 +617,42 @@ impl Kernel {
         };
         let cur_meta = crate::read_disk_meta(&path);
 
-        // Disk-backed `>256 MiB` paged buffers MUST NEVER call `std::fs::read` (which would
+        // Disk-backed `>64 MiB` paged buffers MUST NEVER call `std::fs::read` (which would
         // bypass OOM protection and load hundreds of MiB into RAM). Instead, compare stat()
-        // `(len, mtime, ctime)` and reopen a fresh `PagedFile` in O(1) time (~1 ms, 4 MiB LRU)
-        // whenever the on-disk file changed, was replaced, or was truncated.
+        // `(len, mtime, ctime)`: if dirty, flag `ConflictFlagged` (preserving Piece-Table
+        // edits); if clean, reopen a fresh `PagedFile` in O(1) time (~1 ms, 4 MiB LRU).
         if is_file_backed {
             if cur_meta.is_some() && cur_meta == prev_meta {
                 return Ok(ExternalChangeOutcome::Unchanged);
             }
-            {
+            let outcome = {
                 let entry = self.get_buffer_mut(id)?;
-                entry.buffer.reload_paged_file(&path)?;
-                entry.last_disk_meta = cur_meta;
-                #[cfg(unix)]
-                {
-                    entry.file_id = crate::read_disk_file_id(&path);
+                if entry.buffer.is_dirty() {
+                    entry.has_disk_conflict = true;
+                    ExternalChangeOutcome::ConflictFlagged
+                } else {
+                    entry.buffer.reload_paged_file(&path)?;
+                    entry.last_disk_meta = cur_meta;
+                    #[cfg(unix)]
+                    {
+                        entry.file_id = crate::read_disk_file_id(&path);
+                    }
+                    entry.has_disk_conflict = false;
+                    entry.invalidate_snapshot_cache();
+                    ExternalChangeOutcome::Reloaded
                 }
-                entry.has_disk_conflict = false;
-                entry.invalidate_snapshot_cache();
-            }
+            };
             #[cfg(feature = "extensibility")]
             {
-                self.decorations.clear_buffer(id);
+                if outcome == ExternalChangeOutcome::Reloaded {
+                    self.decorations.clear_buffer(id);
+                }
                 self.events.push(crate::KernelEvent::DiskChanged {
                     buffer_id: id,
-                    outcome: ExternalChangeOutcome::Reloaded,
+                    outcome,
                 });
             }
-            return Ok(ExternalChangeOutcome::Reloaded);
+            return Ok(outcome);
         }
 
         if let (Some(cur), Some(prev)) = (cur_meta, prev_meta) {

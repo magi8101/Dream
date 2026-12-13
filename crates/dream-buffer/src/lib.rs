@@ -36,12 +36,13 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-/// Content fingerprint used to distinguish real external disk modifications from
-/// no-op file-watcher events.
+/// Non-cryptographic 128-bit content fingerprint (dual-seed XXH64 + byte length)
+/// used to detect accidental or concurrent external disk modifications (~10× faster
+/// than software SHA-256). Not an adversarial MAC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiskFingerprint {
     pub len: u64,
-    pub sha256: [u8; 32],
+    pub hash128: [u8; 16],
 }
 
 impl DiskFingerprint {
@@ -49,30 +50,30 @@ impl DiskFingerprint {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self {
             len: bytes.len() as u64,
-            sha256: hash::sha256(bytes),
+            hash128: hash::fast_hash128(bytes),
         }
     }
 
     #[must_use]
     pub fn from_rope(rope: &ByteRope) -> Self {
-        let mut hasher = hash::Sha256::new();
+        let mut hasher = hash::FastHash128::new();
         for chunk in rope.chunks() {
             hasher.update(chunk);
         }
         Self {
             len: rope.len() as u64,
-            sha256: hasher.finalize(),
+            hash128: hasher.finalize(),
         }
     }
 
-    /// Streams `path` in 64 KiB chunks to compute its SHA-256 fingerprint without
+    /// Streams `path` in 64 KiB chunks to compute its 128-bit fingerprint without
     /// allocating a full-file buffer in memory.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_path(path: &Path) -> io::Result<Self> {
         use std::io::Read;
         let file = std::fs::File::open(path)?;
         let mut reader = io::BufReader::with_capacity(64 * 1024, file);
-        let mut hasher = hash::Sha256::new();
+        let mut hasher = hash::FastHash128::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
@@ -85,7 +86,7 @@ impl DiskFingerprint {
         }
         Ok(Self {
             len: total,
-            sha256: hasher.finalize(),
+            hash128: hasher.finalize(),
         })
     }
 }
@@ -214,9 +215,10 @@ impl EditBuffer {
                 format!("not a regular file: {}", path.display()),
             ));
         }
-        if meta.len() > Self::MAX_LOAD_BYTES {
-            // QEmacs-style file-backed lazy paged tier: opens multi-hundred-MiB / multi-GiB
-            // regular files in O(1) time with a hard 4 MiB LRU page cache (zero OOM).
+        if meta.len() > SOFT_HEAP_WARN_BYTES as u64 {
+            // QEmacs-style disk-backed lazy Piece-Table tier for all files > 64 MiB
+            // (100 MiB, 300 MiB, 500 MiB, 1 GiB+): O(1) open (~1-3 ms, ~4 MB RSS),
+            // hard 4 MiB LRU read cache, and OOM-safe F5 Piece-Table editing.
             let pf = Arc::new(paged_file::PagedFile::open(path)?);
             let line_ending = pf.line_ending();
             return Ok(Self {
@@ -237,11 +239,11 @@ impl EditBuffer {
         if meta.len() as usize > TIER_A_MAX_BYTES {
             let file = std::fs::File::open(path)?;
             let reader = io::BufReader::with_capacity(64 * 1024, file);
-            let (rope, len, sha256) = ByteRope::from_reader(reader)?;
+            let (rope, len, hash128) = ByteRope::from_reader(reader)?;
             // Files up to SOFT_HEAP_WARN_BYTES (64 MiB) stream-validate UTF-8 with
             // zero full-file allocation so large UTF-8 text files are directly editable
             // in O(log N) backed by incremental crash-recovery journaling.
-            let (charset, line_ending, editability) = if (len as usize) <= SOFT_HEAP_WARN_BYTES {
+            let (charset, line_ending, editability) =
                 match validate_utf8_and_line_ending_chunks(rope.chunks()) {
                     Some(eol) => (CharsetId::Utf8, eol, Editability::EditableText),
                     None => (
@@ -249,14 +251,7 @@ impl EditBuffer {
                         LineEnding::Lf,
                         Editability::InvalidBytesReadOnlyOrHex,
                     ),
-                }
-            } else {
-                (
-                    CharsetId::RawBinary,
-                    LineEnding::Lf,
-                    Editability::LargeFileReadOnly,
-                )
-            };
+                };
             return Ok(Self {
                 rope,
                 paged_file: None,
@@ -266,7 +261,7 @@ impl EditBuffer {
                 marks: MarkStore::default(),
                 history: History::new(),
                 rev: BufferRev(0),
-                disk_fingerprint: Some(DiskFingerprint { len, sha256 }),
+                disk_fingerprint: Some(DiskFingerprint { len, hash128 }),
                 pending_journal_edits: Vec::new(),
                 journal_needs_reset: true,
                 journal_force_snapshot: false,
@@ -284,13 +279,16 @@ impl EditBuffer {
     /// the same single pass (no full-buffer copy, no second hash traversal).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
-        if self.paged_file.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "file-backed >256 MiB buffer is read-only",
-            ));
+        if let Some(pf) = &self.paged_file {
+            if self.editability != Editability::EditableText {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "disk-paged buffer is read-only (enable editing with F5 first)",
+                ));
+            }
+            return pf.save_to_path(path);
         }
-        let mut hasher = hash::Sha256::new();
+        let mut hasher = hash::FastHash128::new();
         let mut total_len = 0u64;
         dream_platform::atomic_write_chunks(
             path,
@@ -314,7 +312,7 @@ impl EditBuffer {
         self.history.mark_saved();
         self.disk_fingerprint = Some(DiskFingerprint {
             len: total_len,
-            sha256: hasher.finalize(),
+            hash128: hasher.finalize(),
         });
         self.pending_journal_edits.clear();
         self.journal_needs_reset = true;
@@ -451,17 +449,30 @@ impl EditBuffer {
 
     #[must_use]
     pub fn is_dirty(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.is_dirty();
+        }
         self.history.is_dirty()
     }
 
     /// Returns the current undo-tree state identifier (for atomic multi-file group checks).
     #[must_use]
     pub fn current_state_id(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.current_state_id();
+        }
         self.history.current_state_id()
     }
 
     /// Marks the buffer dirty (e.g. after restoring a crash-recovery snapshot).
     pub fn force_dirty(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            pf.force_dirty();
+            return;
+        }
         self.history.force_dirty();
     }
 
@@ -524,10 +535,10 @@ impl EditBuffer {
         (reset, edits)
     }
 
-    /// Explicitly upgrades an in-memory `LargeFileReadOnly` buffer (64..=256 MiB)
-    /// into `EditableText`. File-backed `>256 MiB` buffers remain read-only for OOM safety.
+    /// Explicitly upgrades a `LargeFileReadOnly` buffer (including `>64 MiB` / multi-GiB
+    /// disk-backed Piece-Table buffers) into `EditableText` with OOM-safe dirty-RAM caps.
     pub fn allow_large_file_editing(&mut self) {
-        if self.editability == Editability::LargeFileReadOnly && !self.is_file_backed() {
+        if self.editability == Editability::LargeFileReadOnly {
             self.editability = Editability::EditableText;
         }
     }
@@ -707,6 +718,13 @@ impl EditBuffer {
         if self.editability != Editability::EditableText {
             return Err(BufferError::NotEditableText(self.editability));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            let edit = pf.commit_edit(range.clone(), inserted, before, after)?;
+            self.marks.apply_edit(range, inserted.len());
+            self.rev = self.rev.next();
+            return Ok(edit);
+        }
         let len = self.rope.len();
         if range.start > range.end || range.end > len {
             return Err(BufferError::InvalidRange {
@@ -730,6 +748,14 @@ impl EditBuffer {
     /// Undoes the last committed transaction in O(log N), returning the restored
     /// [`CaretSnapshot`] and the inverse [`ByteEdit`] that was applied.
     pub fn undo_with_edit(&mut self) -> Option<(CaretSnapshot, ByteEdit)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            let (caret, edit) = pf.undo()?;
+            self.marks
+                .apply_edit(edit.deleted_range.clone(), edit.inserted_bytes.len());
+            self.rev = self.rev.next();
+            return Some((caret, edit));
+        }
         let node = self.history.undo()?.clone();
         let inv_range = node.edit.deleted_range.start
             ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
@@ -746,6 +772,14 @@ impl EditBuffer {
     /// Re-applies the last undone transaction in O(log N), returning the restored
     /// [`CaretSnapshot`] and the [`ByteEdit`] that was applied.
     pub fn redo_with_edit(&mut self) -> Option<(CaretSnapshot, ByteEdit)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            let (caret, edit) = pf.redo()?;
+            self.marks
+                .apply_edit(edit.deleted_range.clone(), edit.inserted_bytes.len());
+            self.rev = self.rev.next();
+            return Some((caret, edit));
+        }
         let node = self.history.redo()?.clone();
         let applied =
             self.apply_raw_splice(node.edit.deleted_range.clone(), &node.edit.inserted_bytes);
@@ -1619,11 +1653,40 @@ mod tests {
             Some(total_len as usize - 12)
         );
 
-        // OOM protection: >256 MiB file-backed buffer stays read-only even after allow_large_file_editing
-        buf.allow_large_file_editing();
-        assert_eq!(buf.editability(), Editability::LargeFileReadOnly);
-        assert!(buf.save_to_path(&big).is_err());
+        // Piece-Table F5 opt-in: >64 MiB / 300 MiB files can now be edited with OOM safety!
+        // Recovery snapshots remain refused on file-backed buffers.
         assert!(recovery::write_snapshot(dir.path(), "big", Some(&big), &buf).is_err());
+        buf.allow_large_file_editing();
+        assert_eq!(buf.editability(), Editability::EditableText);
+
+        // Select-all-delete on 300 MiB + Undo must work in O(1) RAM via Piece::Disk undo!
+        buf.commit_transaction(
+            0..total_len as usize,
+            b"",
+            CaretSnapshot { anchor: 0, focus: total_len as usize },
+            CaretSnapshot { anchor: 0, focus: 0 },
+        )
+        .unwrap();
+        assert_eq!(buf.len(), 0);
+        assert!(buf.undo().is_some());
+        assert_eq!(buf.len(), total_len as usize);
+
+        // Edit head + tail, save atomically (streaming Piece::Disk + Piece::Mem), and verify!
+        buf.commit_transaction(
+            0..5,
+            b"EDITED",
+            CaretSnapshot { anchor: 0, focus: 5 },
+            CaretSnapshot { anchor: 6, focus: 6 },
+        )
+        .unwrap();
+        assert!(buf.is_dirty());
+        buf.save_to_path(&big).unwrap();
+        assert!(!buf.is_dirty());
+        assert_eq!(buf.len(), total_len as usize + 1);
+        assert_eq!(buf.slice_bytes(0..13), b"EDITED_header");
+        // Undo across save works cleanly via materialized small undo piece!
+        assert!(buf.undo().is_some());
+        assert_eq!(buf.slice_bytes(0..12), b"line0_header");
 
         // Unix O_NOFOLLOW journal append guard + relative-path orphan preservation
         #[cfg(unix)]

@@ -324,10 +324,25 @@ fn test_v025_paged_disk_change_stays_paged_read_bytes_cap_and_kernel_parent_swap
         "external change on paged file must NOT promote it into RAM"
     );
     assert_eq!(k.read_bytes(id, None, 0..8).unwrap(), b"HEAD_V2\n");
+    // F5 opt-in now unlocks OOM-safe Piece-Table editing on 300 MiB while snapshot_buffer
+    // still refuses to flatten 300 MiB into RAM!
+    k.allow_large_file_editing(id).unwrap();
     assert!(matches!(
-        k.allow_large_file_editing(id),
+        k.snapshot_buffer(id),
         Err(KernelError::NotEditableText)
     ));
+    k.apply_edit(
+        id,
+        EditOp::ReplaceBytes {
+            range: 0..7,
+            bytes: b"HEAD_V3".to_vec(),
+        },
+    )
+    .unwrap();
+    assert_eq!(k.read_bytes(id, None, 0..8).unwrap(), b"HEAD_V3\n");
+    k.save_buffer(id).unwrap();
+    assert!(k.is_file_backed(id).unwrap());
+    assert!(!k.buffer_info(id).unwrap().is_dirty);
 
     // Kernel-level parent-directory symlink-swap TOCTOU guard (Unix)
     #[cfg(unix)]
