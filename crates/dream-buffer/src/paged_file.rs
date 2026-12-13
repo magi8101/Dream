@@ -518,7 +518,13 @@ impl PagedFile {
         Ok(ByteEdit {
             deleted_range: range,
             deleted_bytes: Vec::new(), // Avoid materializing multi-MiB deletes in event payloads
-            inserted_bytes: inserted.to_vec(),
+            // Cap event-payload copy to 4 KiB so multi-MiB paged inserts don't double RSS
+            // inside `KernelEvent::BufferEdited` alongside `Piece::Mem`.
+            inserted_bytes: if inserted.len() <= 4096 {
+                inserted.to_vec()
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -572,10 +578,26 @@ impl PagedFile {
         ))
     }
 
+    /// Refreshes `opened_stat` from the currently open backing handle (used after
+    /// `ConflictResolution::KeepInMemory` so metadata-only touches never trap edits).
+    pub(crate) fn refresh_opened_stat(&self) {
+        let guard = self.file.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = guard.as_ref()
+            && let Ok(stat) = fstat_file(f)
+            && stat.len == *self.disk_len.read().unwrap_or_else(|e| e.into_inner())
+        {
+            *self.opened_stat.write().unwrap_or_else(|e| e.into_inner()) = stat;
+        }
+    }
+
     /// Atomically streams `[Piece::Disk + Piece::Mem]` to a sibling temp file, verifies
     /// `fstat` pre-save integrity, closes the old backing handle (Windows-safe), renames
     /// over `target`, reopens, and rebases to a single fresh `Piece::Disk`.
-    pub(crate) fn save_to_path(&self, target: &Path) -> io::Result<()> {
+    ///
+    /// When `allow_metadata_change` is `true` (Save-As to a fresh path), only verifies
+    /// that the backing handle's byte length is intact so metadata-only touches (`touch`,
+    /// `chmod`, hardlink) never trap unsaved edits.
+    pub(crate) fn save_to_path(&self, target: &Path, allow_metadata_change: bool) -> io::Result<()> {
         // 1. Pre-save fstat integrity check on the open backing handle
         let expected_stat = *self.opened_stat.read().unwrap_or_else(|e| e.into_inner());
         {
@@ -584,7 +606,9 @@ impl PagedFile {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("backing file handle unavailable"))?;
             let cur_stat = fstat_file(f)?;
-            if cur_stat != expected_stat {
+            if cur_stat.len != expected_stat.len
+                || (!allow_metadata_change && cur_stat != expected_stat)
+            {
                 return Err(io::Error::other(
                     "backing file was modified or truncated externally before save",
                 ));

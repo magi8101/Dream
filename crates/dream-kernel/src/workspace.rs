@@ -378,7 +378,10 @@ impl Kernel {
 
         {
             let entry = self.get_buffer_mut(id)?;
-            entry.buffer.save_to_path(&path)?;
+            let is_save_as_new_path = entry.path.as_deref() != Some(path.as_path());
+            entry
+                .buffer
+                .save_to_path_with_opts(&path, is_save_as_new_path)?;
             entry.last_disk_meta = crate::read_disk_meta(&path);
             entry.opened_canonical_parent = crate::canonical_parent_of(&path);
             #[cfg(unix)]
@@ -537,13 +540,21 @@ impl Kernel {
     ) -> Result<(), KernelError> {
         match resolution {
             ConflictResolution::KeepInMemory => {
-                let path = self.get_buffer(id)?.path.clone();
-                let new_fp = path
-                    .as_deref()
-                    .and_then(|p| DiskFingerprint::from_path(p).ok());
+                let (path, is_file_backed) = {
+                    let entry = self.get_buffer(id)?;
+                    (entry.path.clone(), entry.buffer.is_file_backed())
+                };
+                let new_fp = if is_file_backed {
+                    None
+                } else {
+                    path.as_deref()
+                        .and_then(|p| DiskFingerprint::from_path(p).ok())
+                };
                 let new_meta = path.as_deref().and_then(crate::read_disk_meta);
                 let entry = self.get_buffer_mut(id)?;
-                if new_fp.is_some() {
+                if is_file_backed {
+                    entry.buffer.refresh_paged_stat();
+                } else if new_fp.is_some() {
                     entry.buffer.set_disk_fingerprint(new_fp);
                 }
                 if new_meta.is_some() {

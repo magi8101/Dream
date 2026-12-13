@@ -2,6 +2,17 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.3.1] - 2026-12-13
+
+### Security & Correctness
+- **Fixed metadata-touch save trap on `>64 MiB` Piece-Table files (`dream-buffer` + `dream-kernel`):** `resolve_conflict(KeepInMemory)` now refreshes the backing handle's `opened_stat` (so `touch`/`chmod`/hardlink no longer traps unsaved edits), and `save_buffer_as` to a fresh path allows metadata-only changes whenever the backing byte length is intact (external truncation still aborts safely).
+- **Hardened `--update` self-updater (`dream-tui`):**
+  - Removed `GH_TOKEN`/`GITHUB_TOKEN` completely (zero token/argv/redirect leak surface) and switched latest-version discovery to the public `releases/latest` HTTPS redirect (no API rate limit).
+  - Enforced strict SemVer `(major, minor, patch)` ordering to refuse downgrades.
+  - Added `--proto-redir =https`, `--max-filesize` caps (1 MiB manifest, 64 MiB binary), and `O_EXCL` (`create_new`) temp-file creation streaming `curl` stdout directly into the file descriptor (closing symlink-follow clobber).
+- **Fixed `~2×` dirty-cap RSS undercount (`dream-buffer`):** Capped `ByteEdit.inserted_bytes` event payload copies to 4 KiB on `PagedFile` edits so `KernelEvent::BufferEdited` never duplicates multi-MiB `Piece::Mem` allocations in RAM.
+- **Honest `>64 MiB` status text (`dream-tui`):** Updated the `--lsp` skip message (`>64 MiB disk-paged file (snapshot disabled)`) and `F5` banner (`no crash journal — Ctrl+S to save`).
+
 ## [0.3.0] - 2026-12-13
 
 ### Added & Performance

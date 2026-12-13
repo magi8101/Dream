@@ -279,6 +279,18 @@ impl EditBuffer {
     /// the same single pass (no full-buffer copy, no second hash traversal).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
+        self.save_to_path_with_opts(path, false)
+    }
+
+    /// Atomically saves the buffer to `path`. When `allow_metadata_change` is `true`
+    /// (Save-As to a new path), a disk-backed `PagedFile` allows metadata-only `touch`/
+    /// `chmod` changes as long as the backing file length is intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_path_with_opts(
+        &mut self,
+        path: &Path,
+        allow_metadata_change: bool,
+    ) -> io::Result<()> {
         if let Some(pf) = &self.paged_file {
             if self.editability != Editability::EditableText {
                 return Err(io::Error::new(
@@ -286,7 +298,7 @@ impl EditBuffer {
                     "disk-paged buffer is read-only (enable editing with F5 first)",
                 ));
             }
-            return pf.save_to_path(path);
+            return pf.save_to_path(path, allow_metadata_change);
         }
         let mut hasher = hash::FastHash128::new();
         let mut total_len = 0u64;
@@ -364,6 +376,15 @@ impl EditBuffer {
         #[cfg(target_arch = "wasm32")]
         let _ = (line, max_bytes);
         None
+    }
+
+    /// Refreshes the expected backing stat on a disk-backed `PagedFile` (called when
+    /// resolving a metadata-only external conflict with `KeepInMemory`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refresh_paged_stat(&self) {
+        if let Some(pf) = &self.paged_file {
+            pf.refresh_opened_stat();
+        }
     }
 
     /// Reopens a disk-backed `PagedFile` from `path` in O(1) time (dropping stale cached

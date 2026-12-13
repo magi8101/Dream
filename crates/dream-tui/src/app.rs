@@ -294,7 +294,7 @@ impl TuiApp {
     pub fn attach_lsp(&mut self, program: &str, args: &[String]) -> Result<(), String> {
         if self.kernel.is_file_backed(self.buffer_id).unwrap_or(false) {
             self.status_message =
-                "LSP skipped: >256 MiB disk-paged file is read-only".to_owned();
+                "LSP skipped: >64 MiB disk-paged file (snapshot disabled)".to_owned();
             return Ok(());
         }
         let ws = self.kernel.open_workspace(self.explorer.root.clone());
@@ -547,7 +547,7 @@ impl TuiApp {
                     match self.kernel.allow_large_file_editing(self.buffer_id) {
                         Ok(()) => {
                             self.status_message =
-                                "Disk-paged editing enabled (Piece-Table, 4 MiB LRU, OOM-safe)"
+                                "Disk-paged editing enabled (4 MiB LRU; no crash journal — Ctrl+S to save)"
                                     .to_owned();
                         }
                         Err(e) => {

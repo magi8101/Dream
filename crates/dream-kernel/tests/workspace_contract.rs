@@ -344,6 +344,30 @@ fn test_v025_paged_disk_change_stays_paged_read_bytes_cap_and_kernel_parent_swap
     assert!(k.is_file_backed(id).unwrap());
     assert!(!k.buffer_info(id).unwrap().is_dirty);
 
+    // Metadata-only touch/hardlink on a dirty paged file must NOT trap edits:
+    // KeepInMemory refreshes backing stat so Ctrl+S succeeds, and Save-As always works.
+    k.apply_edit(
+        id,
+        EditOp::ReplaceBytes {
+            range: 0..7,
+            bytes: b"HEAD_V4".to_vec(),
+        },
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let hl = dir.path().join("paged_hardlink.log");
+        std::fs::hard_link(&big, &hl).unwrap(); // bumps ctime without changing bytes
+        assert_eq!(
+            k.check_disk_change(id).unwrap(),
+            ExternalChangeOutcome::ConflictFlagged
+        );
+        k.resolve_conflict(id, ConflictResolution::KeepInMemory)
+            .unwrap();
+        k.save_buffer(id).unwrap();
+        assert_eq!(k.read_bytes(id, None, 0..8).unwrap(), b"HEAD_V4\n");
+    }
+
     // Kernel-level parent-directory symlink-swap TOCTOU guard (Unix)
     #[cfg(unix)]
     {

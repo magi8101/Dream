@@ -1,43 +1,58 @@
 //! Self-updater (`dream-tui --update`) that fetches the newest OS/arch release binary
-//! from GitHub Releases, verifies its SHA-256 against `SHA256SUMS.txt`, and atomically
-//! replaces the running executable (zero extra crates, `#![forbid(unsafe_code)]`, zero `cc`).
+//! from GitHub Releases over HTTPS/TLS 1.2+, verifies its SHA-256 against `SHA256SUMS.txt`,
+//! refuses version downgrades, uses zero auth tokens (resolving the public `releases/latest`
+//! redirect), and atomically replaces the running executable via an `O_EXCL` temp file.
 
 use dream_kernel::Sha256;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const REPO: &str = "magi8101/Dream";
+const MAX_SUMS_BYTES: &str = "1048576"; // 1 MiB cap for SHA256SUMS.txt
+const MAX_BINARY_BYTES: &str = "67108864"; // 64 MiB cap for downloaded binary
 
-/// Validates a GitHub release tag (strictly `v<major>.<minor>.<patch>`) to prevent
-/// URL / path injection from malformed API responses.
-pub fn is_valid_release_tag(tag: &str) -> bool {
-    let Some(rest) = tag.strip_prefix('v') else {
-        return false;
-    };
+/// Parses a strict `v<major>.<minor>.<patch>` release tag into `(major, minor, patch)`.
+pub fn parse_semver_tag(tag: &str) -> Option<(u64, u64, u64)> {
+    let rest = tag.strip_prefix('v')?;
     let mut parts = rest.split('.');
-    let Some(a) = parts.next() else { return false };
-    let Some(b) = parts.next() else { return false };
-    let Some(c) = parts.next() else { return false };
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
     if parts.next().is_some() {
-        return false;
+        return None;
     }
-    [a, b, c]
+    if ![a, b, c]
         .iter()
         .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|ch| ch.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((a.parse().ok()?, b.parse().ok()?, c.parse().ok()?))
 }
 
-/// Extracts `"tag_name"` from the GitHub Releases API JSON response and validates it.
-pub fn parse_latest_tag(json: &str) -> Option<String> {
-    let key = "\"tag_name\"";
-    let idx = json.find(key)?;
-    let after_key = &json[idx + key.len()..];
-    let colon = after_key.find(':')?;
-    let after_colon = after_key[colon + 1..].trim_start();
-    let rest = after_colon.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let tag = &rest[..end];
+/// Returns `true` if `tag` is a strict `v<major>.<minor>.<patch>` release tag.
+pub fn is_valid_release_tag(tag: &str) -> bool {
+    parse_semver_tag(tag).is_some()
+}
+
+/// Returns `true` if `candidate` is strictly newer than `current` (refusing downgrades
+/// and equal versions).
+pub fn is_newer_tag(current: &str, candidate: &str) -> bool {
+    match (parse_semver_tag(current), parse_semver_tag(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Extracts and validates the release tag from a GitHub `releases/latest` redirect URL
+/// (e.g. `https://github.com/magi8101/Dream/releases/tag/v0.3.1`).
+pub fn parse_tag_from_redirect_url(url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = url.find(marker)?;
+    let tail = url[idx + marker.len()..].trim();
+    let tag = tail.split(['?', '#', '/']).next()?;
     if is_valid_release_tag(tag) {
         Some(tag.to_owned())
     } else {
@@ -131,90 +146,148 @@ pub fn replace_executable_verified(
     Ok(())
 }
 
-fn auth_token() -> Option<String> {
-    std::env::var("GH_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()))
+fn resolve_latest_release_tag() -> Result<String, String> {
+    let url = format!("https://github.com/{REPO}/releases/latest");
+    let out = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--head",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "30",
+            "--write-out",
+            "%{url_effective}",
+            "--output",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "-H",
+            "User-Agent: dream-tui-updater",
+            &url,
+        ])
+        .output()
+        .map_err(|e| format!("failed to run curl (is curl installed?): {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("failed to check latest release: {}", stderr.trim()));
+    }
+    let effective_url = String::from_utf8_lossy(&out.stdout);
+    parse_tag_from_redirect_url(&effective_url).ok_or_else(|| {
+        format!(
+            "could not determine latest release tag from redirect URL: {}",
+            effective_url.trim()
+        )
+    })
 }
 
-fn curl_get_bytes(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--proto",
-        "=https",
-        "--tlsv1.2",
-        "--max-time",
-        "60",
-        "-H",
-        "User-Agent: dream-tui-updater",
-    ]);
-    if let Some(a) = accept {
-        cmd.args(["-H", &format!("Accept: {a}")]);
-    }
-    if let Some(tok) = auth_token() {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
-    }
-    cmd.arg(url);
-    let out = cmd
+fn curl_get_small_text(url: &str, max_bytes: &str) -> Result<String, String> {
+    let out = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "60",
+            "--max-filesize",
+            max_bytes,
+            "-H",
+            "User-Agent: dream-tui-updater",
+            url,
+        ])
         .output()
         .map_err(|e| format!("failed to run curl (is curl installed?): {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("download failed for {url}: {}", stderr.trim()));
     }
-    Ok(out.stdout)
+    if out.stdout.len() > 1024 * 1024 {
+        return Err("downloaded checksum manifest exceeded 1 MiB limit".to_owned());
+    }
+    String::from_utf8(out.stdout).map_err(|_| "invalid UTF-8 in downloaded manifest".to_owned())
 }
 
-fn curl_download_to(url: &str, dest: &Path) -> Result<(), String> {
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--proto",
-        "=https",
-        "--tlsv1.2",
-        "--max-time",
-        "120",
-        "-H",
-        "User-Agent: dream-tui-updater",
-    ]);
-    if let Some(tok) = auth_token() {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+/// Creates a unique `O_EXCL` (`create_new`) temp file in `parent` (never follows a
+/// pre-planted symlink) and streams `curl` stdout directly into it.
+fn curl_download_exclusive(url: &str, parent: &Path) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+
+    let mut chosen: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0..16u32 {
+        let candidate = parent.join(format!(".dream-tui-update-{pid}-{nanos}-{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                chosen = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temp file in {}: {e}", parent.display())),
+        }
     }
-    cmd.arg("--output").arg(dest).arg(url);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run curl (is curl installed?): {e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(dest);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("download failed for {url}: {}", stderr.trim()));
+    let (tmp_path, tmp_file) =
+        chosen.ok_or_else(|| "could not allocate unique temp file for update".to_owned())?;
+
+    let status = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            MAX_BINARY_BYTES,
+            "-H",
+            "User-Agent: dream-tui-updater",
+            url,
+        ])
+        .stdout(Stdio::from(tmp_file))
+        .status()
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("failed to run curl (is curl installed?): {e}")
+        })?;
+
+    if !status.success() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("download failed for {url} (exit {status})"));
     }
-    Ok(())
+    Ok(tmp_path)
 }
 
-/// Executes `dream-tui --update`: checks GitHub Releases for a newer version, verifies
-/// `SHA256SUMS.txt`, and atomically replaces the current executable.
+/// Executes `dream-tui --update`: resolves the public GitHub `releases/latest` redirect
+/// (zero auth tokens), refuses downgrades, verifies `SHA256SUMS.txt`, and atomically
+/// replaces the current executable.
 pub fn run_self_update() -> Result<(), String> {
     let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let api_url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     eprintln!("Checking for updates (current: {current_tag})...");
 
-    let api_bytes = curl_get_bytes(&api_url, Some("application/vnd.github+json"))?;
-    let api_json = String::from_utf8(api_bytes)
-        .map_err(|_| "invalid UTF-8 from GitHub Releases API".to_owned())?;
-    let latest_tag = parse_latest_tag(&api_json)
-        .ok_or_else(|| "could not parse latest release tag from GitHub API".to_owned())?;
-
-    if latest_tag == current_tag {
-        println!("dream-tui is already up to date ({current_tag}).");
+    let latest_tag = resolve_latest_release_tag()?;
+    if !is_newer_tag(&current_tag, &latest_tag) {
+        println!("dream-tui is already up to date ({current_tag}; latest: {latest_tag}).");
         return Ok(());
     }
 
@@ -228,9 +301,7 @@ pub fn run_self_update() -> Result<(), String> {
         })?;
 
     let sums_url = format!("https://github.com/{REPO}/releases/download/{latest_tag}/SHA256SUMS.txt");
-    let sums_bytes = curl_get_bytes(&sums_url, None)?;
-    let sums_txt = String::from_utf8(sums_bytes)
-        .map_err(|_| "invalid UTF-8 in SHA256SUMS.txt".to_owned())?;
+    let sums_txt = curl_get_small_text(&sums_url, MAX_SUMS_BYTES)?;
     let expected_sha = parse_sha256sum_for_asset(&sums_txt, &asset)
         .ok_or_else(|| format!("SHA256SUMS.txt does not contain checksum for {asset}"))?;
 
@@ -240,11 +311,10 @@ pub fn run_self_update() -> Result<(), String> {
     let parent = exe_path
         .parent()
         .ok_or_else(|| "current executable has no parent directory".to_owned())?;
-    let tmp_path: PathBuf = parent.join(format!(".dream-tui-update-{}", std::process::id()));
 
     let bin_url = format!("https://github.com/{REPO}/releases/download/{latest_tag}/{asset}");
     eprintln!("Downloading {asset}...");
-    curl_download_to(&bin_url, &tmp_path)?;
+    let tmp_path = curl_download_exclusive(&bin_url, parent)?;
 
     replace_executable_verified(&exe_path, &tmp_path, expected_sha)?;
     println!(
@@ -259,39 +329,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_update_tag_asset_and_checksum_verification() {
+    fn test_update_tag_semver_downgrade_asset_and_checksum_verification() {
         assert_eq!(
-            parse_latest_tag(r#"{"id":1,"tag_name":"v0.2.6","draft":false}"#),
-            Some("v0.2.6".to_owned())
+            parse_tag_from_redirect_url("https://github.com/magi8101/Dream/releases/tag/v0.3.1"),
+            Some("v0.3.1".to_owned())
         );
         // Reject path-traversal or malformed tags
-        assert_eq!(parse_latest_tag(r#"{"tag_name":"../evil"}"#), None);
-        assert_eq!(parse_latest_tag(r#"{"tag_name":"v0.2.6/bad"}"#), None);
+        assert_eq!(
+            parse_tag_from_redirect_url("https://github.com/magi8101/Dream/releases/tag/../evil"),
+            None
+        );
+        assert_eq!(parse_semver_tag("v0.3.1/bad"), None);
+
+        // Strict SemVer comparison refuses downgrades and equal versions
+        assert!(is_newer_tag("v0.3.0", "v0.3.1"));
+        assert!(is_newer_tag("v0.3.1", "v0.10.0"));
+        assert!(!is_newer_tag("v0.3.0", "v0.3.0"));
+        assert!(!is_newer_tag("v0.3.0", "v0.2.4"));
+        assert!(!is_newer_tag("v1.0.0", "v0.9.9"));
 
         assert_eq!(
-            asset_name_for_target("v0.2.6", "linux", "x86_64").as_deref(),
-            Some("dream-tui-v0.2.6-x86_64-linux")
+            asset_name_for_target("v0.3.1", "linux", "x86_64").as_deref(),
+            Some("dream-tui-v0.3.1-x86_64-linux")
         );
         assert_eq!(
-            asset_name_for_target("v0.2.6", "macos", "aarch64").as_deref(),
-            Some("dream-tui-v0.2.6-aarch64-macos")
+            asset_name_for_target("v0.3.1", "macos", "aarch64").as_deref(),
+            Some("dream-tui-v0.3.1-aarch64-macos")
         );
         assert_eq!(
-            asset_name_for_target("v0.2.6", "windows", "x86_64").as_deref(),
-            Some("dream-tui-v0.2.6-x86_64-windows.exe")
+            asset_name_for_target("v0.3.1", "windows", "x86_64").as_deref(),
+            Some("dream-tui-v0.3.1-x86_64-windows.exe")
         );
 
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("dream-tui");
         let tmp = dir.path().join(".dream-tui-tmp");
         fs::write(&exe, b"old-binary").unwrap();
-        fs::write(&tmp, b"new-binary-v0.2.6").unwrap();
+        fs::write(&tmp, b"new-binary-v0.3.1").unwrap();
 
         let good_sha = sha256_file(&tmp).unwrap();
         let hex: String = good_sha.iter().map(|b| format!("{b:02x}")).collect();
-        let sums = format!("{hex}  dream-tui-v0.2.6-x86_64-linux\n");
+        let sums = format!("{hex}  dream-tui-v0.3.1-x86_64-linux\n");
         assert_eq!(
-            parse_sha256sum_for_asset(&sums, "dream-tui-v0.2.6-x86_64-linux"),
+            parse_sha256sum_for_asset(&sums, "dream-tui-v0.3.1-x86_64-linux"),
             Some(good_sha)
         );
 
@@ -303,8 +383,8 @@ mod tests {
         assert!(!tmp.exists());
 
         // Valid checksum atomically replaces binary
-        fs::write(&tmp, b"new-binary-v0.2.6").unwrap();
+        fs::write(&tmp, b"new-binary-v0.3.1").unwrap();
         replace_executable_verified(&exe, &tmp, good_sha).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"new-binary-v0.2.6");
+        assert_eq!(fs::read(&exe).unwrap(), b"new-binary-v0.3.1");
     }
 }
