@@ -132,6 +132,11 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 " SAVE AS: {}_ (Enter to save, Esc to cancel) ",
                 sanitize_for_terminal(input)
             ),
+            PromptState::UpdateAvailable { latest_tag } => format!(
+                " UPDATE AVAILABLE ({}): [U]pdate now | [I]gnore {} | [D]isable checks | [Esc] later ",
+                sanitize_for_terminal(latest_tag),
+                sanitize_for_terminal(latest_tag)
+            ),
             PromptState::None => String::new(),
         };
         let banner = Paragraph::new(banner_text).style(

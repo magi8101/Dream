@@ -45,6 +45,7 @@ pub enum PromptState {
     Find { input: String },
     GotoLine { input: String },
     SaveAs { input: String },
+    UpdateAvailable { latest_tag: String },
 }
 
 /// Pure, terminal-independent TUI application state driven strictly through `dream-kernel`.
@@ -74,6 +75,8 @@ pub struct TuiApp {
     pub lsp_component_id: ComponentId,
     lsp_client: Option<(LspClient, Option<String>)>,
     last_lsp_rev: Option<(BufferId, dream_kernel::BufferRev)>,
+    pub update_prefs_path: PathBuf,
+    pub update_requested: bool,
     pub viewport_height: usize,
 }
 
@@ -128,6 +131,10 @@ impl TuiApp {
         };
 
         let buffer_id = kernel.open_buffer(source)?;
+        let update_prefs_path = recovery_dir
+            .parent()
+            .unwrap_or(&recovery_dir)
+            .join("update-prefs");
         let mut app = Self {
             kernel,
             buffer_id,
@@ -158,6 +165,8 @@ impl TuiApp {
             lsp_component_id,
             lsp_client: None,
             last_lsp_rev: None,
+            update_prefs_path,
+            update_requested: false,
             viewport_height: 20,
         };
 
@@ -1207,6 +1216,59 @@ impl TuiApp {
                 }
                 Some(false)
             }
+            PromptState::UpdateAvailable { latest_tag } => {
+                if plain {
+                    match key.code {
+                        KeyCode::Char('u' | 'U') => {
+                            let dirty = self.buffer_info().map(|i| i.is_dirty).unwrap_or(false);
+                            self.prompt = PromptState::None;
+                            if dirty {
+                                self.status_message =
+                                    "Save edits first (Ctrl+S), then run `dream-tui --update`"
+                                        .to_owned();
+                                return Some(false);
+                            }
+                            self.update_requested = true;
+                            return Some(true);
+                        }
+                        KeyCode::Char('i' | 'I') => {
+                            let mut prefs =
+                                crate::update::load_update_prefs(&self.update_prefs_path);
+                            prefs.ignored_tag = Some(latest_tag.clone());
+                            let _ =
+                                crate::update::save_update_prefs(&self.update_prefs_path, &prefs);
+                            self.prompt = PromptState::None;
+                            self.status_message =
+                                format!("Ignored {latest_tag} — won't prompt again for this release");
+                        }
+                        KeyCode::Char('d' | 'D') => {
+                            let mut prefs =
+                                crate::update::load_update_prefs(&self.update_prefs_path);
+                            prefs.disabled = true;
+                            let _ =
+                                crate::update::save_update_prefs(&self.update_prefs_path, &prefs);
+                            self.prompt = PromptState::None;
+                            self.status_message =
+                                "Update checks disabled (re-enable with --enable-update-check)"
+                                    .to_owned();
+                        }
+                        KeyCode::Esc => {
+                            self.prompt = PromptState::None;
+                            self.status_message = "Update dismissed for this session".to_owned();
+                        }
+                        _ => {}
+                    }
+                }
+                Some(false)
+            }
+        }
+    }
+
+    /// Surfaces a non-intrusive update banner when a newer release is discovered in the
+    /// background (does not interrupt active prompts like recovery or disk conflict).
+    pub fn notify_update_available(&mut self, latest_tag: String) {
+        if matches!(self.prompt, PromptState::None) {
+            self.prompt = PromptState::UpdateAvailable { latest_tag };
         }
     }
 

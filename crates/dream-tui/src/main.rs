@@ -25,10 +25,13 @@ ARGS:
     [PATH]              File to open, directory to explore, or omit for scratch buffer
 
 OPTIONS:
-    -h, --help          Print help and keybindings
-    -V, --version       Print version and dream-kernel ABI version
-        --update        Download and install the latest GitHub Release for this OS/arch
-        --hex           Start in Hex view mode
+    -h, --help                 Print help and keybindings
+    -V, --version              Print version and dream-kernel ABI version
+        --update               Download and install the latest GitHub Release for this OS/arch
+        --no-update-check      Skip background update check for this launch
+        --disable-update-check Permanently disable background update checks
+        --enable-update-check  Re-enable background update checks (clears ignored release)
+        --hex                  Start in Hex view mode
         --no-explorer   Start with the Folder Explorer sidebar hidden
         --lsp <CMD>     Attach a language server (trusts opened workspace)
         --lsp-arg <ARG> Pass an argument to --lsp (repeatable, no shell expansion)
@@ -103,6 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut lsp_args: Vec<String> = Vec::new();
     let mut start_hex = false;
     let mut hide_explorer = false;
+    let mut no_update_check = false;
     let mut after_double_dash = false;
 
     let mut args = std::env::args_os().skip(1);
@@ -132,6 +136,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("dream-tui: update failed: {e}");
                         std::process::exit(1);
                     }
+                    return Ok(());
+                }
+                "--no-update-check" => {
+                    no_update_check = true;
+                    continue;
+                }
+                "--disable-update-check" => {
+                    let rec_dir = default_recovery_dir();
+                    let prefs_path = rec_dir.parent().unwrap_or(&rec_dir).join("update-prefs");
+                    let mut prefs = dream_tui::update::load_update_prefs(&prefs_path);
+                    prefs.disabled = true;
+                    if let Err(e) = dream_tui::update::save_update_prefs(&prefs_path, &prefs) {
+                        eprintln!("dream-tui: failed to save update preferences: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("Background update checks disabled.");
+                    return Ok(());
+                }
+                "--enable-update-check" => {
+                    let rec_dir = default_recovery_dir();
+                    let prefs_path = rec_dir.parent().unwrap_or(&rec_dir).join("update-prefs");
+                    let prefs = dream_tui::update::UpdatePrefs {
+                        disabled: false,
+                        ignored_tag: None,
+                    };
+                    if let Err(e) = dream_tui::update::save_update_prefs(&prefs_path, &prefs) {
+                        eprintln!("dream-tui: failed to save update preferences: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("Background update checks enabled.");
                     return Ok(());
                 }
                 "--hex" => {
@@ -209,19 +243,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = signal_hook::flag::register(SIGQUIT, Arc::clone(&term_flag));
     }
 
+    let update_rx = if no_update_check {
+        None
+    } else {
+        dream_tui::update::spawn_background_update_check(app.update_prefs_path.clone())
+    };
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_res = run_loop(&mut terminal, &mut app, &term_flag);
+    let run_res = run_loop(&mut terminal, &mut app, &term_flag, update_rx.as_ref());
 
     app.flush_recovery_if_needed();
     restore_terminal();
     let _ = terminal.show_cursor();
 
     run_res?;
+    if app.update_requested
+        && let Err(e) = dream_tui::update::run_self_update()
+    {
+        eprintln!("dream-tui: update failed: {e}");
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -270,6 +316,7 @@ fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
     term_flag: &AtomicBool,
+    update_rx: Option<&std::sync::mpsc::Receiver<String>>,
 ) -> io::Result<()> {
     let mut last_disk_check = Instant::now();
     let mut needs_redraw = true;
@@ -401,6 +448,12 @@ fn run_loop(
 
         // Pump background worker messages (e.g. comp-lsp diagnostics/semantic tokens)
         if app.kernel.pump_inbox() > 0 {
+            needs_redraw = true;
+        }
+        if let Some(rx) = update_rx
+            && let Ok(latest_tag) = rx.try_recv()
+        {
+            app.notify_update_available(latest_tag);
             needs_redraw = true;
         }
 

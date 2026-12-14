@@ -677,3 +677,62 @@ fn test_tui_v024_lsp_args_and_live_did_change_on_edit() {
         "expected edited text in didChange payload"
     );
 }
+
+#[test]
+fn test_tui_v031_background_update_prompt_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+
+    let mut app = TuiApp::open(Some(file), rec_dir).unwrap();
+    let prefs_path = dir.path().join("update-prefs");
+    app.update_prefs_path = prefs_path.clone();
+
+    // 1. Ignore this release -> persists ignored_tag and dismisses prompt
+    app.notify_update_available("v0.3.2".to_owned());
+    assert!(matches!(
+        app.prompt,
+        dream_tui::PromptState::UpdateAvailable { ref latest_tag } if latest_tag == "v0.3.2"
+    ));
+    let quit = app.handle_key(key(KeyCode::Char('i')));
+    assert!(!quit);
+    assert!(matches!(app.prompt, dream_tui::PromptState::None));
+    let prefs = dream_tui::update::load_update_prefs(&prefs_path);
+    assert_eq!(prefs.ignored_tag.as_deref(), Some("v0.3.2"));
+    assert!(!prefs.disabled);
+    assert!(!dream_tui::update::should_notify_update(
+        "v0.3.1", "v0.3.2", &prefs
+    ));
+    assert!(dream_tui::update::should_notify_update(
+        "v0.3.1", "v0.3.3", &prefs
+    ));
+
+    // 2. Disable future checks -> persists disabled=true and dismisses prompt
+    app.notify_update_available("v0.3.3".to_owned());
+    let quit = app.handle_key(key(KeyCode::Char('d')));
+    assert!(!quit);
+    assert!(matches!(app.prompt, dream_tui::PromptState::None));
+    let prefs = dream_tui::update::load_update_prefs(&prefs_path);
+    assert!(prefs.disabled);
+    assert!(!dream_tui::update::should_notify_update(
+        "v0.3.1", "v0.3.4", &prefs
+    ));
+
+    // 3. [U]pdate refused while buffer is dirty, accepted once clean
+    app.handle_key(key(KeyCode::Char('!')));
+    assert!(app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+    app.notify_update_available("v0.3.4".to_owned());
+    let quit = app.handle_key(key(KeyCode::Char('u')));
+    assert!(!quit, "must refuse to quit for update when buffer is dirty");
+    assert!(!app.update_requested);
+    assert!(app.status_message.contains("Save edits first"));
+
+    // Undo to return to clean state, then accept update
+    app.handle_key(ctrl('z'));
+    assert!(!app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+    app.notify_update_available("v0.3.4".to_owned());
+    let quit = app.handle_key(key(KeyCode::Char('u')));
+    assert!(quit, "clean buffer [U] must exit TUI to run updater");
+    assert!(app.update_requested);
+}

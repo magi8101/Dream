@@ -5,9 +5,103 @@
 
 use dream_kernel::Sha256;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+
+/// Persistent user preferences for non-blocking background update checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdatePrefs {
+    /// When `true`, background update checks are completely disabled.
+    pub disabled: bool,
+    /// Release tag the user chose to ignore (never asks again until a newer tag ships).
+    pub ignored_tag: Option<String>,
+}
+
+/// Loads `UpdatePrefs` from `path` (returns defaults if missing or unreadable).
+pub fn load_update_prefs(path: &Path) -> UpdatePrefs {
+    let Ok(text) = fs::read_to_string(path) else {
+        return UpdatePrefs::default();
+    };
+    let mut prefs = UpdatePrefs::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "disabled" => prefs.disabled = v.trim() == "true",
+            "ignored_tag" => {
+                let tag = v.trim();
+                if is_valid_release_tag(tag) {
+                    prefs.ignored_tag = Some(tag.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    prefs
+}
+
+/// Persists `UpdatePrefs` to `path` (owner-only `0600` on Unix).
+pub fn save_update_prefs(path: &Path, prefs: &UpdatePrefs) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut body = format!("disabled={}\n", prefs.disabled);
+    if let Some(ref tag) = prefs.ignored_tag
+        && is_valid_release_tag(tag)
+    {
+        body.push_str(&format!("ignored_tag={tag}\n"));
+    }
+    let mut f = fs::File::create(path)?;
+    f.write_all(body.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `latest_tag` is strictly newer than `current_tag`, background
+/// checks are not disabled, and the user has not ignored `latest_tag`.
+pub fn should_notify_update(current_tag: &str, latest_tag: &str, prefs: &UpdatePrefs) -> bool {
+    if prefs.disabled || !is_newer_tag(current_tag, latest_tag) {
+        return false;
+    }
+    prefs.ignored_tag.as_deref() != Some(latest_tag)
+}
+
+/// Spawns a single non-blocking background update check (5 s timeout, zero tokens)
+/// unless disabled by `DREAM_NO_UPDATE_CHECK` or `UpdatePrefs::disabled`.
+///
+/// Returns a receiver that delivers at most one newer release tag (or closes silently
+/// when up-to-date, ignored, disabled, or offline). Never blocks startup or exit.
+pub fn spawn_background_update_check(prefs_path: PathBuf) -> Option<mpsc::Receiver<String>> {
+    if let Ok(val) = std::env::var("DREAM_NO_UPDATE_CHECK")
+        && !val.is_empty()
+        && val != "0"
+    {
+        return None;
+    }
+    let prefs = load_update_prefs(&prefs_path);
+    if prefs.disabled {
+        return None;
+    }
+    let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("dream-update-check".to_owned())
+        .spawn(move || {
+            if let Ok(latest) = resolve_latest_release_tag_with_timeout("5")
+                && should_notify_update(&current_tag, &latest, &prefs)
+            {
+                let _ = tx.send(latest);
+            }
+        });
+    Some(rx)
+}
 
 const REPO: &str = "magi8101/Dream";
 const MAX_SUMS_BYTES: &str = "1048576"; // 1 MiB cap for SHA256SUMS.txt
@@ -147,6 +241,10 @@ pub fn replace_executable_verified(
 }
 
 fn resolve_latest_release_tag() -> Result<String, String> {
+    resolve_latest_release_tag_with_timeout("30")
+}
+
+fn resolve_latest_release_tag_with_timeout(max_secs: &str) -> Result<String, String> {
     let url = format!("https://github.com/{REPO}/releases/latest");
     let out = Command::new("curl")
         .args([
@@ -161,7 +259,7 @@ fn resolve_latest_release_tag() -> Result<String, String> {
             "=https",
             "--tlsv1.2",
             "--max-time",
-            "30",
+            max_secs,
             "--write-out",
             "%{url_effective}",
             "--output",
@@ -386,5 +484,32 @@ mod tests {
         fs::write(&tmp, b"new-binary-v0.3.1").unwrap();
         replace_executable_verified(&exe, &tmp, good_sha).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new-binary-v0.3.1");
+
+        // UpdatePrefs: non-recurring ignore + disable + roundtrip
+        let prefs_path = dir.path().join("update-prefs");
+        let default_prefs = load_update_prefs(&prefs_path);
+        assert!(should_notify_update("v0.3.1", "v0.3.2", &default_prefs));
+        assert!(!should_notify_update("v0.3.1", "v0.3.0", &default_prefs));
+
+        let ignored = UpdatePrefs {
+            disabled: false,
+            ignored_tag: Some("v0.3.2".to_owned()),
+        };
+        save_update_prefs(&prefs_path, &ignored).unwrap();
+        let loaded = load_update_prefs(&prefs_path);
+        assert_eq!(loaded, ignored);
+        assert!(!should_notify_update("v0.3.1", "v0.3.2", &loaded)); // won't nag again for v0.3.2
+        assert!(should_notify_update("v0.3.1", "v0.3.3", &loaded)); // asks once when v0.3.3 ships
+
+        let disabled = UpdatePrefs {
+            disabled: true,
+            ignored_tag: None,
+        };
+        save_update_prefs(&prefs_path, &disabled).unwrap();
+        assert!(!should_notify_update(
+            "v0.3.1",
+            "v0.9.0",
+            &load_update_prefs(&prefs_path)
+        ));
     }
 }
