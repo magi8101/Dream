@@ -689,8 +689,21 @@ fn test_tui_v031_background_update_prompt_controls() {
     let prefs_path = dir.path().join("update-prefs");
     app.update_prefs_path = prefs_path.clone();
 
-    // 1. Ignore this release -> persists ignored_tag and dismisses prompt
+    // 0. Non-modal notification: notify_update_available MUST NOT hijack typing or coalescing!
     app.notify_update_available("v0.3.2".to_owned());
+    assert_eq!(app.available_update.as_deref(), Some("v0.3.2"));
+    assert!(matches!(app.prompt, dream_tui::PromptState::None));
+    assert!(app.can_coalesce_plain_char());
+    app.insert_coalesced_chars("uid");
+    assert_eq!(
+        app.kernel.read_bytes(app.buffer_id, None, 0..9).unwrap(),
+        b"uidhello\n"
+    );
+    app.handle_key(ctrl('z'));
+    assert!(!app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
+
+    // 1. Press F8 to explicitly open update prompt -> [I] ignores this release
+    app.handle_key(key(KeyCode::F(8)));
     assert!(matches!(
         app.prompt,
         dream_tui::PromptState::UpdateAvailable { ref latest_tag } if latest_tag == "v0.3.2"
@@ -698,6 +711,7 @@ fn test_tui_v031_background_update_prompt_controls() {
     let quit = app.handle_key(key(KeyCode::Char('i')));
     assert!(!quit);
     assert!(matches!(app.prompt, dream_tui::PromptState::None));
+    assert!(app.available_update.is_none());
     let prefs = dream_tui::update::load_update_prefs(&prefs_path);
     assert_eq!(prefs.ignored_tag.as_deref(), Some("v0.3.2"));
     assert!(!prefs.disabled);
@@ -710,9 +724,11 @@ fn test_tui_v031_background_update_prompt_controls() {
 
     // 2. Disable future checks -> persists disabled=true and dismisses prompt
     app.notify_update_available("v0.3.3".to_owned());
+    app.handle_key(key(KeyCode::F(8)));
     let quit = app.handle_key(key(KeyCode::Char('d')));
     assert!(!quit);
     assert!(matches!(app.prompt, dream_tui::PromptState::None));
+    assert!(app.available_update.is_none());
     let prefs = dream_tui::update::load_update_prefs(&prefs_path);
     assert!(prefs.disabled);
     assert!(!dream_tui::update::should_notify_update(
@@ -723,15 +739,17 @@ fn test_tui_v031_background_update_prompt_controls() {
     app.handle_key(key(KeyCode::Char('!')));
     assert!(app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
     app.notify_update_available("v0.3.4".to_owned());
+    app.handle_key(key(KeyCode::F(8)));
     let quit = app.handle_key(key(KeyCode::Char('u')));
     assert!(!quit, "must refuse to quit for update when buffer is dirty");
     assert!(!app.update_requested);
     assert!(app.status_message.contains("Save edits first"));
 
-    // Undo to return to clean state, then accept update
+    // Undo to return to clean state, then accept update via F8 -> [U]
     app.handle_key(ctrl('z'));
     assert!(!app.kernel.buffer_info(app.buffer_id).unwrap().is_dirty);
     app.notify_update_available("v0.3.4".to_owned());
+    app.handle_key(key(KeyCode::F(8)));
     let quit = app.handle_key(key(KeyCode::Char('u')));
     assert!(quit, "clean buffer [U] must exit TUI to run updater");
     assert!(app.update_requested);

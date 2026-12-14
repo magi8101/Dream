@@ -55,24 +55,20 @@ Measured with `cargo bench -p dream-buffer --bench buffer_bench -- --quick` (rel
 
 ### End-to-End TUI Benchmarks (`dream-tui` vs bare Vim 9.1)
 
-Measured on Linux x86_64 (4 vCPU / 8 GB, PTY 120×40, warm page cache, median of 3 runs; Vim run bare with `-u NONE -n -i NONE --noplugin` except swap test; Dream at defaults with Explorer sidebar enabled):
+Measured on Linux x86_64 with `pyperf` (`--processes 3 --values 5 --warmups 1 --loops 1`, 15 samples/bench, PTY 120×40, warm page cache; Vim run bare with `-u NONE -n -i NONE --noplugin`; Dream at defaults with Explorer sidebar enabled):
 
-| Workload | Dream (`v0.2.4–0.2.5`) | Vim 9.1 (bare) | Notes |
+| Workload | Dream (`v0.3.4`) | Vim 9.1 (bare) | Notes |
 |---|---:|---:|---|
-| Empty startup / RSS | **2.7 ms / 3.8 MB** | **2.3 ms** / 6.6 MB | Single **1.69 MB** binary (with `comp-lsp`) vs 3.9 MB + 44 MB runtime |
-| Open 300 MB / 500 MB / 1 GB (paged tier) | **3.1 / 3.2 / 3.0 ms** (**4.1 MB** RSS) | RSS **354 / 585 / 1,192 MB** | **~290× less RAM** at 1 GB; hard 4 MiB LRU page cache + 512 KiB line index |
-| Scroll 100 pg on 300 MB / 500 MB / 1 GB | **4.8 / 5.1 / 4.4 ms** (**4.3 MB** RSS) | 229 / 460 / 1,159 ms (1,192 MB) | **~260× faster** at 1 GB (`1.85 KB` vs `254.7 KB` terminal output) |
-| Search needle at EOF (300 MB / 500 MB / 1 GB) | **170 / 272 / 556 ms** (**4.6 MB** RSS) | 215 / 445 / 1,217 ms (1,192 MB) | **~2.2× faster** at 1 GB (`550 ms` vs `1,510 ms` CPU, **1/260th** the RAM) |
-| Search needle at EOF (10 / 50 / 100 MB) | **14.5 / 24.9 / 37.7 ms** | 33.7 / 117.2 / 234.0 ms | **~6× faster** at 100 MB (`30 ms` vs `220 ms` CPU, `+0.0 MB` retained RSS) |
-| Scroll 100 pages (20 MB / 1M lines) | **2.8 ms, 1.84 KB out** | 6.3 ms, 84.6 KB out | **~2.2× faster**, **46× less** terminal output, lower RSS |
-| Scroll 100 pages (10 MB single-line, wrap on) | **15.7 ms** | >59,700 ms (timeout) | Dream opens single-line 10 MB 2× faster (`64.0` vs `131.4 ms`) |
-| Batched typing (1,000 chars on 1–100 MB file) | **4.2–4.5 ms, 0.77 KB out** | **2.7 ms**, 1.15 KB out | Bounded input coalescing; flat latency up to 100 MB (`F5` opt-in >64 MiB) |
-| Crash-recovery journal (`DRMJRN02` binary) | **372 B** (`+65 B` next) / **1.003×** paste | 36 KB swap (1 MB) | **~97× smaller** on typing bursts; `O_NOFOLLOW`, auto-compaction, orphan cleanup |
-| Idle CPU (10 MB open) | **0%** (`14.2 MB` RSS) | **0%** (`18.4 MB` RSS) | Zero disk reads while idle; clean ~1 ms exit on PTY EOF/hangup |
-| Save 50 MB (wall / disk / peak RSS) | 201.4 ms / **1.0×** / **55.3 MB** | **98.8 ms** / 2.0× / 64.7 MB | Fused single-pass atomic write + SHA-256; peak RSS = open RSS |
-| Open 10 / 100 MB (in-memory rope) | 45.5 / 362.8 ms (`106.4 MB` RSS) | **15.1 / ~143 ms** (`~122 MB` RSS) | Vim opens ~2.6× faster; Dream uses ~16 MB less RAM |
+| Empty startup / RSS | **1.03 ms / 3.92 MB** | 1.94 ms / 6.67 MB | **1.88× faster** startup; single **1.83 MB** binary (with `comp-lsp`) |
+| Open 1 / 10 / 50 MB | **2.93 / 15.0** / 71.9 ms | 3.36 / 16.0 / 72.0 ms | Wins 1 & 10 MB, ties 50 MB |
+| Open 100 MB / 1 GB (paged Piece-Table) | **1.28 / 1.36 ms** (**4.15 MB** RSS) | 143 / 1,440 ms (1,192 MB RSS) | **~1,060× faster** & **~287× less RAM** at 1 GB; `F5` unlocks OOM-safe editing |
+| Typing 1,000 chars (1 / 100 MB) | 3.34 / 3.24 ms (**4.20 MB** RSS @100 MB) | **3.16 / 3.06 ms** (122.5 MB RSS) | Within **0.18 ms** of bare Vim at **1/29th** the RAM (`0` syscalls/char) |
+| Scroll 100 pages (20 MB / 1M lines) | **2.88 ms, 1.84 KB out** | 6.53 ms, 84.57 KB out | **2.27× faster**, **46× less** terminal output, lower RSS |
+| Search needle at EOF (10 / 100 MB / 1 GB) | **3.12 / 80.3 / 686 ms** (**8.76 MB** RSS) | 21.0 / 215 / 2,680 ms (1,192 MB RSS) | **3.9–6.7× faster**, **1/136th** the RAM at 1 GB |
+| Save 1 / 10 / 50 MB (wall / writes) | **4.94 / 13.4 / 48.8 ms** (**1.0×** writes) | 5.35 / 22.0 / 93.8 ms (2.0× writes) | **1.6–1.9× faster** at 10–50 MB with **half** the disk writes (`51.2 MB` vs `102.4 MB`) |
+| Crash-recovery journal (`DRMJRN03`) | **~289 B** delta / **1.0×** dirty-cap RSS | 36 KB swap (1 MB) | Zero-copy `Arc<[u8]>` chunked journaling up to multi-GiB files (`O_NOFOLLOW`, `0600`) |
 
-> **Honest tradeoffs:** Dream wins on search speed (~6× in-memory, ~2.2× at 1 GB), RAM at every file size (up to ~290× less at 1 GB), `>256 MiB` / 1 GB open & scroll (~260× faster scroll at 1 GB), single-line pathological files, recovery disk writes (~97×), save write amplification (1.0× vs 2.0×), and binary footprint. Bare Vim is still faster on raw 10–100 MB open/save wall time and allows editing files beyond Dream's 256 MiB in-memory cap (Dream's `>256 MiB` paged tier is read-only for OOM safety).
+> **Honest tradeoffs:** Dream wins on startup (`1.88×`), open 1/10/100 MB & 1 GB (up to `~1,060×`), scroll (`2.27×`, `46×` less output), search (`3.9–6.7×`), save 1–50 MB (`1.6–1.9×` at half the disk writes), and RAM at every file size (`3.92 MB` startup, `4.15 MB` on 1 GB vs Vim's `1,192 MB`). Bare Vim still edges 1,000-char burst typing by `~0.18 ms` and has no 256 MiB dirty-edit RAM ceiling on multi-GiB files (Dream enforces a 256 MiB dirty ceiling on `>64 MiB` Piece-Table files for OOM safety).
 
 ## v1 Non-Goals
 

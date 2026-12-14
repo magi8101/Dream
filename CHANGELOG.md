@@ -2,6 +2,14 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.3.5] - 2026-12-14
+
+### UX, Security & Documentation
+- **Non-modal Emacs-style update notification (`dream-tui`):** `notify_update_available` now displays a passive banner (`UPDATE AVAILABLE (<tag>) — press F8 for update options (typing unaffected)`) without entering modal prompt mode, so background update checks can never hijack keystrokes or break input coalescing. Press **`F8`** explicitly to open `[U]pdate now | [I]gnore <tag> | [D]isable checks | [Esc] later`.
+- **Path-normalized `save_buffer_as` same-path guard (`dream-kernel`):** Normalized candidate paths via `(canonical_parent, file_name)` (collapsing `..` and relative paths without dereferencing the final symlink) plus symlink-alias matching (`alias -> link`), closing all path-spelling bypasses of `save_buffer`'s retarget & conflict guards.
+- **Named symlink target in TUI save refusal (`dream-tui`):** When a plain file is replaced by a symlink mid-session, `Ctrl+S` now reports `Save refused: target path is a symlink -> '<resolved>'`, and the unreachable `DiskConflict` retarget banner branch was removed.
+- **Updated `README.md`** with verified `v0.3.4` pyperf benchmarks vs bare Vim 9.1.
+
 ## [0.3.4] - 2026-12-14
 
 ### Security & Performance

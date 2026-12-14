@@ -32,7 +32,7 @@ pub fn sanitize_for_terminal(s: &str) -> String {
 /// text/hex editor viewport, and status bar) into a `ratatui::Frame`.
 pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
     let area = frame.area();
-    let has_banner = !matches!(app.prompt, PromptState::None);
+    let has_banner = !matches!(app.prompt, PromptState::None) || app.available_update.is_some();
 
     let vertical = if has_banner {
         Layout::default()
@@ -71,22 +71,8 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 )
             }
             PromptState::DiskConflict => {
-                if let Ok(info) = app.buffer_info()
-                    && let Some(ref orig_path) = info.path
-                    && std::fs::symlink_metadata(orig_path)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                    && let Ok(live_target) = std::fs::canonicalize(orig_path)
-                    && info.symlink_target.as_ref() != Some(&live_target)
-                {
-                    format!(
-                        " CONFLICT: Symlink retargeted to '{}' — [R]eload from disk / [K]eep edits ",
-                        sanitize_for_terminal(&live_target.display().to_string())
-                    )
-                } else {
-                    " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
-                        .to_owned()
-                }
+                " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
+                    .to_owned()
             }
             PromptState::ConfirmDiscardAndOpen { path } => format!(
                 " UNSAVED CHANGES: Discard edits and open '{}'? [y]es / [n]o ",
@@ -151,7 +137,13 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 sanitize_for_terminal(latest_tag),
                 sanitize_for_terminal(latest_tag)
             ),
-            PromptState::None => String::new(),
+            PromptState::None => match app.available_update {
+                Some(ref tag) => format!(
+                    " UPDATE AVAILABLE ({}) — press F8 for update options (typing unaffected) ",
+                    sanitize_for_terminal(tag)
+                ),
+                None => String::new(),
+            },
         };
         let banner = Paragraph::new(banner_text).style(
             Style::default()

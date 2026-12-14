@@ -429,7 +429,12 @@ impl Kernel {
     /// external disk-conflict guards are never bypassed (Emacs `write-file` rule).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer_as(&mut self, id: BufferId, path: PathBuf) -> Result<(), KernelError> {
-        let same_path = self.get_buffer(id)?.path.as_deref() == Some(path.as_path());
+        let same_path = {
+            let entry = self.get_buffer(id)?;
+            entry.path.as_deref().is_some_and(|assigned| {
+                paths_refer_to_same_entry(assigned, entry.symlink_target.as_deref(), &path)
+            })
+        };
         if same_path {
             return self.save_buffer(id);
         }
@@ -950,4 +955,72 @@ impl Kernel {
         }
         Ok(id)
     }
+}
+
+/// Normalizes a file path to `(canonical_parent, file_name)` without dereferencing
+/// the final path component itself, so `dir/sub/../link.txt`, `dir/./link.txt`, and
+/// relative `link.txt` all normalize identically while preserving symlink identity.
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_entry_path(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    // Lexically collapse `.` and `..` so `dir/sub/../link.txt` resolves `dir` as parent
+    // even before canonicalizing the parent directory.
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let file_name = normalized.file_name()?.to_os_string();
+    let parent = normalized
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    Some((canon_parent, file_name))
+}
+
+/// Returns `true` if `candidate` refers to the same directory entry as `assigned`
+/// (handling relative paths, `..` traversal, and symlink aliases like `alias -> link`).
+#[cfg(not(target_arch = "wasm32"))]
+fn paths_refer_to_same_entry(
+    assigned: &Path,
+    assigned_symlink_target: Option<&Path>,
+    candidate: &Path,
+) -> bool {
+    if assigned == candidate {
+        return true;
+    }
+    if let (Some(a), Some(c)) = (
+        normalize_entry_path(assigned),
+        normalize_entry_path(candidate),
+    ) && a == c
+    {
+        return true;
+    }
+    // Catch symlink aliases (`alias -> link`) resolving to the same target as `assigned`
+    let candidate_is_symlink = std::fs::symlink_metadata(candidate)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if candidate_is_symlink
+        && let Ok(cand_canon) = std::fs::canonicalize(candidate)
+    {
+        if assigned_symlink_target == Some(cand_canon.as_path()) {
+            return true;
+        }
+        if let Ok(assigned_canon) = std::fs::canonicalize(assigned)
+            && cand_canon == assigned_canon
+        {
+            return true;
+        }
+    }
+    false
 }

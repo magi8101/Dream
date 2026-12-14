@@ -76,6 +76,7 @@ pub struct TuiApp {
     lsp_client: Option<(LspClient, Option<String>)>,
     last_lsp_rev: Option<(BufferId, dream_kernel::BufferRev)>,
     pub update_prefs_path: PathBuf,
+    pub available_update: Option<String>,
     pub update_requested: bool,
     pub viewport_height: usize,
 }
@@ -166,6 +167,7 @@ impl TuiApp {
             lsp_client: None,
             last_lsp_rev: None,
             update_prefs_path,
+            available_update: None,
             update_requested: false,
             viewport_height: 20,
         };
@@ -555,6 +557,14 @@ impl TuiApp {
                 };
                 return false;
             }
+            KeyCode::F(8) => {
+                if let Some(tag) = self.available_update.clone() {
+                    self.prompt = PromptState::UpdateAvailable { latest_tag: tag };
+                } else {
+                    self.status_message = "No pending update available".to_owned();
+                }
+                return false;
+            }
             KeyCode::F(5) => {
                 self.quit_armed = false;
                 if self
@@ -641,8 +651,16 @@ impl TuiApp {
                         _ => false,
                     };
                     if is_symlink_target {
-                        self.status_message =
-                            "Save refused: target path is a symlink".to_owned();
+                        let resolved = target_path
+                            .as_deref()
+                            .and_then(|p| std::fs::canonicalize(p).ok());
+                        self.status_message = match resolved {
+                            Some(dest) => format!(
+                                "Save refused: target path is a symlink -> '{}'",
+                                crate::ui::sanitize_for_terminal(&dest.display().to_string())
+                            ),
+                            None => "Save refused: target path is a symlink".to_owned(),
+                        };
                     } else if parent_swapped {
                         self.status_message =
                             "Save refused: parent directory changed or became a symlink".to_owned();
@@ -1246,6 +1264,7 @@ impl TuiApp {
                             let _ =
                                 crate::update::save_update_prefs(&self.update_prefs_path, &prefs);
                             self.prompt = PromptState::None;
+                            self.available_update = None;
                             self.status_message =
                                 format!("Ignored {latest_tag} — won't prompt again for this release");
                         }
@@ -1256,12 +1275,14 @@ impl TuiApp {
                             let _ =
                                 crate::update::save_update_prefs(&self.update_prefs_path, &prefs);
                             self.prompt = PromptState::None;
+                            self.available_update = None;
                             self.status_message =
                                 "Update checks disabled (re-enable with --enable-update-check)"
                                     .to_owned();
                         }
                         KeyCode::Esc => {
                             self.prompt = PromptState::None;
+                            self.available_update = None;
                             self.status_message = "Update dismissed for this session".to_owned();
                         }
                         _ => {}
@@ -1272,12 +1293,11 @@ impl TuiApp {
         }
     }
 
-    /// Surfaces a non-intrusive update banner when a newer release is discovered in the
-    /// background (does not interrupt active prompts like recovery or disk conflict).
+    /// Records a discovered newer release as a **non-modal** banner notice (Emacs
+    /// echo-area discipline: never enters modal prompt mode or hijacks keystrokes).
+    /// Press `F8` to explicitly open the interactive `[U]/[I]/[D]/[Esc]` update prompt.
     pub fn notify_update_available(&mut self, latest_tag: String) {
-        if matches!(self.prompt, PromptState::None) {
-            self.prompt = PromptState::UpdateAvailable { latest_tag };
-        }
+        self.available_update = Some(latest_tag);
     }
 
     fn perform_save_as(&mut self, target: PathBuf) {

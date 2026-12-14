@@ -613,13 +613,33 @@ fn test_v032_over_16mib_chunked_journal_edit_inside_dirty_cap_scoped_lsp_and_sym
             matches!(k.save_buffer(rb), Err(KernelError::DiskConflict)),
             "external symlink retarget must trigger DiskConflict even when bytes match"
         );
-        // Direct save_buffer_as with the buffer's own path must NOT bypass the retarget guard!
+        // Direct save_buffer_as with exact path, `..` traversal spelling, or symlink alias
+        // must ALL route through save_buffer guards (never bypassing DiskConflict)!
         assert!(
             matches!(
                 k.save_buffer_as(rb, retarget_link.clone()),
                 Err(KernelError::DiskConflict)
             ),
             "same-path save_buffer_as must route through save_buffer guards"
+        );
+        let sub_dir = dir.path().join("sub_spelling");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let dotdot_spelling = sub_dir.join("..").join("retarget.txt");
+        assert!(
+            matches!(
+                k.save_buffer_as(rb, dotdot_spelling),
+                Err(KernelError::DiskConflict)
+            ),
+            "dir/sub/../retarget.txt spelling must route through save_buffer guards"
+        );
+        let alias_link = dir.path().join("alias_to_retarget.txt");
+        std::os::unix::fs::symlink(&retarget_link, &alias_link).unwrap();
+        assert!(
+            matches!(
+                k.save_buffer_as(rb, alias_link),
+                Err(KernelError::DiskConflict)
+            ),
+            "alias symlink -> retarget.txt must route through save_buffer guards"
         );
         assert_eq!(std::fs::read(&target_b).unwrap(), b"identical\n");
     }
