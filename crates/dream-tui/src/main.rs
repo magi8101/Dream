@@ -251,7 +251,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let run_res = run_loop(&mut terminal, &mut app, &term_flag, !no_update_check);
 
-    app.flush_recovery_if_needed();
+    // Flush crash-recovery journal on abnormal/signal/hangup exits only; an explicit
+    // user-confirmed Ctrl+Q quit does not write a fresh journal (Emacs `kill-emacs` rule).
+    if !matches!(run_res, Ok(true)) {
+        app.flush_recovery_if_needed();
+    }
     restore_terminal();
     let _ = terminal.show_cursor();
 
@@ -311,13 +315,14 @@ fn run_loop(
     app: &mut TuiApp,
     term_flag: &AtomicBool,
     update_check_enabled: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut last_disk_check = Instant::now();
     let mut last_activity = Instant::now();
     let mut first_frame_drawn = false;
     let mut update_check_spawned = !update_check_enabled;
     let mut update_rx: Option<std::sync::mpsc::Receiver<String>> = None;
     let mut needs_redraw = true;
+    let mut clean_user_quit = false;
     // Track consecutive immediate Timeout returns as a cross-platform fallback.
     let mut rapid_empty_polls = 0u32;
 
@@ -367,9 +372,9 @@ fn run_loop(
             rapid_empty_polls = 0;
             last_activity = Instant::now();
             // Bounded input coalescing (Vim/Helix event batching + Emacs input-pending-p):
-            // drain immediately ready events (up to 128 events or 8 ms) before redrawing,
-            // and coalesce runs of plain editor characters into a single rope edit.
-            const MAX_BATCH_EVENTS: usize = 128;
+            // drain immediately ready events (up to 512 events or 8 ms / 120 Hz cap) before
+            // redrawing, and coalesce runs of plain editor characters into a single rope edit.
+            const MAX_BATCH_EVENTS: usize = 512;
             let batch_start = Instant::now();
             let mut batch_count = 0usize;
             let mut pending_chars = String::new();
@@ -401,6 +406,7 @@ fn run_loop(
                                 pending_chars.clear();
                             }
                             if app.handle_key(key) {
+                                clean_user_quit = true;
                                 should_quit = true;
                                 break;
                             }
@@ -486,5 +492,5 @@ fn run_loop(
             last_disk_check = Instant::now();
         }
     }
-    Ok(())
+    Ok(clean_user_quit)
 }

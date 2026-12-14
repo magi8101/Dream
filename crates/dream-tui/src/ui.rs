@@ -71,8 +71,22 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 )
             }
             PromptState::DiskConflict => {
-                " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
-                    .to_owned()
+                if let Ok(info) = app.buffer_info()
+                    && let Some(ref orig_path) = info.path
+                    && std::fs::symlink_metadata(orig_path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    && let Ok(live_target) = std::fs::canonicalize(orig_path)
+                    && info.symlink_target.as_ref() != Some(&live_target)
+                {
+                    format!(
+                        " CONFLICT: Symlink retargeted to '{}' — [R]eload from disk / [K]eep edits ",
+                        sanitize_for_terminal(&live_target.display().to_string())
+                    )
+                } else {
+                    " CONFLICT: File changed on disk while dirty — [R]eload from disk / [K]eep edits "
+                        .to_owned()
+                }
             }
             PromptState::ConfirmDiscardAndOpen { path } => format!(
                 " UNSAVED CHANGES: Discard edits and open '{}'? [y]es / [n]o ",

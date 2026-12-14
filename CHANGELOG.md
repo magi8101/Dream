@@ -2,6 +2,12 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.3.4] - 2026-12-14
+
+### Security & Performance
+- **Closed kernel-API same-path `save_buffer_as` bypass (`dream-kernel` + `dream-tui`):** `Kernel::save_buffer_as(id, path)` now routes through `save_buffer(id)` whenever `path` matches the buffer's assigned path (Emacs `write-file` rule), so embedders can never bypass parent-directory swap, symlink-retarget, or disk-conflict guards. The TUI conflict banner also names the new symlink target when a symlink was retargeted externally.
+- **Faster burst typing & clean-quit exit path (`dream-tui`):** Raised `MAX_BATCH_EVENTS` from `128` to `512` (still bounded by the `8 ms` / 120 Hz frame budget, matching Emacs `input-pending-p` redisplay deferral), and skipped writing a fresh recovery journal on explicit user-confirmed `Ctrl+Q` quit (Emacs `kill-emacs` rule; signal/hangup exits and the 2-second idle debounce still flush recovery journals).
+
 ## [0.3.3] - 2026-12-14
 
 ### Performance & Correctness

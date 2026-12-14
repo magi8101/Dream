@@ -613,6 +613,14 @@ fn test_v032_over_16mib_chunked_journal_edit_inside_dirty_cap_scoped_lsp_and_sym
             matches!(k.save_buffer(rb), Err(KernelError::DiskConflict)),
             "external symlink retarget must trigger DiskConflict even when bytes match"
         );
+        // Direct save_buffer_as with the buffer's own path must NOT bypass the retarget guard!
+        assert!(
+            matches!(
+                k.save_buffer_as(rb, retarget_link.clone()),
+                Err(KernelError::DiskConflict)
+            ),
+            "same-path save_buffer_as must route through save_buffer guards"
+        );
         assert_eq!(std::fs::read(&target_b).unwrap(), b"identical\n");
     }
 }

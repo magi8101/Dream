@@ -417,14 +417,27 @@ impl Kernel {
             return Err(KernelError::DiskConflict);
         }
 
-        self.save_buffer_as(id, path)
+        self.save_buffer_as_inner(id, path)
     }
 
     /// Saves `id` to `path` using atomic write, updates its assigned path, and
     /// flags any sibling open buffers pointing to the same canonical path or
     /// hardlink inode (`(dev, ino)` on Unix) with `has_disk_conflict`.
+    ///
+    /// When `path` matches the buffer's currently assigned path, routes through
+    /// [`Self::save_buffer`] so parent-directory swap, symlink-retarget, and
+    /// external disk-conflict guards are never bypassed (Emacs `write-file` rule).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer_as(&mut self, id: BufferId, path: PathBuf) -> Result<(), KernelError> {
+        let same_path = self.get_buffer(id)?.path.as_deref() == Some(path.as_path());
+        if same_path {
+            return self.save_buffer(id);
+        }
+        self.save_buffer_as_inner(id, path)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_buffer_as_inner(&mut self, id: BufferId, path: PathBuf) -> Result<(), KernelError> {
         #[cfg(unix)]
         let old_target_file_id = crate::read_disk_file_id(&path);
 
