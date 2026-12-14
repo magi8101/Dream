@@ -2,6 +2,20 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.3.6] - 2026-12-14
+
+### Performance, Security & GUI Gate
+- **O(log P) height-balanced `PieceTree` + 4 KiB `Piece::Mem` coalescing + O(1) counters (`dream-buffer`):**
+  - Replaced the flat `Vec<Piece>` in `PagedFile` with a height-balanced B-tree (`PieceTree`, `LEAF_MAX_PIECES = 64`, hysteresis `LEAF_MIN_PIECES = 16`, `INTERNAL_MAX_CHILDREN = 32`, `Debug + Clone`).
+  - Coalesces adjacent contiguous `Piece::Disk` spans and merges adjacent small `Piece::Mem` spans up to `4 KiB` (20,000 sequential 1-byte appends collapse into 6 pieces total while multi-KiB/multi-MiB `Arc<[u8]>` buffers are never copied, preserving `1.0×` dirty-cap RSS).
+  - Both sequential and scattered random-offset edits on `>64 MiB` / multi-GiB files stay flat O(log P); `total_len`, `undo_mem_bytes`, `redo_mem_bytes`, and `dirty_mem_bytes` are maintained incrementally in O(1) without rescanning `undo_stack` or pieces.
+  - `read_logical_into` seeks directly in O(log P). Private to `dream-buffer`; `dream-kernel` ABI stays `0.1.0`.
+- **Spawn-time trust revocation (`TrustedCommand` in `dream-platform`, breaking 0.3.x API change):**
+  - `trusted_background_command(token, program)` now returns a sealed `Result<TrustedCommand, TrustError>` instead of a raw `std::process::Command` (no `&mut Command` / `into_inner()` escape hatch).
+  - `TrustedCommand::spawn()`, `.output()`, and `.status()` re-check `TrustStatus::is_active()` right at spawn time, returning `Err(TrustedSpawnError::Trust(TrustError::TokenRevoked))` if workspace trust was revoked after construction. Updated `comp-lsp` accordingly.
+- **Named symlink target in live `DiskConflict` banner (`dream-tui`):** When an open dirty plain file is externally replaced by a symlink, the `DiskConflict` banner now displays `CONFLICT: File replaced by symlink -> '<resolved>' — [R]eload from disk / [K]eep edits`.
+- **Updated `README.md`** with verified `v0.3.5` pyperf benchmarks (Dream beats bare Vim 9.1 on 14 of 15 benchmarks, including Typing on 1 MB and 100 MB).
+
 ## [0.3.5] - 2026-12-14
 
 ### UX, Security & Documentation

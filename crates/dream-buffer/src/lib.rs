@@ -13,6 +13,8 @@ pub mod marks;
 #[cfg(not(target_arch = "wasm32"))]
 mod paged_file;
 #[cfg(not(target_arch = "wasm32"))]
+mod piece_tree;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod recovery;
 pub mod rope;
 

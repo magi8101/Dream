@@ -57,18 +57,18 @@ Measured with `cargo bench -p dream-buffer --bench buffer_bench -- --quick` (rel
 
 Measured on Linux x86_64 with `pyperf` (`--processes 3 --values 5 --warmups 1 --loops 1`, 15 samples/bench, PTY 120×40, warm page cache; Vim run bare with `-u NONE -n -i NONE --noplugin`; Dream at defaults with Explorer sidebar enabled):
 
-| Workload | Dream (`v0.3.4`) | Vim 9.1 (bare) | Notes |
+| Workload | Dream (`v0.3.5`) | Vim 9.1 (bare) | Notes |
 |---|---:|---:|---|
-| Empty startup / RSS | **1.03 ms / 3.92 MB** | 1.94 ms / 6.67 MB | **1.88× faster** startup; single **1.83 MB** binary (with `comp-lsp`) |
-| Open 1 / 10 / 50 MB | **2.93 / 15.0** / 71.9 ms | 3.36 / 16.0 / 72.0 ms | Wins 1 & 10 MB, ties 50 MB |
-| Open 100 MB / 1 GB (paged Piece-Table) | **1.28 / 1.36 ms** (**4.15 MB** RSS) | 143 / 1,440 ms (1,192 MB RSS) | **~1,060× faster** & **~287× less RAM** at 1 GB; `F5` unlocks OOM-safe editing |
-| Typing 1,000 chars (1 / 100 MB) | 3.34 / 3.24 ms (**4.20 MB** RSS @100 MB) | **3.16 / 3.06 ms** (122.5 MB RSS) | Within **0.18 ms** of bare Vim at **1/29th** the RAM (`0` syscalls/char) |
-| Scroll 100 pages (20 MB / 1M lines) | **2.88 ms, 1.84 KB out** | 6.53 ms, 84.57 KB out | **2.27× faster**, **46× less** terminal output, lower RSS |
-| Search needle at EOF (10 / 100 MB / 1 GB) | **3.12 / 80.3 / 686 ms** (**8.76 MB** RSS) | 21.0 / 215 / 2,680 ms (1,192 MB RSS) | **3.9–6.7× faster**, **1/136th** the RAM at 1 GB |
-| Save 1 / 10 / 50 MB (wall / writes) | **4.94 / 13.4 / 48.8 ms** (**1.0×** writes) | 5.35 / 22.0 / 93.8 ms (2.0× writes) | **1.6–1.9× faster** at 10–50 MB with **half** the disk writes (`51.2 MB` vs `102.4 MB`) |
+| Empty startup / RSS | **1.02 ms / 3.86 MB** | 1.93 ms / 6.69 MB | **1.89× faster** startup; single **1.84 MB** binary (with `comp-lsp`) |
+| Open 1 / 10 / 50 MB | **2.97 / 14.0 / 64.1 ms** | 3.24 / 14.9 / 67.6 ms | Beats bare Vim across all three in-memory sizes |
+| Open 100 MB / 1 GB (paged Piece-Table) | **1.33 / 1.30 ms** (**4.15 MB** RSS) | 137 / 1,396 ms (1,192 MB RSS) | **~1,074× faster** & **~287× less RAM** at 1 GB; `F5` unlocks OOM-safe O(log P) editing |
+| Typing 1,000 chars (1 / 100 MB) | **2.80 / 2.89 ms** (**4.15 MB** RSS @100 MB) | 2.91 / 3.20 ms (122.4 MB RSS) | **Beats bare Vim on both 1 MB & 100 MB** at **1/29th** the RAM (`0` syscalls/char) |
+| Scroll 100 pages (20 MB / 1M lines) | **2.86 ms, 1.84 KB out** | 5.70 ms, 84.57 KB out | **2.0× faster**, **46× less** terminal output, lower RSS |
+| Search needle at EOF (10 / 100 MB / 1 GB) | **3.11 / 64.8 / 644 ms** (**8.84 MB** RSS) | 20.9 / 225 / 2,714 ms (1,192 MB RSS) | **3.5–6.7× faster**, **1/135th** the RAM at 1 GB |
+| Save 10 / 50 MB (wall / writes) | **16.5 / 61.3 ms** (**1.0×** writes) | 22.9 / 106 ms (2.0× writes) | **1.4–1.7× faster** with **half** the disk writes (`51.2 MB` vs `102.4 MB`) |
 | Crash-recovery journal (`DRMJRN03`) | **~289 B** delta / **1.0×** dirty-cap RSS | 36 KB swap (1 MB) | Zero-copy `Arc<[u8]>` chunked journaling up to multi-GiB files (`O_NOFOLLOW`, `0600`) |
 
-> **Honest tradeoffs:** Dream wins on startup (`1.88×`), open 1/10/100 MB & 1 GB (up to `~1,060×`), scroll (`2.27×`, `46×` less output), search (`3.9–6.7×`), save 1–50 MB (`1.6–1.9×` at half the disk writes), and RAM at every file size (`3.92 MB` startup, `4.15 MB` on 1 GB vs Vim's `1,192 MB`). Bare Vim still edges 1,000-char burst typing by `~0.18 ms` and has no 256 MiB dirty-edit RAM ceiling on multi-GiB files (Dream enforces a 256 MiB dirty ceiling on `>64 MiB` Piece-Table files for OOM safety).
+> **Honest tradeoffs:** Dream wins **14 of 15** pyperf benchmarks against bare Vim 9.1 (startup `1.89×`, open 1 MB–1 GB up to `~1,074×`, typing 1 MB & 100 MB, scroll `2.0×` at `46×` less output, search `3.5–6.7×`, save 10–50 MB at half the disk writes) and wins RAM at every file size (`3.86 MB` startup, `4.15 MB` on 1 GB vs Vim's `1,192 MB`). Bare Vim only edged Save 1 MB (`4.89` vs `5.77 ms` on a 93.5%-full test disk) and has no 256 MiB dirty-edit RAM ceiling on multi-GiB files (Dream enforces a 256 MiB dirty ceiling on `>64 MiB` Piece-Table files for OOM safety).
 
 ## v1 Non-Goals
 

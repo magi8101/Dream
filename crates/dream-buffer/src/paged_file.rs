@@ -16,6 +16,7 @@
 
 use crate::LineEnding;
 use crate::history::{ByteEdit, CaretSnapshot};
+use crate::piece_tree::{Piece, PieceTree};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -53,42 +54,6 @@ fn fstat_file(file: &File) -> io::Result<BackingStat> {
 }
 
 #[derive(Debug, Clone)]
-enum Piece {
-    /// Untouched byte span in the currently open backing file (0 RAM).
-    Disk { offset: u64, len: usize },
-    /// Edited byte span in RAM (counted toward `MAX_DIRTY_MEMORY_BYTES`).
-    Mem(Arc<[u8]>),
-}
-
-impl Piece {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Disk { len, .. } => *len,
-            Self::Mem(b) => b.len(),
-        }
-    }
-
-    #[inline]
-    fn mem_bytes(&self) -> usize {
-        match self {
-            Self::Disk { .. } => 0,
-            Self::Mem(b) => b.len(),
-        }
-    }
-
-    fn slice(&self, start: usize, end: usize) -> Self {
-        match self {
-            Self::Disk { offset, .. } => Self::Disk {
-                offset: offset + start as u64,
-                len: end - start,
-            },
-            Self::Mem(b) => Self::Mem(Arc::from(&b[start..end])),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 struct PieceUndo {
     start: usize,
     deleted_pieces: Vec<Piece>,
@@ -104,11 +69,16 @@ impl PieceUndo {
 }
 
 struct PagedState {
-    /// Piece table representing the current logical document.
-    pieces: Vec<Piece>,
-    /// Current logical byte length (`sum(p.len())`).
+    /// Height-balanced B-tree piece table representing the current logical document
+    /// (O(log P) sequential and scattered edits, O(1) root length & mem-bytes summaries).
+    pieces: PieceTree,
+    /// Current logical byte length (`pieces.byte_len()`, kept in sync in O(1)).
     total_len: u64,
-    /// Total `Piece::Mem` bytes across `pieces`, `undo_stack`, and `redo_stack`.
+    /// Incremental `Piece::Mem` bytes stored inside `undo_stack` (O(1) push/pop).
+    undo_mem_bytes: usize,
+    /// Incremental `Piece::Mem` bytes stored inside `redo_stack` (O(1) push/pop/clear).
+    redo_mem_bytes: usize,
+    /// Total `Piece::Mem` bytes across `pieces`, `undo_stack`, and `redo_stack` (O(1)).
     dirty_mem_bytes: usize,
     /// Undo/redo stacks (storing `Piece::Disk` for untouched deletes -> O(1) RAM on 1 GB delete).
     undo_stack: Vec<PieceUndo>,
@@ -162,80 +132,30 @@ impl PagedState {
         self.scanned_lines = (self.checkpoints.len() - 1) * self.checkpoint_stride;
     }
 
-    /// Replaces logical byte range `start..end` with `replacement_pieces`, returning
-    /// the exact removed `Vec<Piece>` (zero disk reads for deleted `Piece::Disk` spans!).
+    /// Replaces logical byte range `start..end` with `replacement` in O(log P),
+    /// returning the exact removed `Vec<Piece>` (zero disk reads for deleted `Disk` spans).
     fn splice_pieces(&mut self, start: usize, end: usize, replacement: Vec<Piece>) -> Vec<Piece> {
-        let mut new_pieces = Vec::with_capacity(self.pieces.len() + replacement.len() + 2);
-        let mut deleted = Vec::new();
-        let mut cursor = 0usize;
-        let mut inserted = false;
-
-        for p in self.pieces.drain(..) {
-            let plen = p.len();
-            let p_end = cursor + plen;
-            if p_end <= start {
-                new_pieces.push(p);
-            } else if cursor >= end {
-                if !inserted {
-                    new_pieces.extend(replacement.iter().cloned());
-                    inserted = true;
-                }
-                new_pieces.push(p);
-            } else {
-                // Overlaps [start, end)
-                if cursor < start {
-                    new_pieces.push(p.slice(0, start - cursor));
-                }
-                let del_lo = start.saturating_sub(cursor);
-                let del_hi = end.min(p_end) - cursor;
-                if del_hi > del_lo {
-                    deleted.push(p.slice(del_lo, del_hi));
-                }
-                if !inserted {
-                    new_pieces.extend(replacement.iter().cloned());
-                    inserted = true;
-                }
-                if p_end > end {
-                    new_pieces.push(p.slice(end - cursor, plen));
-                }
-            }
-            cursor = p_end;
-        }
-        if !inserted {
-            new_pieces.extend(replacement);
-        }
-
-        // Coalesce adjacent contiguous Disk pieces (keeps piece count minimal after undo!)
-        let mut merged: Vec<Piece> = Vec::with_capacity(new_pieces.len());
-        for p in new_pieces {
-            if p.len() == 0 {
-                continue;
-            }
-            if let (
-                Some(Piece::Disk {
-                    offset: prev_off,
-                    len: prev_len,
-                }),
-                Piece::Disk { offset, len },
-            ) = (merged.last_mut(), &p)
-                && *prev_off + *prev_len as u64 == *offset
-            {
-                *prev_len += *len;
-                continue;
-            }
-            merged.push(p);
-        }
-        self.pieces = merged;
-        self.total_len = self.pieces.iter().map(|p| p.len() as u64).sum();
+        let deleted = self.pieces.splice(start, end, replacement);
+        self.total_len = self.pieces.byte_len();
         self.invalidate_checkpoints_from(start as u64);
         deleted
     }
 
-    fn recompute_dirty_mem(&mut self) {
-        let live: usize = self.pieces.iter().map(Piece::mem_bytes).sum();
-        let undo: usize = self.undo_stack.iter().map(PieceUndo::mem_bytes).sum();
-        let redo: usize = self.redo_stack.iter().map(PieceUndo::mem_bytes).sum();
-        self.dirty_mem_bytes = live.saturating_add(undo).saturating_add(redo);
+    #[inline]
+    fn sync_dirty_mem_o1(&mut self) {
+        self.dirty_mem_bytes = self
+            .pieces
+            .mem_bytes()
+            .saturating_add(self.undo_mem_bytes)
+            .saturating_add(self.redo_mem_bytes);
+    }
+
+    /// Full recompute of `undo_mem_bytes` / `redo_mem_bytes` (only called after save-time
+    /// undo materialization/eviction, never on the per-edit hot path).
+    fn recompute_dirty_mem_full(&mut self) {
+        self.undo_mem_bytes = self.undo_stack.iter().map(PieceUndo::mem_bytes).sum();
+        self.redo_mem_bytes = self.redo_stack.iter().map(PieceUndo::mem_bytes).sum();
+        self.sync_dirty_mem_o1();
     }
 }
 
@@ -255,7 +175,7 @@ pub(crate) struct PagedFile {
 impl std::fmt::Debug for PagedState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PagedState")
-            .field("pieces", &self.pieces.len())
+            .field("pieces", &self.pieces.piece_count())
             .field("total_len", &self.total_len)
             .field("dirty_mem_bytes", &self.dirty_mem_bytes)
             .field("cached_pages", &self.cache.len())
@@ -280,17 +200,19 @@ impl PagedFile {
         let len = stat.len;
 
         let initial_pieces = if len > 0 {
-            vec![Piece::Disk {
+            PieceTree::from_pieces(vec![Piece::Disk {
                 offset: 0,
                 len: usize::try_from(len).unwrap_or(usize::MAX),
-            }]
+            }])
         } else {
-            Vec::new()
+            PieceTree::default()
         };
 
         let mut state = PagedState {
             pieces: initial_pieces,
             total_len: len,
+            undo_mem_bytes: 0,
+            redo_mem_bytes: 0,
             dirty_mem_bytes: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -424,29 +346,12 @@ impl PagedFile {
         copied
     }
 
-    /// Reads up to `dst.len()` bytes starting at `logical_offset` across `state.pieces`.
+    /// Reads up to `dst.len()` bytes starting at `logical_offset` across `state.pieces` in O(log P).
     fn read_logical_into(&self, state: &mut PagedState, logical_offset: u64, dst: &mut [u8]) -> usize {
         if logical_offset >= state.total_len || dst.is_empty() {
             return 0;
         }
-        // Snapshot the piece headers overlapping [logical_offset, logical_offset + dst.len())
-        // so we can borrow `state` mutably for LRU page fetches without fighting the borrow checker.
-        let end = logical_offset.saturating_add(dst.len() as u64).min(state.total_len);
-        let mut spans: Vec<Piece> = Vec::new();
-        let mut cursor = 0u64;
-        for p in &state.pieces {
-            let plen = p.len() as u64;
-            let p_end = cursor + plen;
-            if p_end > logical_offset && cursor < end {
-                let lo = logical_offset.saturating_sub(cursor) as usize;
-                let hi = (end.min(p_end) - cursor) as usize;
-                spans.push(p.slice(lo, hi));
-            }
-            cursor = p_end;
-            if cursor >= end {
-                break;
-            }
-        }
+        let spans = state.pieces.read_spans(logical_offset, dst.len());
         let mut copied = 0usize;
         for sp in spans {
             match sp {
@@ -508,20 +413,23 @@ impl PagedFile {
         let deleted_pieces = state.splice_pieces(range.start, range.end, replacement);
 
         state.redo_stack.clear();
+        state.redo_mem_bytes = 0;
         if let Some(sp) = state.save_point
             && state.undo_stack.len() < sp
         {
             state.save_point = None;
         }
-        state.undo_stack.push(PieceUndo {
+        let undo_entry = PieceUndo {
             start: range.start,
             deleted_pieces,
             inserted_len: inserted.len(),
             caret_before,
             caret_after,
-        });
+        };
+        state.undo_mem_bytes = state.undo_mem_bytes.saturating_add(undo_entry.mem_bytes());
+        state.undo_stack.push(undo_entry);
         state.state_id = state.state_id.wrapping_add(1);
-        state.recompute_dirty_mem();
+        state.sync_dirty_mem_o1();
 
         Ok((
             ByteEdit {
@@ -542,6 +450,7 @@ impl PagedFile {
     pub(crate) fn undo(&self) -> Option<(CaretSnapshot, ByteEdit)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.undo_stack.pop()?;
+        state.undo_mem_bytes = state.undo_mem_bytes.saturating_sub(entry.mem_bytes());
         let cur_end = entry.start + entry.inserted_len;
         let restored_len: usize = entry.deleted_pieces.iter().map(Piece::len).sum();
         let removed_inserted = state.splice_pieces(entry.start, cur_end, entry.deleted_pieces);
@@ -553,15 +462,17 @@ impl PagedFile {
         } else {
             Vec::new()
         };
-        state.redo_stack.push(PieceUndo {
+        let redo_entry = PieceUndo {
             start: entry.start,
             deleted_pieces: removed_inserted,
             inserted_len: restored_len,
             caret_before: entry.caret_before,
             caret_after: entry.caret_after,
-        });
+        };
+        state.redo_mem_bytes = state.redo_mem_bytes.saturating_add(redo_entry.mem_bytes());
+        state.redo_stack.push(redo_entry);
         state.state_id = state.state_id.wrapping_add(1);
-        state.recompute_dirty_mem();
+        state.sync_dirty_mem_o1();
         Some((
             entry.caret_before,
             ByteEdit {
@@ -575,6 +486,7 @@ impl PagedFile {
     pub(crate) fn redo(&self) -> Option<(CaretSnapshot, ByteEdit)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.redo_stack.pop()?;
+        state.redo_mem_bytes = state.redo_mem_bytes.saturating_sub(entry.mem_bytes());
         let cur_end = entry.start + entry.inserted_len;
         let restored_len: usize = entry.deleted_pieces.iter().map(Piece::len).sum();
         let removed_old = state.splice_pieces(entry.start, cur_end, entry.deleted_pieces);
@@ -586,15 +498,17 @@ impl PagedFile {
         } else {
             Vec::new()
         };
-        state.undo_stack.push(PieceUndo {
+        let undo_entry = PieceUndo {
             start: entry.start,
             deleted_pieces: removed_old,
             inserted_len: restored_len,
             caret_before: entry.caret_before,
             caret_after: entry.caret_after,
-        });
+        };
+        state.undo_mem_bytes = state.undo_mem_bytes.saturating_add(undo_entry.mem_bytes());
+        state.undo_stack.push(undo_entry);
         state.state_id = state.state_id.wrapping_add(1);
-        state.recompute_dirty_mem();
+        state.sync_dirty_mem_o1();
         Some((
             entry.caret_after,
             ByteEdit {
@@ -702,7 +616,7 @@ impl PagedFile {
                 }
                 *stack = kept;
             }
-            (state.pieces.clone(), state.total_len)
+            (state.pieces.collect_pieces(), state.total_len)
         };
 
         // 3. Resolve symlinks so DiskRef atomic save updates the real target rather than
@@ -835,18 +749,18 @@ impl PagedFile {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.pieces = if new_len > 0 {
-                vec![Piece::Disk {
+                PieceTree::from_pieces(vec![Piece::Disk {
                     offset: 0,
                     len: usize::try_from(new_len).unwrap_or(usize::MAX),
-                }]
+                }])
             } else {
-                Vec::new()
+                PieceTree::default()
             };
             state.total_len = new_len;
             state.cache.clear();
             state.invalidate_checkpoints_from(0);
             state.save_point = Some(state.undo_stack.len());
-            state.recompute_dirty_mem();
+            state.recompute_dirty_mem_full();
         }
         Ok(())
     }

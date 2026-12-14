@@ -16,7 +16,8 @@ use dream_kernel::{
     DecorationKind, DreamComponent, InboxMessage, KernelInbox, KernelSnapshot,
 };
 use dream_platform::{
-    TrustError, TrustStatus, TrustToken, WorkspacePath, trusted_background_command,
+    TrustError, TrustStatus, TrustToken, TrustedSpawnError, WorkspacePath,
+    trusted_background_command,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -60,6 +61,15 @@ impl std::error::Error for LspError {}
 impl From<TrustError> for LspError {
     fn from(err: TrustError) -> Self {
         Self::Trust(err)
+    }
+}
+
+impl From<TrustedSpawnError> for LspError {
+    fn from(err: TrustedSpawnError) -> Self {
+        match err {
+            TrustedSpawnError::Trust(e) => Self::Trust(e),
+            TrustedSpawnError::Io(e) => Self::Io(e),
+        }
     }
 }
 

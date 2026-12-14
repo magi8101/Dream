@@ -1,7 +1,8 @@
 use std::ffi::OsStr;
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
@@ -174,17 +175,168 @@ pub fn hydrate_macos_login_path() {
     }
 }
 
-/// Builds a background subprocess [`Command`] requiring an active, unforgeable [`TrustToken`].
+/// Error returned when spawning a [`TrustedCommand`] fails either because workspace
+/// trust was revoked after construction or due to an OS I/O error.
+#[derive(Debug)]
+pub enum TrustedSpawnError {
+    Trust(TrustError),
+    Io(io::Error),
+}
+
+impl fmt::Display for TrustedSpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Trust(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for TrustedSpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Trust(e) => Some(e),
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<TrustError> for TrustedSpawnError {
+    fn from(err: TrustError) -> Self {
+        Self::Trust(err)
+    }
+}
+
+impl From<io::Error> for TrustedSpawnError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Sealed subprocess builder returned by [`trusted_background_command`] that re-checks
+/// workspace trust revocation right at `spawn()` / `output()` / `status()` time.
 ///
-/// - Checks [`TrustToken::is_active`] and returns [`TrustError::TokenRevoked`] if workspace
-///   trust was revoked after the token was minted.
+/// Intentionally does not expose `&mut std::process::Command` or `into_inner()`, so a
+/// pre-built command can never bypass trust revocation (Emacs `make-process` rule).
+#[derive(Debug)]
+pub struct TrustedCommand {
+    inner: Command,
+    status: TrustStatus,
+}
+
+impl TrustedCommand {
+    /// Returns `true` iff the originating workspace trust epoch is still active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.status.is_active()
+    }
+
+    /// Returns the program path passed to [`trusted_background_command`].
+    #[must_use]
+    pub fn get_program(&self) -> &OsStr {
+        self.inner.get_program()
+    }
+
+    /// Returns the bound working directory for this command.
+    #[must_use]
+    pub fn get_current_dir(&self) -> Option<&Path> {
+        self.inner.get_current_dir()
+    }
+
+    pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {
+        self.inner.arg(arg);
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.inner.args(args);
+        self
+    }
+
+    pub fn env<K, V>(&mut self, key: K, val: V) -> &mut Self
+    where
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.inner.env(key, val);
+        self
+    }
+
+    pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.inner.envs(vars);
+        self
+    }
+
+    pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Self {
+        self.inner.env_remove(key);
+        self
+    }
+
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.inner.env_clear();
+        self
+    }
+
+    pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.inner.stdin(cfg);
+        self
+    }
+
+    pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.inner.stdout(cfg);
+        self
+    }
+
+    pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.inner.stderr(cfg);
+        self
+    }
+
+    /// Re-verifies that workspace trust has not been revoked, then spawns the child process.
+    pub fn spawn(&mut self) -> Result<Child, TrustedSpawnError> {
+        if !self.status.is_active() {
+            return Err(TrustedSpawnError::Trust(TrustError::TokenRevoked));
+        }
+        self.inner.spawn().map_err(TrustedSpawnError::Io)
+    }
+
+    /// Re-verifies that workspace trust has not been revoked, then executes and collects output.
+    pub fn output(&mut self) -> Result<Output, TrustedSpawnError> {
+        if !self.status.is_active() {
+            return Err(TrustedSpawnError::Trust(TrustError::TokenRevoked));
+        }
+        self.inner.output().map_err(TrustedSpawnError::Io)
+    }
+
+    /// Re-verifies that workspace trust has not been revoked, then executes and returns exit status.
+    pub fn status(&mut self) -> Result<ExitStatus, TrustedSpawnError> {
+        if !self.status.is_active() {
+            return Err(TrustedSpawnError::Trust(TrustError::TokenRevoked));
+        }
+        self.inner.status().map_err(TrustedSpawnError::Io)
+    }
+}
+
+/// Builds a sealed [`TrustedCommand`] requiring an active, unforgeable [`TrustToken`].
+///
+/// - Checks [`TrustToken::is_active`] and scoped `allowed_program` at construction time,
+///   and re-checks [`TrustStatus::is_active`] right at `spawn()` / `output()` / `status()` time.
 /// - Binds `current_dir` to [`TrustToken::workspace_root`].
 /// - On Windows: sets `CREATE_NO_WINDOW` (`0x0800_0000`) and strips `__COMPAT_LAYER`.
 /// - On macOS: injects the hydrated login-shell `PATH` if [`hydrate_macos_login_path`] ran.
 pub fn trusted_background_command(
     token: &TrustToken,
     program: impl AsRef<OsStr>,
-) -> Result<Command, TrustError> {
+) -> Result<TrustedCommand, TrustError> {
     if !token.is_active() {
         return Err(TrustError::TokenRevoked);
     }
@@ -211,5 +363,8 @@ pub fn trusted_background_command(
         cmd.env("PATH", path);
     }
 
-    Ok(cmd)
+    Ok(TrustedCommand {
+        inner: cmd,
+        status: token.status_handle(),
+    })
 }

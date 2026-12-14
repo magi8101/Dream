@@ -18,8 +18,8 @@ pub use fs_atomic::{
 pub use path_uri::{PathError, WorkspacePath, strip_windows_verbatim_prefix};
 #[cfg(not(target_arch = "wasm32"))]
 pub use process::{
-    TrustAuthority, TrustError, TrustStatus, TrustToken, hydrate_macos_login_path,
-    trusted_background_command,
+    TrustAuthority, TrustError, TrustStatus, TrustToken, TrustedCommand, TrustedSpawnError,
+    hydrate_macos_login_path, trusted_background_command,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use shell_detect::default_shell;
@@ -144,11 +144,19 @@ mod tests {
         let epoch = Arc::new(AtomicU64::new(1));
         let root = std::env::temp_dir();
         let token = auth.mint(root.clone(), Arc::clone(&epoch), 1);
-        let cmd = trusted_background_command(&token, "echo").unwrap();
+        let mut cmd = trusted_background_command(&token, "echo").unwrap();
         assert_eq!(cmd.get_program(), "echo");
         assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
-        // Revoking trust (epoch -> 0) invalidates previously minted tokens
+        // Revoking trust (epoch -> 0) invalidates BOTH new commands AND already-built commands!
         epoch.store(0, Ordering::Release);
+        assert!(matches!(
+            cmd.spawn(),
+            Err(TrustedSpawnError::Trust(TrustError::TokenRevoked))
+        ));
+        assert!(matches!(
+            cmd.output(),
+            Err(TrustedSpawnError::Trust(TrustError::TokenRevoked))
+        ));
         assert_eq!(
             trusted_background_command(&token, "echo").unwrap_err(),
             TrustError::TokenRevoked

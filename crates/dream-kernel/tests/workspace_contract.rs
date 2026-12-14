@@ -533,13 +533,23 @@ fn test_v032_over_16mib_chunked_journal_edit_inside_dirty_cap_scoped_lsp_and_sym
         k.mint_trust_token(ws),
         Err(KernelError::UntrustedWorkspace)
     ));
-    assert!(dream_platform::trusted_background_command(&scoped, "rust-analyzer").is_ok());
+    let mut prebuilt =
+        dream_platform::trusted_background_command(&scoped, "rust-analyzer").unwrap();
     assert_eq!(
         dream_platform::trusted_background_command(&scoped, "sh").unwrap_err(),
         dream_platform::TrustError::ProgramNotAllowed
     );
     k.set_workspace_trusted(ws, false).unwrap();
     assert!(!scoped.is_active());
+    assert!(
+        matches!(
+            prebuilt.spawn(),
+            Err(dream_platform::TrustedSpawnError::Trust(
+                dream_platform::TrustError::TokenRevoked
+            ))
+        ),
+        "pre-built TrustedCommand must fail at spawn time after trust revocation"
+    );
     assert_eq!(
         dream_platform::trusted_background_command(&scoped, "rust-analyzer").unwrap_err(),
         dream_platform::TrustError::TokenRevoked
@@ -643,4 +653,77 @@ fn test_v032_over_16mib_chunked_journal_edit_inside_dirty_cap_scoped_lsp_and_sym
         );
         assert_eq!(std::fs::read(&target_b).unwrap(), b"identical\n");
     }
+}
+
+#[test]
+fn test_v036_paged_20k_sequential_and_scattered_edits_undo_redo_and_save() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("paged70m.log");
+    let base_len: usize = 70 * 1024 * 1024;
+    {
+        let mut f = std::fs::File::create(&big).unwrap();
+        f.set_len(base_len as u64).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"START").unwrap();
+    }
+
+    let mut k = Kernel::new();
+    let id = k.open_buffer(BufferSource::FilePath(big.clone())).unwrap();
+    k.allow_large_file_editing(id).unwrap();
+
+    // 1. 20,000 sequential 1-byte appends at EOF (must stay flat via PieceTree + 4 KiB Mem merge)
+    for i in 0..20_000usize {
+        let len = k.buffer_info(id).unwrap().byte_len;
+        k.apply_edit(
+            id,
+            EditOp::ReplaceBytes {
+                range: len..len,
+                bytes: vec![b'a' + (i % 26) as u8],
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(k.buffer_info(id).unwrap().byte_len, base_len + 20_000);
+    assert_eq!(
+        k.read_bytes(id, None, base_len..base_len + 26).unwrap(),
+        b"abcdefghijklmnopqrstuvwxyz"
+    );
+
+    // 2. Undo 50 merged bytes & redo 25 of them -> exact bytes across merged Piece::Mem
+    for _ in 0..50 {
+        k.undo(id).unwrap();
+    }
+    assert_eq!(k.buffer_info(id).unwrap().byte_len, base_len + 19_950);
+    for _ in 0..25 {
+        k.redo(id).unwrap();
+    }
+    assert_eq!(k.buffer_info(id).unwrap().byte_len, base_len + 19_975);
+
+    // 3. 2,000 scattered inserts across the 70 MiB file (O(log P) PieceTree)
+    for i in 0..2_000usize {
+        let off = (i * 31_337) % base_len;
+        k.apply_edit(
+            id,
+            EditOp::ReplaceBytes {
+                range: off..off,
+                bytes: b"X".to_vec(),
+            },
+        )
+        .unwrap();
+    }
+    let expected_len = base_len + 19_975 + 2_000;
+    assert_eq!(k.buffer_info(id).unwrap().byte_len, expected_len);
+
+    // 4. Atomic save + rebase after 22k edits -> exact on-disk size & contents
+    k.save_buffer(id).unwrap();
+    assert!(!k.buffer_info(id).unwrap().is_dirty);
+    assert_eq!(std::fs::metadata(&big).unwrap().len(), expected_len as u64);
+    let mut head = [0u8; 6];
+    std::fs::File::open(&big)
+        .unwrap()
+        .read_exact(&mut head)
+        .unwrap();
+    assert_eq!(&head, b"XSTART");
 }
