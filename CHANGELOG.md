@@ -2,6 +2,15 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.3.3] - 2026-12-14
+
+### Performance & Correctness
+- **Eliminated per-keystroke `lstat`/`realpath` syscalls & `BufferInfo` clones (`dream-kernel` + `dream-tui`):**
+  - Cached `symlink_target` on `BufferEntry` at open/save/reload/rename time (Emacs `buffer-file-truename` model) instead of calling `symlink_metadata` + `canonicalize` on every `buffer_info()` call.
+  - Added O(1) zero-allocation `Kernel::buffer_editability(id)` and `Kernel::buffer_rev(id)` (additive kernel APIs; wired `can_coalesce_plain_char()`, `is_editable_text()`, and `sync_lsp_did_change()` to them — 0 syscalls, 0 heap allocations per keystroke).
+  - Deduplicated `ui::render` to fetch `BufferInfo` once per frame instead of twice (`render_editor` + `render_status_bar`).
+- **External mid-session symlink retarget detection (`dream-kernel`):** `save_buffer` verifies the live symlink target against the cached open-time target once on save, flagging `KernelError::DiskConflict` even if the retargeted destination happens to contain identical bytes.
+
 ## [0.3.2] - 2026-12-14
 
 ### Correctness, Performance & Security

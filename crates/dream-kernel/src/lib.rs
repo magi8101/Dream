@@ -230,6 +230,10 @@ pub(crate) struct BufferEntry {
     /// Unix `(dev, ino)` file identity used to detect hardlink aliases across open buffers.
     #[cfg(all(unix, feature = "workspace"))]
     pub(crate) file_id: Option<(u64, u64)>,
+    /// Cached canonical symlink target computed once at open/save/reload/rename (Emacs
+    /// `buffer-file-truename` model — zero per-keystroke `lstat`/`realpath` syscalls).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) symlink_target: Option<PathBuf>,
 }
 
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
@@ -249,6 +253,8 @@ impl BufferEntry {
         let opened_canonical_parent = path.as_deref().and_then(canonical_parent_of);
         #[cfg(all(unix, feature = "workspace"))]
         let file_id = path.as_deref().and_then(read_disk_file_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        let symlink_target = path.as_deref().and_then(resolve_symlink_target_if_differs);
         Self {
             name,
             path,
@@ -261,6 +267,8 @@ impl BufferEntry {
             opened_canonical_parent,
             #[cfg(all(unix, feature = "workspace"))]
             file_id,
+            #[cfg(not(target_arch = "wasm32"))]
+            symlink_target,
         }
     }
 
@@ -321,7 +329,7 @@ pub(crate) fn read_disk_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_symlink_target_if_differs(path: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn resolve_symlink_target_if_differs(path: &std::path::Path) -> Option<PathBuf> {
     let is_direct_symlink = std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
@@ -428,11 +436,24 @@ impl Kernel {
         Ok(())
     }
 
-    /// Returns metadata for `id`.
+    /// Returns the buffer's current [`Editability`] in O(1) with zero syscalls and
+    /// zero heap allocations (intended for per-keystroke hot paths).
+    pub fn buffer_editability(&self, id: BufferId) -> Result<Editability, KernelError> {
+        Ok(self.get_buffer(id)?.buffer.editability())
+    }
+
+    /// Returns the buffer's current [`BufferRev`] in O(1) with zero syscalls and
+    /// zero heap allocations (intended for LSP/render change checks).
+    pub fn buffer_rev(&self, id: BufferId) -> Result<BufferRev, KernelError> {
+        Ok(self.get_buffer(id)?.buffer.rev())
+    }
+
+    /// Returns metadata for `id` (zero syscalls; `symlink_target` is cached at
+    /// open/save/reload/rename time like Emacs `buffer-file-truename`).
     pub fn buffer_info(&self, id: BufferId) -> Result<BufferInfo, KernelError> {
         let entry = self.get_buffer(id)?;
         #[cfg(not(target_arch = "wasm32"))]
-        let symlink_target = entry.path.as_deref().and_then(resolve_symlink_target_if_differs);
+        let symlink_target = entry.symlink_target.clone();
         #[cfg(target_arch = "wasm32")]
         let symlink_target = None;
         Ok(BufferInfo {

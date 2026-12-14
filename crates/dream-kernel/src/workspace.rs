@@ -342,7 +342,7 @@ impl Kernel {
     /// last loaded/saved (closing the polling window).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_buffer(&mut self, id: BufferId) -> Result<(), KernelError> {
-        let (path, conflict, expected_fp, prev_meta, opened_parent) = {
+        let (path, conflict, expected_fp, prev_meta, opened_parent, opened_symlink_target) = {
             let entry = self.get_buffer(id)?;
             (
                 entry.path.clone(),
@@ -350,6 +350,7 @@ impl Kernel {
                 entry.buffer.disk_fingerprint(),
                 entry.last_disk_meta,
                 entry.opened_canonical_parent.clone(),
+                entry.symlink_target.clone(),
             )
         };
         if conflict {
@@ -375,6 +376,17 @@ impl Kernel {
                     "refused save: parent directory changed or became a symlink".to_owned(),
                 ));
             }
+        }
+
+        // Catch external mid-session symlink retarget (even if the new target happens to
+        // have identical bytes) before writing: flag DiskConflict instead of silently
+        // writing to a retargeted destination.
+        let cur_symlink_target = crate::resolve_symlink_target_if_differs(&path);
+        if cur_symlink_target != opened_symlink_target {
+            if let Ok(entry) = self.get_buffer_mut(id) {
+                entry.has_disk_conflict = true;
+            }
+            return Err(KernelError::DiskConflict);
         }
 
         // Skip redundant full-file pre-save hashing ONLY when stat() (len, mtime, ctime)
@@ -424,6 +436,7 @@ impl Kernel {
                 .save_to_path_with_opts(&path, is_save_as_new_path)?;
             entry.last_disk_meta = crate::read_disk_meta(&path);
             entry.opened_canonical_parent = crate::canonical_parent_of(&path);
+            entry.symlink_target = crate::resolve_symlink_target_if_differs(&path);
             #[cfg(unix)]
             {
                 entry.file_id = crate::read_disk_file_id(&path);
@@ -518,6 +531,7 @@ impl Kernel {
                 {
                     entry.last_disk_meta = crate::read_disk_meta(&path);
                     entry.opened_canonical_parent = crate::canonical_parent_of(&path);
+                    entry.symlink_target = crate::resolve_symlink_target_if_differs(&path);
                 }
                 #[cfg(unix)]
                 {
@@ -531,6 +545,7 @@ impl Kernel {
                 {
                     entry.last_disk_meta = None;
                     entry.opened_canonical_parent = None;
+                    entry.symlink_target = None;
                 }
                 #[cfg(unix)]
                 {
@@ -553,12 +568,14 @@ impl Kernel {
             .ok_or(KernelError::NoPathAssigned)?;
         let fresh = EditBuffer::load_path(&path)?;
         let meta = crate::read_disk_meta(&path);
+        let sym_target = crate::resolve_symlink_target_if_differs(&path);
         #[cfg(unix)]
         let file_id = crate::read_disk_file_id(&path);
         {
             let entry = self.get_buffer_mut(id)?;
             entry.buffer = fresh;
             entry.last_disk_meta = meta;
+            entry.symlink_target = sym_target;
             #[cfg(unix)]
             {
                 entry.file_id = file_id;
@@ -591,6 +608,9 @@ impl Kernel {
                         .and_then(|p| DiskFingerprint::from_path(p).ok())
                 };
                 let new_meta = path.as_deref().and_then(crate::read_disk_meta);
+                let new_sym = path
+                    .as_deref()
+                    .and_then(crate::resolve_symlink_target_if_differs);
                 let entry = self.get_buffer_mut(id)?;
                 if is_file_backed {
                     entry.buffer.refresh_paged_stat();
@@ -600,6 +620,7 @@ impl Kernel {
                 if new_meta.is_some() {
                     entry.last_disk_meta = new_meta;
                 }
+                entry.symlink_target = new_sym;
                 entry.has_disk_conflict = false;
                 Ok(())
             }

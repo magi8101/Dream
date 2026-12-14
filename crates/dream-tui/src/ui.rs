@@ -163,8 +163,11 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
         render_explorer(app, frame, exp_area);
     }
 
-    render_editor(app, frame, editor_area);
-    render_status_bar(app, frame, status_area);
+    let info = app.buffer_info().ok();
+    if let Some(ref info) = info {
+        render_editor(app, info, frame, editor_area);
+        render_status_bar(app, info, frame, status_area);
+    }
 
     if app.show_help {
         render_help_overlay(frame, area);
@@ -305,12 +308,13 @@ fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_editor(app: &mut TuiApp, frame: &mut Frame<'_>, editor_area: Rect) {
+fn render_editor(
+    app: &mut TuiApp,
+    info: &dream_kernel::BufferInfo,
+    frame: &mut Frame<'_>,
+    editor_area: Rect,
+) {
     app.viewport_height = usize::from(editor_area.height).max(1);
-
-    let Ok(info) = app.buffer_info() else {
-        return;
-    };
 
     match app.view_mode {
         ViewMode::Text => {
@@ -420,10 +424,12 @@ fn render_editor(app: &mut TuiApp, frame: &mut Frame<'_>, editor_area: Rect) {
     }
 }
 
-fn render_status_bar(app: &TuiApp, frame: &mut Frame<'_>, status_area: Rect) {
-    let Ok(info) = app.buffer_info() else {
-        return;
-    };
+fn render_status_bar(
+    app: &TuiApp,
+    info: &dream_kernel::BufferInfo,
+    frame: &mut Frame<'_>,
+    status_area: Rect,
+) {
     let dirty_mark = if info.is_dirty { "*" } else { "" };
     let eol = match info.line_ending {
         LineEnding::Lf => "LF",

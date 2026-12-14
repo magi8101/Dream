@@ -581,5 +581,38 @@ fn test_v032_over_16mib_chunked_journal_edit_inside_dirty_cap_scoped_lsp_and_sym
             .read_exact(&mut head)
             .unwrap();
         assert_eq!(&head, b"SYML");
+
+        // 5. External mid-session symlink retarget (even to a target with identical bytes!)
+        //    must be caught at save time with DiskConflict, never silently writing to the new target.
+        let target_a = dir.path().join("target_a.txt");
+        let target_b = dir.path().join("target_b.txt");
+        let retarget_link = dir.path().join("retarget.txt");
+        std::fs::write(&target_a, b"identical\n").unwrap();
+        std::fs::write(&target_b, b"identical\n").unwrap();
+        std::os::unix::fs::symlink(&target_a, &retarget_link).unwrap();
+
+        let rb = k
+            .open_buffer(BufferSource::FilePath(retarget_link.clone()))
+            .unwrap();
+        assert_eq!(
+            k.buffer_editability(rb).unwrap(),
+            dream_buffer::Editability::EditableText
+        );
+        k.apply_edit(
+            rb,
+            EditOp::ReplaceBytes {
+                range: 0..1,
+                bytes: b"X".to_vec(),
+            },
+        )
+        .unwrap();
+        // Retarget symlink externally to target_b (same bytes!)
+        std::fs::remove_file(&retarget_link).unwrap();
+        std::os::unix::fs::symlink(&target_b, &retarget_link).unwrap();
+        assert!(
+            matches!(k.save_buffer(rb), Err(KernelError::DiskConflict)),
+            "external symlink retarget must trigger DiskConflict even when bytes match"
+        );
+        assert_eq!(std::fs::read(&target_b).unwrap(), b"identical\n");
     }
 }

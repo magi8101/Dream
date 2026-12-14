@@ -351,10 +351,10 @@ impl TuiApp {
         let Some((ref client, Some(ref uri))) = self.lsp_client else {
             return;
         };
-        let Ok(info) = self.kernel.buffer_info(self.buffer_id) else {
+        let Ok(rev) = self.kernel.buffer_rev(self.buffer_id) else {
             return;
         };
-        let cur = (self.buffer_id, info.rev);
+        let cur = (self.buffer_id, rev);
         if self.last_lsp_rev == Some(cur) {
             return;
         }
@@ -437,8 +437,9 @@ impl TuiApp {
             && self.focus == FocusPane::Editor
             && self.view_mode == ViewMode::Text
             && self
-                .buffer_info()
-                .is_ok_and(|i| i.editability == Editability::EditableText)
+                .kernel
+                .buffer_editability(self.buffer_id)
+                .is_ok_and(|e| e == Editability::EditableText)
     }
 
     /// Inserts a coalesced run of plain printable characters as one atomic edit.
@@ -1595,10 +1596,10 @@ impl TuiApp {
     }
 
     fn is_editable_text(&mut self) -> bool {
-        match self.kernel.buffer_info(self.buffer_id) {
-            Ok(info) if info.editability == Editability::EditableText => true,
-            Ok(info) => {
-                self.status_message = format!("Buffer is read-only ({:?})", info.editability);
+        match self.kernel.buffer_editability(self.buffer_id) {
+            Ok(Editability::EditableText) => true,
+            Ok(editability) => {
+                self.status_message = format!("Buffer is read-only ({editability:?})");
                 false
             }
             Err(_) => false,
