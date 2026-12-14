@@ -468,15 +468,18 @@ impl PagedFile {
         copied
     }
 
-    /// Commits a piece-table edit in O(pieces + inserted.len()), enforcing the 256 MiB
-    /// dirty-memory ceiling across live `Piece::Mem` + undo/redo stacks.
+    /// Commits a piece-table edit in O(pieces + inserted.len()), atomically enforcing
+    /// the 256 MiB dirty-memory ceiling across live `Piece::Mem` + undo/redo stacks.
+    ///
+    /// Returns both the event-safe [`ByteEdit`] and the shared `Arc<[u8]>` backing
+    /// `Piece::Mem` so crash-recovery journaling shares the same bytes with zero extra copy.
     pub(crate) fn commit_edit(
         &self,
         range: std::ops::Range<usize>,
         inserted: &[u8],
         caret_before: CaretSnapshot,
         caret_after: CaretSnapshot,
-    ) -> Result<ByteEdit, crate::BufferError> {
+    ) -> Result<(ByteEdit, Arc<[u8]>), crate::BufferError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let len = usize::try_from(state.total_len).unwrap_or(usize::MAX);
         if range.start > range.end || range.end > len {
@@ -487,15 +490,20 @@ impl PagedFile {
             });
         }
         if state.dirty_mem_bytes.saturating_add(inserted.len()) > MAX_DIRTY_MEMORY_BYTES {
-            return Err(crate::BufferError::NotEditableText(
-                crate::Editability::LargeFileReadOnly,
-            ));
+            return Err(crate::BufferError::DirtyMemoryLimitExceeded {
+                limit_bytes: MAX_DIRTY_MEMORY_BYTES,
+            });
         }
 
-        let replacement = if inserted.is_empty() {
+        let inserted_arc: Arc<[u8]> = if inserted.is_empty() {
+            Arc::from(&[][..])
+        } else {
+            Arc::from(inserted)
+        };
+        let replacement = if inserted_arc.is_empty() {
             Vec::new()
         } else {
-            vec![Piece::Mem(Arc::from(inserted))]
+            vec![Piece::Mem(Arc::clone(&inserted_arc))]
         };
         let deleted_pieces = state.splice_pieces(range.start, range.end, replacement);
 
@@ -515,17 +523,20 @@ impl PagedFile {
         state.state_id = state.state_id.wrapping_add(1);
         state.recompute_dirty_mem();
 
-        Ok(ByteEdit {
-            deleted_range: range,
-            deleted_bytes: Vec::new(), // Avoid materializing multi-MiB deletes in event payloads
-            // Cap event-payload copy to 4 KiB so multi-MiB paged inserts don't double RSS
-            // inside `KernelEvent::BufferEdited` alongside `Piece::Mem`.
-            inserted_bytes: if inserted.len() <= 4096 {
-                inserted.to_vec()
-            } else {
-                Vec::new()
+        Ok((
+            ByteEdit {
+                deleted_range: range,
+                deleted_bytes: Vec::new(), // Avoid materializing multi-MiB deletes in event payloads
+                // Cap event-payload copy to 4 KiB so multi-MiB paged inserts don't double RSS
+                // inside `KernelEvent::BufferEdited` alongside `Piece::Mem`.
+                inserted_bytes: if inserted.len() <= 4096 {
+                    inserted.to_vec()
+                } else {
+                    Vec::new()
+                },
             },
-        })
+            inserted_arc,
+        ))
     }
 
     pub(crate) fn undo(&self) -> Option<(CaretSnapshot, ByteEdit)> {
@@ -694,23 +705,66 @@ impl PagedFile {
             (state.pieces.clone(), state.total_len)
         };
 
-        // 3. Stream pieces in 64 KiB chunks to sibling temp file (constant ~64 KiB RAM)
-        let parent = target
+        // 3. Resolve symlinks so DiskRef atomic save updates the real target rather than
+        //    silently forking a symlink into a detached regular file, then stream pieces in
+        //    64 KiB chunks to an O_EXCL sibling temp file (constant ~64 KiB RAM).
+        let resolved_target = if std::fs::symlink_metadata(target)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            std::fs::canonicalize(target)?
+        } else {
+            target.to_path_buf()
+        };
+        let existing_perms = std::fs::metadata(&resolved_target).ok().map(|m| m.permissions());
+        if existing_perms.as_ref().is_some_and(|p| p.readonly()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("target file is read-only: {}", resolved_target.display()),
+            ));
+        }
+        let parent = resolved_target
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let file_name = target
+        let file_name = resolved_target
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("dream");
         let pid = std::process::id();
-        let tmp_path = parent.join(format!(".{file_name}.dream-paged-tmp-{pid}"));
+        let (mut out, tmp_path) = {
+            let mut created = None;
+            let mut last_err = None;
+            for attempt in 0u64..64 {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let candidate =
+                    parent.join(format!(".{file_name}.dream-paged-tmp-{pid}-{nanos:x}-{attempt}"));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((f, candidate));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            created.ok_or_else(|| {
+                last_err.unwrap_or_else(|| io::Error::other("could not create paged temp file"))
+            })?
+        };
         let stream_res = (|| -> io::Result<()> {
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
             let mut scratch = vec![0u8; PAGE_SIZE];
             for p in &pieces_snap {
                 match p {
@@ -741,6 +795,10 @@ impl PagedFile {
                 }
             }
             out.sync_all()?;
+            drop(out);
+            if let Some(perms) = existing_perms {
+                let _ = std::fs::set_permissions(&tmp_path, perms);
+            }
             Ok(())
         })();
         if let Err(e) = stream_res {
@@ -749,16 +807,16 @@ impl PagedFile {
         }
 
         // 4. Close old backing handle (Windows rename-over-open-file safety + immediate
-        //    Unix inode release), atomically rename tmp -> target, then reopen & rebase.
+        //    Unix inode release), atomically rename tmp -> resolved_target, then reopen & rebase.
         {
             let mut file_guard = self.file.write().unwrap_or_else(|e| e.into_inner());
             let _old_handle = file_guard.take();
             drop(_old_handle);
 
-            if let Err(rename_err) = std::fs::rename(&tmp_path, target) {
+            if let Err(rename_err) = std::fs::rename(&tmp_path, &resolved_target) {
                 let _ = std::fs::remove_file(&tmp_path);
                 // Reopen original target and verify fstat matches pre-close stat
-                if let Ok(reopened) = dream_platform::open_shared_read(target)
+                if let Ok(reopened) = dream_platform::open_shared_read(&resolved_target)
                     && fstat_file(&reopened).ok() == Some(expected_stat)
                 {
                     *file_guard = Some(reopened);
@@ -766,7 +824,7 @@ impl PagedFile {
                 return Err(rename_err);
             }
 
-            let fresh = dream_platform::open_shared_read(target)?;
+            let fresh = dream_platform::open_shared_read(&resolved_target)?;
             let fresh_stat = fstat_file(&fresh)?;
             *file_guard = Some(fresh);
             *self.opened_stat.write().unwrap_or_else(|e| e.into_inner()) = fresh_stat;

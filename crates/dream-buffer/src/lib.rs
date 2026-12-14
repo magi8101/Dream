@@ -28,13 +28,20 @@ pub use rope::{ByteRope, ChunkIter};
 
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
+
+/// Unflushed crash-recovery journal delta sharing `Arc<[u8]>` with `Piece::Mem`
+/// so large inserts never double RAM before flush.
+#[derive(Debug, Clone)]
+pub struct PendingJournalEdit {
+    pub deleted_range: Range<usize>,
+    pub inserted: Arc<[u8]>,
+}
 
 /// Non-cryptographic 128-bit content fingerprint (dual-seed XXH64 + byte length)
 /// used to detect accidental or concurrent external disk modifications (~10× faster
@@ -154,7 +161,7 @@ pub struct EditBuffer {
     rev: BufferRev,
     disk_fingerprint: Option<DiskFingerprint>,
     /// Unflushed byte-edit deltas awaiting incremental crash-recovery journal append.
-    pending_journal_edits: Vec<ByteEdit>,
+    pending_journal_edits: Vec<PendingJournalEdit>,
     /// True if an unrecorded raw edit or reload requires a full snapshot/journal reset.
     journal_needs_reset: bool,
     /// True when the on-disk base diverged (e.g. `KeepInMemory` conflict resolution),
@@ -559,7 +566,7 @@ impl EditBuffer {
 
     /// Drains unflushed byte-edit deltas for incremental crash-recovery journaling,
     /// returning `(needs_header_reset, deltas)`.
-    pub fn take_pending_journal_edits(&mut self) -> (bool, Vec<ByteEdit>) {
+    pub fn take_pending_journal_edits(&mut self) -> (bool, Vec<PendingJournalEdit>) {
         let reset = self.journal_needs_reset;
         self.journal_needs_reset = false;
         let edits = std::mem::take(&mut self.pending_journal_edits);
@@ -696,7 +703,10 @@ impl EditBuffer {
             deleted_bytes,
             inserted_bytes: inserted.to_vec(),
         };
-        self.pending_journal_edits.push(edit.clone());
+        self.pending_journal_edits.push(PendingJournalEdit {
+            deleted_range: start..end,
+            inserted: Arc::from(inserted),
+        });
         edit
     }
 
@@ -751,16 +761,13 @@ impl EditBuffer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pf) = &self.paged_file {
-            let edit = pf.commit_edit(range.clone(), inserted, before, after)?;
+            let (edit, inserted_arc) = pf.commit_edit(range.clone(), inserted, before, after)?;
             self.marks.apply_edit(range.clone(), inserted.len());
             self.rev = self.rev.next();
-            if inserted.len() <= 16 * 1024 * 1024 {
-                self.pending_journal_edits.push(ByteEdit {
-                    deleted_range: range,
-                    deleted_bytes: Vec::new(),
-                    inserted_bytes: inserted.to_vec(),
-                });
-            }
+            self.pending_journal_edits.push(PendingJournalEdit {
+                deleted_range: range,
+                inserted: inserted_arc,
+            });
             return Ok(edit);
         }
         let len = self.rope.len();
@@ -792,7 +799,10 @@ impl EditBuffer {
             self.marks
                 .apply_edit(edit.deleted_range.clone(), edit.inserted_bytes.len());
             self.rev = self.rev.next();
-            self.pending_journal_edits.push(edit.clone());
+            self.pending_journal_edits.push(PendingJournalEdit {
+                deleted_range: edit.deleted_range.clone(),
+                inserted: Arc::from(edit.inserted_bytes.as_slice()),
+            });
             return Some((caret, edit));
         }
         let node = self.history.undo()?.clone();
@@ -817,7 +827,10 @@ impl EditBuffer {
             self.marks
                 .apply_edit(edit.deleted_range.clone(), edit.inserted_bytes.len());
             self.rev = self.rev.next();
-            self.pending_journal_edits.push(edit.clone());
+            self.pending_journal_edits.push(PendingJournalEdit {
+                deleted_range: edit.deleted_range.clone(),
+                inserted: Arc::from(edit.inserted_bytes.as_slice()),
+            });
             return Some((caret, edit));
         }
         let node = self.history.redo()?.clone();

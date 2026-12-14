@@ -140,45 +140,123 @@ pub fn flush_incremental_journal(
     }
 
     if !pending_edits.is_empty() {
-        // Encode deltas in compact binary (1.0x size, avoiding 4x JSON Vec<u8> inflation):
-        // [count: u32 LE] + count * ([start: u64 LE][end: u64 LE][ins_len: u32 LE][raw bytes])
-        let raw_inserted_sum: usize = pending_edits.iter().map(|e| e.inserted_bytes.len()).sum();
-        let mut payload = Vec::with_capacity(4 + pending_edits.len() * 20 + raw_inserted_sum);
-        let count = u32::try_from(pending_edits.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many journal deltas"))?;
-        payload.extend_from_slice(&count.to_le_bytes());
-        for e in pending_edits {
-            let start = e.deleted_range.start as u64;
-            let end = e.deleted_range.end as u64;
-            let ins_len = u32::try_from(e.inserted_bytes.len()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "journal delta too large")
-            })?;
-            payload.extend_from_slice(&start.to_le_bytes());
-            payload.extend_from_slice(&end.to_le_bytes());
-            payload.extend_from_slice(&ins_len.to_le_bytes());
-            payload.extend_from_slice(&e.inserted_bytes);
-        }
+        /// Maximum raw inserted payload per single `DRMJRN03` delta chunk (16 MiB).
+        /// Edits larger than this are split into sequential `<=16 MiB` records streamed
+        /// directly from the shared `Arc<[u8]>` with zero extra RAM copy.
+        const MAX_JOURNAL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+        let estimated_payload_bytes: u64 = pending_edits
+            .iter()
+            .map(|e| 20u64 + e.inserted.len() as u64)
+            .sum::<u64>()
+            .saturating_add(4);
 
         // Compaction: if journal growth exceeds 2x the buffer size (min 256 KiB threshold)
         // for <= 8 MiB buffers, compact into a single clean DRMRCV01 snapshot.
         let existing_len = fs::metadata(&jrn_path).map(|m| m.len()).unwrap_or(0);
         let compact_threshold = (buf.len() as u64).saturating_mul(2).max(256 * 1024);
         if buf.len() <= 8 * 1024 * 1024
-            && existing_len.saturating_add(payload.len() as u64) > compact_threshold
+            && existing_len.saturating_add(estimated_payload_bytes) > compact_threshold
         {
             let _ = clear_snapshot(&jrn_path);
             buf.set_journal_force_snapshot();
             return write_snapshot(recovery_dir, doc_id, original_path, buf);
         }
 
-        let rec_len = u32::try_from(payload.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "journal record too large"))?;
-        let rec_digest = crate::hash::sha256(&payload);
-
         let mut file = dream_platform::open_append_nofollow(&jrn_path)?;
-        file.write_all(&rec_len.to_le_bytes())?;
-        file.write_all(&rec_digest)?;
-        file.write_all(&payload)?;
+
+        // Fast path for small batches (typical typing): single compact binary record
+        // [count: u32 LE] + count * ([start: u64 LE][end: u64 LE][ins_len: u32 LE][raw bytes]).
+        // Large inserts (>16 MiB) stream directly from their shared `Arc<[u8]>` in <=16 MiB
+        // sequential chunks with zero extra heap allocation.
+        let has_large_edit = pending_edits
+            .iter()
+            .any(|e| e.inserted.len() > MAX_JOURNAL_CHUNK_BYTES)
+            || estimated_payload_bytes > MAX_JOURNAL_CHUNK_BYTES as u64;
+
+        if !has_large_edit {
+            let count = u32::try_from(pending_edits.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many journal deltas"))?;
+            let count_bytes = count.to_le_bytes();
+            let rec_len = u32::try_from(estimated_payload_bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "journal record too large"))?;
+
+            let mut hasher = crate::hash::Sha256::new();
+            hasher.update(&count_bytes);
+            for e in &pending_edits {
+                hasher.update(&(e.deleted_range.start as u64).to_le_bytes());
+                hasher.update(&(e.deleted_range.end as u64).to_le_bytes());
+                hasher.update(&(e.inserted.len() as u32).to_le_bytes());
+                hasher.update(&e.inserted);
+            }
+            let rec_digest = hasher.finalize();
+
+            file.write_all(&rec_len.to_le_bytes())?;
+            file.write_all(&rec_digest)?;
+            file.write_all(&count_bytes)?;
+            for e in &pending_edits {
+                file.write_all(&(e.deleted_range.start as u64).to_le_bytes())?;
+                file.write_all(&(e.deleted_range.end as u64).to_le_bytes())?;
+                file.write_all(&(e.inserted.len() as u32).to_le_bytes())?;
+                file.write_all(&e.inserted)?;
+            }
+        } else {
+            let one_bytes = 1u32.to_le_bytes();
+            for e in &pending_edits {
+                if e.inserted.is_empty() {
+                    let rec_len = 24u32;
+                    let start_b = (e.deleted_range.start as u64).to_le_bytes();
+                    let end_b = (e.deleted_range.end as u64).to_le_bytes();
+                    let ins_b = 0u32.to_le_bytes();
+                    let mut hasher = crate::hash::Sha256::new();
+                    hasher.update(&one_bytes);
+                    hasher.update(&start_b);
+                    hasher.update(&end_b);
+                    hasher.update(&ins_b);
+                    let rec_digest = hasher.finalize();
+                    file.write_all(&rec_len.to_le_bytes())?;
+                    file.write_all(&rec_digest)?;
+                    file.write_all(&one_bytes)?;
+                    file.write_all(&start_b)?;
+                    file.write_all(&end_b)?;
+                    file.write_all(&ins_b)?;
+                    continue;
+                }
+                let mut offset = 0usize;
+                while offset < e.inserted.len() {
+                    let chunk_end = (offset + MAX_JOURNAL_CHUNK_BYTES).min(e.inserted.len());
+                    let slice = &e.inserted[offset..chunk_end];
+                    let chunk_start = e.deleted_range.start + offset;
+                    let chunk_del_end = if offset == 0 {
+                        e.deleted_range.end
+                    } else {
+                        chunk_start
+                    };
+                    let start_b = (chunk_start as u64).to_le_bytes();
+                    let end_b = (chunk_del_end as u64).to_le_bytes();
+                    let ins_b = (slice.len() as u32).to_le_bytes();
+                    let rec_len = (24 + slice.len()) as u32;
+
+                    let mut hasher = crate::hash::Sha256::new();
+                    hasher.update(&one_bytes);
+                    hasher.update(&start_b);
+                    hasher.update(&end_b);
+                    hasher.update(&ins_b);
+                    hasher.update(slice);
+                    let rec_digest = hasher.finalize();
+
+                    file.write_all(&rec_len.to_le_bytes())?;
+                    file.write_all(&rec_digest)?;
+                    file.write_all(&one_bytes)?;
+                    file.write_all(&start_b)?;
+                    file.write_all(&end_b)?;
+                    file.write_all(&ins_b)?;
+                    file.write_all(slice)?;
+
+                    offset = chunk_end;
+                }
+            }
+        }
         file.sync_data()?;
     }
 

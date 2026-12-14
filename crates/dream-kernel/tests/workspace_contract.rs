@@ -433,3 +433,153 @@ fn test_v025_paged_disk_change_stays_paged_read_bytes_cap_and_kernel_parent_swap
         assert_eq!(std::fs::read(&victim).unwrap(), b"hello\n");
     }
 }
+
+#[test]
+fn test_v032_over_16mib_chunked_journal_edit_inside_dirty_cap_scoped_lsp_and_symlink_save() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec032");
+    let big = dir.path().join("big80m.log");
+    let base_len: usize = 80 * 1024 * 1024;
+    {
+        let mut f = std::fs::File::create(&big).unwrap();
+        f.set_len(base_len as u64).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"0123456789HEADER\n").unwrap();
+    }
+
+    let mut k = Kernel::new();
+    let id = k.open_buffer(BufferSource::FilePath(big.clone())).unwrap();
+    k.allow_large_file_editing(id).unwrap();
+
+    // 1. Single insert >16 MiB (20 MiB) + edit INSIDE that pending insert BEFORE flush!
+    let twenty_mib = vec![b'A'; 20 * 1024 * 1024];
+    k.apply_edit(
+        id,
+        EditOp::ReplaceBytes {
+            range: 10..10,
+            bytes: twenty_mib,
+        },
+    )
+    .unwrap();
+    // Edit inside the unflushed 20 MiB insert at offset 10 + 10 MiB
+    let patch_offset = 10 + 10 * 1024 * 1024;
+    k.apply_edit(
+        id,
+        EditOp::ReplaceBytes {
+            range: patch_offset..patch_offset + 5,
+            bytes: b"PATCH".to_vec(),
+        },
+    )
+    .unwrap();
+    let expected_len = base_len + 20 * 1024 * 1024;
+    assert_eq!(k.buffer_info(id).unwrap().byte_len, expected_len);
+
+    // Flush journal -> must chunk >16 MiB cleanly and replay BOTH edits in exact order
+    let jpath = k.flush_recovery_journal(id, &rec_dir, "big80m").unwrap();
+    assert!(
+        std::fs::metadata(&jpath).unwrap().len() > 20 * 1024 * 1024,
+        "20 MiB insert must be journaled, not silently dropped"
+    );
+    k.close_buffer(id).unwrap();
+
+    let pending = k.scan_recoveries(&rec_dir).unwrap();
+    assert_eq!(pending.len(), 1);
+    let restored = k.restore_recovery(&pending[0]).unwrap();
+    assert_eq!(k.buffer_info(restored).unwrap().byte_len, expected_len);
+    assert_eq!(k.read_bytes(restored, None, 0..15).unwrap(), b"0123456789AAAAA");
+    assert_eq!(
+        k.read_bytes(restored, None, patch_offset - 2..patch_offset + 7)
+            .unwrap(),
+        b"AAPATCHAA"
+    );
+
+    // 2. Dirty-cap overflow must be atomically refused with DirtyMemoryLimitExceeded
+    let before_len = k.buffer_info(restored).unwrap().byte_len;
+    let huge_overflow = vec![b'Z'; 250 * 1024 * 1024];
+    let err = k
+        .apply_edit(
+            restored,
+            EditOp::ReplaceBytes {
+                range: 0..0,
+                bytes: huge_overflow,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, KernelError::DirtyMemoryLimitExceeded { .. }),
+        "expected DirtyMemoryLimitExceeded, got {err:?}"
+    );
+    assert_eq!(
+        k.buffer_info(restored).unwrap().byte_len,
+        before_len,
+        "overflow edit must be atomically refused without partial state"
+    );
+    k.close_buffer(restored).unwrap();
+
+    // 3. Scoped LSP trust token: does NOT trust workspace globally, blocks other programs,
+    //    and dies immediately on set_workspace_trusted(ws, false).
+    let ws = k.open_workspace(dir.path().to_path_buf());
+    assert!(!k.is_workspace_trusted(ws).unwrap());
+    let scoped = k
+        .mint_explicit_command_token(ws, "rust-analyzer")
+        .unwrap();
+    assert!(
+        !k.is_workspace_trusted(ws).unwrap(),
+        "scoped LSP token must NOT mark workspace globally trusted"
+    );
+    assert!(matches!(
+        k.mint_trust_token(ws),
+        Err(KernelError::UntrustedWorkspace)
+    ));
+    assert!(dream_platform::trusted_background_command(&scoped, "rust-analyzer").is_ok());
+    assert_eq!(
+        dream_platform::trusted_background_command(&scoped, "sh").unwrap_err(),
+        dream_platform::TrustError::ProgramNotAllowed
+    );
+    k.set_workspace_trusted(ws, false).unwrap();
+    assert!(!scoped.is_active());
+    assert_eq!(
+        dream_platform::trusted_background_command(&scoped, "rust-analyzer").unwrap_err(),
+        dream_platform::TrustError::TokenRevoked
+    );
+
+    // 4. DiskRef symlink save preserves symlink & surfaces BufferInfo.symlink_target (Unix)
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link_to_big80m.log");
+        std::os::unix::fs::symlink(&big, &link).unwrap();
+        let sym_buf = k.open_buffer(BufferSource::FilePath(link.clone())).unwrap();
+        let info = k.buffer_info(sym_buf).unwrap();
+        assert_eq!(
+            info.symlink_target,
+            Some(std::fs::canonicalize(&big).unwrap()),
+            "BufferInfo must surface resolved symlink_target"
+        );
+        k.allow_large_file_editing(sym_buf).unwrap();
+        k.apply_edit(
+            sym_buf,
+            EditOp::ReplaceBytes {
+                range: 0..4,
+                bytes: b"SYML".to_vec(),
+            },
+        )
+        .unwrap();
+        k.save_buffer(sym_buf).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "DiskRef save must preserve the symlink rather than forking it"
+        );
+        let mut head = [0u8; 4];
+        use std::io::Read;
+        std::fs::File::open(&big)
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
+        assert_eq!(&head, b"SYML");
+    }
+}

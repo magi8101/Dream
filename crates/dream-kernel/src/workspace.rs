@@ -38,6 +38,10 @@ pub(crate) struct WorkspaceEntry {
     /// `0` = untrusted; `>= 1` = active monotonic trust epoch (re-trusting never resurrects revoked tokens).
     pub(crate) trust_epoch: Arc<AtomicU64>,
     pub(crate) next_trust_epoch: u64,
+    /// Separate monotonic epoch for explicitly-scoped command tokens (e.g. `--lsp`),
+    /// bumped on `set_workspace_trusted(ws, false)` and zeroed on `close_workspace(ws)`
+    /// so scoped tokens never grant blanket workspace trust yet still die on revocation.
+    pub(crate) scoped_epoch: Arc<AtomicU64>,
 }
 
 /// Identifier for a cross-file atomic edit transaction group.
@@ -108,18 +112,20 @@ impl Kernel {
             root,
             trust_epoch: Arc::new(AtomicU64::new(0)),
             next_trust_epoch: 1,
+            scoped_epoch: Arc::new(AtomicU64::new(1)),
         });
         WorkspaceId::from_parts(idx, generation)
     }
 
     /// Closes a workspace handle, invalidating future uses of `ws` and permanently
-    /// revoking any previously minted [`TrustToken`]s bound to it.
+    /// revoking any previously minted [`TrustToken`]s (both full and scoped) bound to it.
     pub fn close_workspace(&mut self, ws: WorkspaceId) -> Result<(), KernelError> {
         let entry = self
             .workspaces
             .remove(ws.index(), ws.generation())
             .ok_or(KernelError::InvalidHandle)?;
         entry.trust_epoch.store(0, Ordering::Release);
+        entry.scoped_epoch.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -163,6 +169,13 @@ impl Kernel {
             }
         } else {
             entry.trust_epoch.store(0, Ordering::Release);
+            // Also revoke any explicitly-scoped command tokens (e.g. --lsp) bound to this workspace.
+            let prev = entry.scoped_epoch.load(Ordering::Acquire);
+            if prev != 0 {
+                entry
+                    .scoped_epoch
+                    .store(prev.wrapping_add(1).max(1), Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -183,6 +196,33 @@ impl Kernel {
             entry.root.clone(),
             Arc::clone(&entry.trust_epoch),
             epoch,
+        ))
+    }
+
+    /// Mints a revocable [`TrustToken`] scoped strictly to a single user-specified
+    /// `program` (e.g. `--lsp rust-analyzer`) **without** marking `ws` globally trusted.
+    ///
+    /// Revoking workspace trust (`set_workspace_trusted(ws, false)`) or closing `ws`
+    /// still immediately revokes this token and kills any attached server.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mint_explicit_command_token(
+        &self,
+        ws: WorkspaceId,
+        program: impl Into<String>,
+    ) -> Result<TrustToken, KernelError> {
+        let entry = self
+            .workspaces
+            .get(ws.index(), ws.generation())
+            .ok_or(KernelError::InvalidHandle)?;
+        let epoch = entry.scoped_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return Err(KernelError::InvalidHandle);
+        }
+        Ok(kernel_trust_authority()?.mint_scoped(
+            entry.root.clone(),
+            Arc::clone(&entry.scoped_epoch),
+            epoch,
+            program.into(),
         ))
     }
 

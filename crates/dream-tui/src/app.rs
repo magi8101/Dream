@@ -292,6 +292,14 @@ impl TuiApp {
             }
 
         self.view_mode = view_mode;
+        if matches!(prompt, PromptState::None)
+            && let Some(ref target) = info.symlink_target
+        {
+            status_message = format!(
+                "Symlink target: {} (Ctrl+S writes to real target)",
+                crate::ui::sanitize_for_terminal(&target.display().to_string())
+            );
+        }
         self.status_message = status_message;
         self.prompt = prompt;
         self.cursor_byte = self.cursor_byte.max(self.bom_floor());
@@ -307,12 +315,11 @@ impl TuiApp {
             return Ok(());
         }
         let ws = self.kernel.open_workspace(self.explorer.root.clone());
-        self.kernel
-            .set_workspace_trusted(ws, true)
-            .map_err(|e| e.to_string())?;
+        // Scope trust strictly to the user-specified `--lsp` program without marking
+        // the workspace globally trusted (Emacs Eglot separation from dir-locals trust).
         let token = self
             .kernel
-            .mint_trust_token(ws)
+            .mint_explicit_command_token(ws, program)
             .map_err(|e| e.to_string())?;
         let client = LspClient::spawn(
             &token,

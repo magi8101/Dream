@@ -149,6 +149,8 @@ pub enum BufferError {
         end: usize,
         len: usize,
     },
+    /// Disk-paged buffer dirty memory ceiling would be exceeded by this edit (atomically refused).
+    DirtyMemoryLimitExceeded { limit_bytes: usize },
 }
 
 impl fmt::Display for BufferError {
@@ -163,6 +165,13 @@ impl fmt::Display for BufferError {
             }
             Self::InvalidRange { start, end, len } => {
                 write!(f, "invalid byte range {start}..{end} for buffer length {len}")
+            }
+            Self::DirtyMemoryLimitExceeded { limit_bytes } => {
+                write!(
+                    f,
+                    "dirty memory limit exceeded ({} MiB); save (Ctrl+S) before more edits",
+                    limit_bytes / (1024 * 1024)
+                )
             }
         }
     }

@@ -13,12 +13,16 @@ static AUTHORITY_CLAIMED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustError {
     TokenRevoked,
+    ProgramNotAllowed,
 }
 
 impl fmt::Display for TrustError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TokenRevoked => write!(f, "workspace trust token has been revoked"),
+            Self::ProgramNotAllowed => {
+                write!(f, "program is not permitted by this scoped trust token")
+            }
         }
     }
 }
@@ -40,6 +44,9 @@ pub struct TrustToken {
     workspace_root: PathBuf,
     current_epoch: Arc<AtomicU64>,
     token_epoch: u64,
+    /// When `Some(prog)`, this token only authorizes spawning `prog` (scoped CLI/LSP consent)
+    /// without granting blanket workspace trust.
+    allowed_program: Option<String>,
 }
 
 /// Read-only liveness handle for checking whether a [`TrustToken`]'s trust epoch
@@ -81,6 +88,13 @@ impl TrustToken {
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
+
+    /// Returns the single program name this token is scoped to, or `None` for a
+    /// full workspace trust token.
+    #[must_use]
+    pub fn allowed_program(&self) -> Option<&str> {
+        self.allowed_program.as_deref()
+    }
 }
 
 impl TrustAuthority {
@@ -112,6 +126,26 @@ impl TrustAuthority {
             workspace_root,
             current_epoch,
             token_epoch,
+            allowed_program: None,
+        }
+    }
+
+    /// Mints a revocable [`TrustToken`] scoped to a single explicitly-authorized
+    /// `allowed_program` (e.g. an LSP server passed via `--lsp`), without granting
+    /// blanket workspace trust.
+    #[must_use]
+    pub fn mint_scoped(
+        &self,
+        workspace_root: PathBuf,
+        current_epoch: Arc<AtomicU64>,
+        token_epoch: u64,
+        allowed_program: String,
+    ) -> TrustToken {
+        TrustToken {
+            workspace_root,
+            current_epoch,
+            token_epoch,
+            allowed_program: Some(allowed_program),
         }
     }
 }
@@ -153,6 +187,12 @@ pub fn trusted_background_command(
 ) -> Result<Command, TrustError> {
     if !token.is_active() {
         return Err(TrustError::TokenRevoked);
+    }
+    let program = program.as_ref();
+    if let Some(allowed) = token.allowed_program()
+        && program != OsStr::new(allowed)
+    {
+        return Err(TrustError::ProgramNotAllowed);
     }
 
     let mut cmd = Command::new(program);

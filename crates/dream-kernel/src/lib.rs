@@ -140,6 +140,11 @@ pub struct BufferInfo {
     pub editability: Editability,
     pub is_dirty: bool,
     pub has_disk_conflict: bool,
+    /// If the buffer's path is a symlink (or traverses a symlinked parent directory),
+    /// holds the resolved canonical target path so hosts can warn users loudly that
+    /// saving writes to the real target (Emacs `vc-follow-symlinks` / truename rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<PathBuf>,
 }
 
 /// Serializable, FFI-safe edit operation passed to [`Kernel::apply_edit`].
@@ -315,6 +320,27 @@ pub(crate) fn read_disk_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_symlink_target_if_differs(path: &std::path::Path) -> Option<PathBuf> {
+    let is_direct_symlink = std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let canon = std::fs::canonicalize(path).ok()?;
+    if is_direct_symlink {
+        return Some(canon);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if canon != abs {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
 /// Main-thread, in-process Editor Microkernel (`!Sync`, `#![forbid(unsafe_code)]`).
 pub struct Kernel {
     pub(crate) buffers: SlotArena<BufferEntry>,
@@ -405,6 +431,10 @@ impl Kernel {
     /// Returns metadata for `id`.
     pub fn buffer_info(&self, id: BufferId) -> Result<BufferInfo, KernelError> {
         let entry = self.get_buffer(id)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let symlink_target = entry.path.as_deref().and_then(resolve_symlink_target_if_differs);
+        #[cfg(target_arch = "wasm32")]
+        let symlink_target = None;
         Ok(BufferInfo {
             id,
             name: entry.name.clone(),
@@ -417,6 +447,7 @@ impl Kernel {
             editability: entry.buffer.editability(),
             is_dirty: entry.buffer.is_dirty(),
             has_disk_conflict: entry.has_disk_conflict,
+            symlink_target,
         })
     }
 

@@ -160,6 +160,7 @@ pub enum KernelErrorCode {
     DiskConflict = 13,
     PathExists = 14,
     PathTraversal = 15,
+    DirtyMemoryLimitExceeded = 16,
 }
 
 /// Errors returned by `dream-kernel` APIs.
@@ -199,6 +200,8 @@ pub enum KernelError {
     PathExists,
     /// Path escapes its confined root directory.
     PathTraversal,
+    /// Disk-paged buffer dirty memory ceiling would be exceeded (atomically refused).
+    DirtyMemoryLimitExceeded { limit_bytes: usize },
 }
 
 impl KernelError {
@@ -221,6 +224,7 @@ impl KernelError {
             Self::DiskConflict => KernelErrorCode::DiskConflict,
             Self::PathExists => KernelErrorCode::PathExists,
             Self::PathTraversal => KernelErrorCode::PathTraversal,
+            Self::DirtyMemoryLimitExceeded { .. } => KernelErrorCode::DirtyMemoryLimitExceeded,
         }
     }
 }
@@ -245,6 +249,11 @@ impl fmt::Display for KernelError {
             Self::DiskConflict => write!(f, "buffer has an unresolved external disk conflict"),
             Self::PathExists => write!(f, "target path already exists"),
             Self::PathTraversal => write!(f, "path escapes workspace root"),
+            Self::DirtyMemoryLimitExceeded { limit_bytes } => write!(
+                f,
+                "dirty memory limit exceeded ({} MiB); save (Ctrl+S) before more edits",
+                limit_bytes / (1024 * 1024)
+            ),
         }
     }
 }
@@ -256,6 +265,9 @@ impl From<BufferError> for KernelError {
         match err {
             BufferError::NotEditableText(_) => Self::NotEditableText,
             BufferError::InvalidRange { .. } => Self::InvalidRange,
+            BufferError::DirtyMemoryLimitExceeded { limit_bytes } => {
+                Self::DirtyMemoryLimitExceeded { limit_bytes }
+            }
             other => Self::EncodingError(other.to_string()),
         }
     }

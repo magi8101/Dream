@@ -243,19 +243,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = signal_hook::flag::register(SIGQUIT, Arc::clone(&term_flag));
     }
 
-    let update_rx = if no_update_check {
-        None
-    } else {
-        dream_tui::update::spawn_background_update_check(app.update_prefs_path.clone())
-    };
-
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_res = run_loop(&mut terminal, &mut app, &term_flag, update_rx.as_ref());
+    let run_res = run_loop(&mut terminal, &mut app, &term_flag, !no_update_check);
 
     app.flush_recovery_if_needed();
     restore_terminal();
@@ -316,9 +310,13 @@ fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
     term_flag: &AtomicBool,
-    update_rx: Option<&std::sync::mpsc::Receiver<String>>,
+    update_check_enabled: bool,
 ) -> io::Result<()> {
     let mut last_disk_check = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut first_frame_drawn = false;
+    let mut update_check_spawned = !update_check_enabled;
+    let mut update_rx: Option<std::sync::mpsc::Receiver<String>> = None;
     let mut needs_redraw = true;
     // Track consecutive immediate Timeout returns as a cross-platform fallback.
     let mut rapid_empty_polls = 0u32;
@@ -331,6 +329,7 @@ fn run_loop(
             if terminal.draw(|frame| ui::render(app, frame)).is_err() {
                 break;
             }
+            first_frame_drawn = true;
             needs_redraw = false;
         }
 
@@ -366,6 +365,7 @@ fn run_loop(
             }
         } else {
             rapid_empty_polls = 0;
+            last_activity = Instant::now();
             // Bounded input coalescing (Vim/Helix event batching + Emacs input-pending-p):
             // drain immediately ready events (up to 128 events or 8 ms) before redrawing,
             // and coalesce runs of plain editor characters into a single rope edit.
@@ -446,11 +446,23 @@ fn run_loop(
             }
         }
 
+        // Defer reading update-prefs and spawning the background update check until after
+        // the first frame has rendered and the user has been idle for 500 ms (Emacs
+        // `run-with-idle-timer` model: 0 us startup cost, no hitch during active typing).
+        if !update_check_spawned
+            && first_frame_drawn
+            && last_activity.elapsed() >= Duration::from_millis(500)
+        {
+            update_check_spawned = true;
+            update_rx =
+                dream_tui::update::spawn_background_update_check(app.update_prefs_path.clone());
+        }
+
         // Pump background worker messages (e.g. comp-lsp diagnostics/semantic tokens)
         if app.kernel.pump_inbox() > 0 {
             needs_redraw = true;
         }
-        if let Some(rx) = update_rx
+        if let Some(ref rx) = update_rx
             && let Ok(latest_tag) = rx.try_recv()
         {
             app.notify_update_available(latest_tag);

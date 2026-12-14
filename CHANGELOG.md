@@ -2,6 +2,18 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.3.2] - 2026-12-14
+
+### Correctness, Performance & Security
+- **Fixed `>16 MiB` unjournaled insert hole + zero-copy `1.0×` dirty-cap RSS (`dream-buffer` + `dream-kernel`):**
+  - `PendingJournalEdit` now shares the exact `Arc<[u8]>` owned by `Piece::Mem` (eliminating the `~2.1×` RAM duplication before journal flush).
+  - `flush_incremental_journal` streams SHA-256 + writes directly from `Arc<[u8]>` slices in `<=16 MiB` sequential `DRMJRN03` delta chunks — no edit of any size is ever silently dropped, and edits inside an unflushed `>16 MiB` insert replay in exact order.
+  - Added dedicated `BufferError::DirtyMemoryLimitExceeded` / `KernelError::DirtyMemoryLimitExceeded` (code `16`) with atomic pre-mutation refusal (no partial paste state).
+- **Recovered `1.14 ms` startup baseline (`dream-tui`):** Deferred reading `update-prefs` and spawning the background update check until after the first frame has rendered **and** the user has been idle for 500 ms (Emacs `run-with-idle-timer` model: `0 µs` startup cost, no hitch during active typing).
+- **Hardened state & temp file writes (`dream-tui` + `dream-buffer`):** Upgraded `save_update_prefs` and `PagedFile::save_to_path` sibling temp files to `O_EXCL` (`create_new(true)` + `0o600` on Unix) + `sync_all` + atomic `rename`.
+- **Scoped `--lsp` trust without blanket workspace trust (`dream-platform` + `dream-kernel` + `dream-tui`):** Added `Kernel::mint_explicit_command_token(ws, program)` / `TrustAuthority::mint_scoped` so `--lsp <program>` authorizes only that binary while leaving `is_workspace_trusted(ws) == false` (and still revoking immediately on `set_workspace_trusted(ws, false)` or `close_workspace(ws)`).
+- **Symlink preservation & loud truename warning (`dream-buffer` + `dream-kernel` + `dream-tui`):** `PagedFile::save_to_path` now resolves symlinks before atomic rename (never silently forking a symlink into a detached regular file), `BufferInfo.symlink_target` surfaces the resolved target path, and `dream-tui` displays a prominent status-bar warning on open.
+
 ## [0.3.1] - 2026-12-13
 
 ### Security & Correctness

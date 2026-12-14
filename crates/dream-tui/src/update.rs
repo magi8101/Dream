@@ -43,23 +43,65 @@ pub fn load_update_prefs(path: &Path) -> UpdatePrefs {
     prefs
 }
 
-/// Persists `UpdatePrefs` to `path` (owner-only `0600` on Unix).
+/// Persists `UpdatePrefs` atomically to `path` via an `O_EXCL` `0600` sibling temp file
+/// + `sync_all` + `rename`, refusing to follow any pre-planted symlink at `path`.
 pub fn save_update_prefs(path: &Path, prefs: &UpdatePrefs) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let mut body = format!("disabled={}\n", prefs.disabled);
     if let Some(ref tag) = prefs.ignored_tag
         && is_valid_release_tag(tag)
     {
         body.push_str(&format!("ignored_tag={tag}\n"));
     }
-    let mut f = fs::File::create(path)?;
-    f.write_all(body.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+
+    let pid = std::process::id();
+    let (mut tmp_file, tmp_path) = {
+        let mut created = None;
+        let mut last_err = None;
+        for attempt in 0u64..64 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let candidate = parent.join(format!(".update-prefs.tmp-{pid}-{nanos:x}-{attempt}"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    created = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        created.ok_or_else(|| {
+            last_err.unwrap_or_else(|| std::io::Error::other("could not create prefs temp file"))
+        })?
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(body.as_bytes())?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
     Ok(())
 }

@@ -146,7 +146,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "comp-lsp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dream-kernel",
  "dream-platform",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "dream-buffer"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "criterion",
  "dream-platform",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "dream-kernel"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dream-buffer",
  "dream-platform",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "dream-platform"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "rustix",
  "tempfile",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "dream-tui"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "comp-lsp",
  "crossterm",
