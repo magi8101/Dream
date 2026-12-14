@@ -309,7 +309,7 @@ impl TuiApp {
     }
 
     /// Attaches an external LSP server subprocess (explicitly requested by the user via `--lsp`),
-    /// minting a workspace-bound [`TrustToken`] and sending `textDocument/didOpen` for the active buffer.
+    /// minting a workspace-bound trust token and sending `textDocument/didOpen` for the active buffer.
     pub fn attach_lsp(&mut self, program: &str, args: &[String]) -> Result<(), String> {
         if self.kernel.is_file_backed(self.buffer_id).unwrap_or(false) {
             self.status_message =

@@ -2,6 +2,20 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.4.0] - 2026-12-15
+
+### Added — `dream-sdk` & crates.io Publishing
+- **New unified pure-Rust SDK crate (`crates/dream-sdk`, `#![forbid(unsafe_code)]`, zero `cc`):**
+  - Curated stable re-exports in `dream_sdk::{prelude, kernel, buffer, platform, async_api, lsp, tui}` — keeping internal storage (`PieceTree`, `PagedFile`, `SlotArena`), `TrustAuthority`, and CLI/`--update` internals private.
+  - Ships with `tui`, `lsp`, and `async` enabled by default on native targets; slim GUI and `wasm32` consumers can use `default-features = false` (`core`, `workspace`, `extensibility`, `async`).
+  - Full Rustdoc usage guides and runnable `# Examples` doc-tests verified by `cargo test --doc -p dream-sdk`.
+- **Runtime-agnostic async GUI bridge (`dream_sdk::async_api`):**
+  - Built purely on `std::future::Future`, `std::task::Waker`, and a bounded coalescing `std::thread` worker pool (`2..=4` workers, `DEFAULT_MAX_QUEUED_JOBS = 64`) — zero `tokio` lock-in, works with Rune, `smol`, `pollster`, `tokio`, or built-in `block_on`.
+  - Async file open/reload (`LoadedFile::attach` zero double-read), atomic snapshot save (`SaveHandle` detach-to-completion on drop + opt-in `abort_before_rename()` + `SaveOutcome::commit` preserving concurrent edits), cancellable auto-superseding search (`search_gen` prevents stale/partial results), coalesced directory listing & disk-change checks, crash-recovery scanning, and non-blocking explorer filesystem operations.
+  - Added `RedrawCoalescer` (`begin_frame()` before `kernel.pump_inbox()`) so 10,000-event LSP floods wake the GUI at most once per frame with zero lost wakeups.
+- **Additive kernel hooks for zero-copy async open/save (`dream-buffer` + `dream-kernel`):** Added `EditBuffer::mark_saved_with_fingerprint`, `Kernel::attach_loaded_buffer`, and `Kernel::commit_async_save`.
+- **crates.io release automation (`.github/workflows/release.yml`):** Added complete crates.io metadata and per-crate READMEs to all 6 workspace crates, plus an automated release publish job publishing in strict dependency order (`dream-platform → dream-buffer → dream-kernel → comp-lsp → dream-tui → dream-sdk`).
+
 ## [0.3.6] - 2026-12-14
 
 ### Performance, Security & GUI Gate

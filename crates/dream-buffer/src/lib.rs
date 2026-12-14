@@ -346,6 +346,21 @@ impl EditBuffer {
         Ok(())
     }
 
+    /// Updates post-save state after an off-thread atomic snapshot save completes.
+    ///
+    /// Marks the buffer clean and resets pending journal deltas ONLY when `exact_rev_match`
+    /// is `true` (no new edits arrived while saving); otherwise updates the on-disk
+    /// fingerprint while preserving dirty state and newer edits.
+    pub fn mark_saved_with_fingerprint(&mut self, fp: DiskFingerprint, exact_rev_match: bool) {
+        self.disk_fingerprint = Some(fp);
+        if exact_rev_match {
+            self.history.mark_saved();
+            self.pending_journal_edits.clear();
+            self.journal_needs_reset = true;
+            self.journal_force_snapshot = false;
+        }
+    }
+
     /// Returns an immutable, `Send + Sync` snapshot in **O(1)** time (`Arc::clone`).
     #[must_use]
     pub fn snapshot(&self) -> BufferSnapshot {

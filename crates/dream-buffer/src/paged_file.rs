@@ -102,7 +102,7 @@ struct PagedState {
 impl PagedState {
     fn record_line(&mut self, next_byte_offset: u64) {
         self.scanned_lines += 1;
-        if self.scanned_lines % self.checkpoint_stride == 0 {
+        if self.scanned_lines.is_multiple_of(self.checkpoint_stride) {
             if self.checkpoints.len() >= MAX_CHECKPOINTS {
                 let mut write = 0usize;
                 for read in (0..self.checkpoints.len()).step_by(2) {
@@ -111,7 +111,7 @@ impl PagedState {
                 }
                 self.checkpoints.truncate(write);
                 self.checkpoint_stride = self.checkpoint_stride.saturating_mul(2);
-                if self.scanned_lines % self.checkpoint_stride != 0 {
+                if !self.scanned_lines.is_multiple_of(self.checkpoint_stride) {
                     return;
                 }
             }

@@ -33,12 +33,17 @@ jobs:
         run: |
           cargo test -p dream-kernel --no-default-features --features core
           cargo test -p dream-kernel --no-default-features --features core,workspace
+          cargo test -p dream-sdk --no-default-features --features core
+          cargo test -p dream-sdk --no-default-features --features core,workspace,extensibility,async
           cargo test --workspace --all-features
+          cargo test --doc -p dream-sdk
       - name: Check wasm32-unknown-unknown for core crates
         run: |
           cargo check --target wasm32-unknown-unknown -p dream-platform -p dream-buffer
           cargo check --target wasm32-unknown-unknown -p dream-kernel --no-default-features --features core
           cargo check --target wasm32-unknown-unknown -p dream-kernel --all-features
+          cargo check --target wasm32-unknown-unknown -p dream-sdk --no-default-features --features core
+          cargo check --target wasm32-unknown-unknown -p dream-sdk --no-default-features --features core,workspace,extensibility
 
   deny:
     name: License & Dependency Policy

@@ -100,3 +100,64 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "Dream ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  publish-crates:
+    name: Publish Crates to crates.io
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify tests & doc-tests before publish
+        run: |
+          cargo test --workspace --all-features
+          cargo test --doc -p dream-sdk
+      - name: Publish workspace crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN not configured; skipping crates.io publish."
+            exit 0
+          fi
+          publish_one() {
+            local crate="$1"
+            echo "=== Publishing ${crate} ==="
+            local log
+            log=$(mktemp)
+            local attempt
+            for attempt in $(seq 1 18); do
+              if cargo publish -p "${crate}" 2>&1 | tee "${log}"; then
+                rm -f "${log}"
+                return 0
+              fi
+              if grep -Eiq "already exists|already uploaded" "${log}"; then
+                echo "${crate} already published at this version; continuing."
+                rm -f "${log}"
+                return 0
+              fi
+              if grep -Eiq "429|too many|rate limit" "${log}"; then
+                echo "crates.io rate limit hit for ${crate} (attempt ${attempt}/18); waiting 65s..."
+                sleep 65
+                continue
+              fi
+              if grep -Eiq "failed to select a version|no matching package named" "${log}"; then
+                echo "Waiting 20s for crates.io index propagation before retrying ${crate} (attempt ${attempt}/18)..."
+                sleep 20
+                continue
+              fi
+              rm -f "${log}"
+              return 1
+            done
+            echo "ERROR: ${crate} failed to publish after 18 attempts."
+            rm -f "${log}"
+            return 1
+          }
+          for crate in dream-platform dream-buffer dream-kernel comp-lsp dream-tui dream-sdk; do
+            publish_one "${crate}"
+            if [ "${crate}" != "dream-sdk" ]; then
+              sleep 15
+            fi
+          done

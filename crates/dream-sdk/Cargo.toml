@@ -1,0 +1,36 @@
+[package]
+name = "dream-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Unified pure-Rust SDK for the Dream editor core: sync fast-path microkernel, runtime-agnostic async GUI bridge, LSP, and embeddable TUI."
+keywords = ["editor", "sdk", "tui", "lsp", "async"]
+categories = ["text-editors", "development-tools", "asynchronous"]
+
+[features]
+default = ["core", "workspace", "extensibility", "async", "lsp", "tui"]
+core = ["dream-kernel/core"]
+workspace = ["core", "dream-kernel/workspace", "dep:dream-platform"]
+extensibility = ["core", "dream-kernel/extensibility"]
+async = ["workspace", "extensibility"]
+lsp = ["workspace", "extensibility", "dep:comp-lsp"]
+tui = ["workspace", "extensibility", "lsp", "dep:dream-tui"]
+
+[dependencies]
+dream-buffer = { version = "0.4.0", path = "../dream-buffer" }
+dream-kernel = { version = "0.4.0", path = "../dream-kernel", default-features = false }
+dream-platform = { version = "0.4.0", path = "../dream-platform", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+comp-lsp = { version = "0.4.0", path = "../comp-lsp", optional = true }
+dream-tui = { version = "0.4.0", path = "../dream-tui", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

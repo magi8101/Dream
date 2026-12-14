@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Cross-OS platform abstractions, atomic writes, and revocable TrustedCommand execution for the Dream editor core."
+keywords = ["editor", "atomic-write", "platform", "filesystem", "security"]
+categories = ["filesystem", "os"]
 
 [dependencies]
 url.workspace = true

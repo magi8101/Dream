@@ -293,14 +293,13 @@ pub fn write_snapshot(
             "cannot snapshot read-only file-backed buffer",
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(recovery_dir) {
-        if meta.file_type().is_symlink() {
+    if let Ok(meta) = fs::symlink_metadata(recovery_dir)
+        && meta.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "refusing to write recovery snapshot into symlink directory",
             ));
         }
-    }
     fs::create_dir_all(recovery_dir)?;
     #[cfg(unix)]
     {

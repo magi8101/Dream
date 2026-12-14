@@ -6,7 +6,7 @@
 //!   custom embedder) can plug LSP in without coupling the microkernel to LSP.
 //! - Enforces workspace trust strictly via [`dream_platform::trusted_background_command`].
 //! - Runs JSON-RPC I/O on background worker threads and delivers UTF-16-mapped
-//!   diagnostics and semantic tokens via [`KernelInbox::SetDecorations`].
+//!   diagnostics and semantic tokens via [`InboxMessage::SetDecorations`].
 
 pub mod jsonrpc;
 pub mod utf16;
@@ -776,7 +776,7 @@ fn parse_semantic_tokens(data: &[Value], bytes: &[u8], legend: &[String]) -> Vec
     let mut cur_line = 0u32;
     let mut cur_start = 0u32;
 
-    for chunk in data.chunks_exact(5).take(MAX_LSP_SEMANTIC_TOKENS) {
+    for chunk in data.as_chunks::<5>().0.iter().take(MAX_LSP_SEMANTIC_TOKENS) {
         let delta_line = chunk[0].as_u64().unwrap_or(0) as u32;
         let delta_start = chunk[1].as_u64().unwrap_or(0) as u32;
         let length = chunk[2].as_u64().unwrap_or(0) as u32;

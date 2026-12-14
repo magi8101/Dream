@@ -491,6 +491,38 @@ impl Kernel {
         Ok(())
     }
 
+    /// Commits post-save metadata on the UI thread after an off-thread atomic snapshot
+    /// save (`dream-sdk::async_api`) completes.
+    ///
+    /// Returns `Ok(true)` if the buffer remained at `saved_rev` and was marked clean, or
+    /// `Ok(false)` if newer user edits arrived while the background save was streaming
+    /// (preserving dirty state and newer edits without loss).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn commit_async_save(
+        &mut self,
+        id: BufferId,
+        saved_rev: dream_buffer::BufferRev,
+        saved_path: PathBuf,
+        saved_fp: DiskFingerprint,
+    ) -> Result<bool, KernelError> {
+        let exact_rev = {
+            let entry = self.get_buffer_mut(id)?;
+            let exact = entry.buffer.rev() == saved_rev;
+            entry.buffer.mark_saved_with_fingerprint(saved_fp, exact);
+            entry.last_disk_meta = crate::read_disk_meta(&saved_path);
+            entry.opened_canonical_parent = crate::canonical_parent_of(&saved_path);
+            entry.symlink_target = crate::resolve_symlink_target_if_differs(&saved_path);
+            #[cfg(unix)]
+            {
+                entry.file_id = crate::read_disk_file_id(&saved_path);
+            }
+            entry.path = Some(saved_path.clone());
+            entry.has_disk_conflict = false;
+            exact
+        };
+        Ok(exact_rev)
+    }
+
     /// Returns any other currently open buffers aliased to the same file on disk
     /// (same canonical path or, on Unix, same `(dev, ino)` hardlink inode).
     ///
@@ -745,8 +777,8 @@ impl Kernel {
             return Ok(outcome);
         }
 
-        if let (Some(cur), Some(prev)) = (cur_meta, prev_meta) {
-            if cur == prev && cur.ctime.is_some() {
+        if let (Some(cur), Some(prev)) = (cur_meta, prev_meta)
+            && cur == prev && cur.ctime.is_some() {
                 let is_settled = cur
                     .mtime
                     .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
@@ -755,7 +787,6 @@ impl Kernel {
                     return Ok(ExternalChangeOutcome::Unchanged);
                 }
             }
-        }
         let new_bytes = std::fs::read(&path)?;
         if let Ok(entry) = self.get_buffer_mut(id) {
             entry.last_disk_meta = cur_meta;
@@ -856,11 +887,10 @@ impl Kernel {
     /// Creates a new empty file at `path`, failing if it already exists.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn create_file(&self, path: &Path) -> Result<(), KernelError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

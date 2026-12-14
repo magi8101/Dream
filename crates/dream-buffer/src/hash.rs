@@ -58,12 +58,11 @@ impl Sha256 {
             }
         }
 
-        let mut chunks = data.chunks_exact(64);
-        for block in &mut chunks {
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
             compress(&mut self.state, block);
         }
 
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();
@@ -317,13 +316,11 @@ impl FastHash128 {
                 self.buf_len = 0;
             }
         }
-        let mut chunks = data.chunks_exact(32);
-        for chunk in &mut chunks {
-            let stripe: &[u8; 32] = chunk.try_into().unwrap();
+        let (chunks, rem) = data.as_chunks::<32>();
+        for stripe in chunks {
             self.lane_a.update_stripe(stripe);
             self.lane_b.update_stripe(stripe);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();

@@ -321,7 +321,7 @@ pub fn encode_str_lossless(charset: CharsetId, text: &str) -> Result<Vec<u8>, Bu
 }
 
 fn decode_utf16(raw: &[u8], little_endian: bool, charset: CharsetId) -> Result<String, BufferError> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err(BufferError::InvalidBytesForCharset(charset));
     }
     let encoding = if little_endian { UTF_16LE } else { UTF_16BE };

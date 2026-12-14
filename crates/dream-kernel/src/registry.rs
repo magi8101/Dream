@@ -217,11 +217,10 @@ impl Kernel {
         if !self.registry.is_component_live(comp_id) {
             return;
         }
-        if let Some(existing) = self.registry.commands.get(&desc.command_id) {
-            if existing.owner != comp_id {
+        if let Some(existing) = self.registry.commands.get(&desc.command_id)
+            && existing.owner != comp_id {
                 return;
             }
-        }
         self.registry.commands.insert(
             desc.command_id.clone(),
             CommandEntry {
@@ -238,11 +237,10 @@ impl Kernel {
         if !self.registry.is_component_live(comp_id) {
             return;
         }
-        if let Some(existing) = self.registry.pane_kinds.get(&desc.kind_id) {
-            if existing.owner != comp_id {
+        if let Some(existing) = self.registry.pane_kinds.get(&desc.kind_id)
+            && existing.owner != comp_id {
                 return;
             }
-        }
         self.registry.pane_kinds.insert(
             desc.kind_id.clone(),
             PaneKindEntry {
@@ -259,11 +257,10 @@ impl Kernel {
         if !self.registry.is_component_live(comp_id) {
             return;
         }
-        if let Some(existing) = self.registry.slots.get(&desc.slot_id) {
-            if existing.owner != comp_id {
+        if let Some(existing) = self.registry.slots.get(&desc.slot_id)
+            && existing.owner != comp_id {
                 return;
             }
-        }
         self.registry.slots.insert(
             desc.slot_id.clone(),
             SlotEntry {
@@ -286,11 +283,10 @@ impl Kernel {
             return;
         }
         let name = name.into();
-        if let Some(existing) = self.registry.services.get(&name) {
-            if existing.owner != comp_id {
+        if let Some(existing) = self.registry.services.get(&name)
+            && existing.owner != comp_id {
                 return;
             }
-        }
         self.registry.services.insert(
             name,
             ServiceEntry {

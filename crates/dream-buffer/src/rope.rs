@@ -363,11 +363,10 @@ impl ByteRope {
                 }
             }
 
-            if slice.len() >= nlen {
-                if let Some(rel) = find_subslice_fast(slice, needle, first) {
+            if slice.len() >= nlen
+                && let Some(rel) = find_subslice_fast(slice, needle, first) {
                     return Some(slice_abs + rel);
                 }
-            }
 
             if nlen > 1 {
                 let keep = nlen - 1;

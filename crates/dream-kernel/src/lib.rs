@@ -274,14 +274,13 @@ impl BufferEntry {
 
     pub(crate) fn snapshot(&mut self) -> KernelSnapshot {
         let rev = self.buffer.rev();
-        if let Some((cached_rev, ref arc)) = self.cached_snapshot {
-            if cached_rev == rev {
+        if let Some((cached_rev, ref arc)) = self.cached_snapshot
+            && cached_rev == rev {
                 return KernelSnapshot {
                     rev,
                     bytes: Arc::clone(arc),
                 };
             }
-        }
         let arc: Arc<[u8]> = Arc::from(self.buffer.raw_bytes());
         self.cached_snapshot = Some((rev, Arc::clone(&arc)));
         KernelSnapshot { rev, bytes: arc }
@@ -421,6 +420,22 @@ impl Kernel {
         #[cfg(feature = "extensibility")]
         self.events.push(KernelEvent::BufferOpened { buffer_id: id });
         Ok(id)
+    }
+
+    /// Attaches an [`EditBuffer`] that was already loaded off-thread (e.g. by
+    /// `dream-sdk`'s async file loader) without re-reading the file on the UI thread.
+    pub fn attach_loaded_buffer(&mut self, path: PathBuf, buffer: EditBuffer) -> BufferId {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled")
+            .to_owned();
+        let entry = BufferEntry::new(name, Some(path), buffer);
+        let (idx, generation) = self.buffers.insert(entry);
+        let id = BufferId::from_parts(idx, generation);
+        #[cfg(feature = "extensibility")]
+        self.events.push(KernelEvent::BufferOpened { buffer_id: id });
+        id
     }
 
     /// Closes `id`, invalidating all existing copies of that handle.
@@ -898,14 +913,13 @@ impl Kernel {
     }
 
     fn check_rev(actual: BufferRev, expected: Option<BufferRev>) -> Result<(), KernelError> {
-        if let Some(exp) = expected {
-            if exp != actual {
+        if let Some(exp) = expected
+            && exp != actual {
                 return Err(KernelError::StaleRevision {
                     expected: exp,
                     actual,
                 });
             }
-        }
         Ok(())
     }
 }
