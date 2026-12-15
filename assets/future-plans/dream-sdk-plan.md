@@ -1,6 +1,8 @@
-# `dream-sdk` Architecture & Async API Plan (`v0.4.0`)
+# `dream-sdk` Architecture & Async API Plan (`v0.4.0`–`v0.4.1`, Shipped)
 
-> **Goal:** Provide **one single, curated, `#![forbid(unsafe_code)]`, zero-`cc` Rust crate (`dream-sdk`)** exposing only Dream's stable public APIs — with thorough Rustdoc usage guides and runnable `# Examples` doc-tests — so `dream-ui` (Rune GUI), `dream-tui`, and third-party Rust embedders can build directly on Dream without touching internal crates (`PieceTree`, `PagedFile`, `SlotArena`, CLI/updater plumbing).
+> **Status:** **Shipped & live on crates.io (`v0.4.1`)** — all 6 crates (`dream-platform`, `dream-buffer`, `dream-kernel`, `comp-lsp`, `dream-tui`, `dream-sdk`) verified live with 77/77 tests, 39/39 external SDK probes, 0 OSV advisories, 0 `cc`, `#![forbid(unsafe_code)]`, and two crates.io embedders (`dream-mini` TUI and `dream-egui` GUI).
+>
+> **Goal:** Provide **one single, curated, `#![forbid(unsafe_code)]`, zero-`cc` Rust crate (`dream-sdk`)** exposing only Dream's stable public APIs — with thorough Rustdoc usage guides and runnable `# Examples` doc-tests — so `dream-ui` (GPUI), `dream-tui`, and third-party Rust embedders can build directly on Dream without touching internal crates (`PieceTree`, `PagedFile`, `SlotArena`, CLI/updater plumbing).
 
 ---
 
@@ -10,7 +12,7 @@ Dream intentionally keeps `dream-kernel` **synchronous and zero-runtime** (1.02 
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                   GUI Host (dream-ui / Rune / winit / custom)           │
+│                   GUI Host (dream-ui / GPUI / custom)                   │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   SYNC FAST-PATH (UI Thread, µs)  │   ASYNC BRIDGE (Worker Pool, ms)    │
 │   • apply_edit / undo / redo      │   • open_file_async / reload_async  │
@@ -32,7 +34,7 @@ Dream intentionally keeps `dream-kernel` **synchronous and zero-runtime** (1.02 
 ```
 
 ### Runtime Strategy (No `tokio` Lock-In, No `io_uring`)
-- **Default (`async` feature):** Pure `std::future::Future` + `std::task::Waker` + a bounded `std::thread` worker pool. Zero external async runtime dependencies, `#![forbid(unsafe_code)]`, zero `cc`, works natively inside **Rune's** event loop, `winit`, `smol`, `pollster`, or `tokio`.
+- **Default (`async` feature):** Pure `std::future::Future` + `std::task::Waker` + a two-lane `std::thread` worker pool (reserved durable lane for saves & journal flushes + bounded coalescing general lane). Zero external async runtime dependencies, `#![forbid(unsafe_code)]`, zero `cc`, works natively inside **GPUI**, `winit`, `smol`, `pollster`, `tokio`, or built-in `block_on`.
 - **Optional `tokio` feature (`features = ["tokio"]`):** Thin adapter helpers (`tokio::sync::Notify` / `spawn_blocking` bridge) for external Rust apps already running on `tokio`, without forcing `tokio` onto `dream-kernel`, `dream-tui`, or `wasm32`.
 - **No `io_uring`:** Preserves `#![forbid(unsafe_code)]`, container/seccomp compatibility, and identical behavior on Linux, macOS, and Windows.
 
@@ -142,13 +144,11 @@ impl RedrawCoalescer {
 
 ---
 
-## 5. Implementation Sequence (`v0.4.0` → `v0.5.0` → `v0.6.0+`)
+## 5. Implementation Sequence (`v0.4.x` → `v0.5.0` → `v0.6.0+`)
 
-1. **Wait for `v0.3.6` verification reports** (confirming `PieceTree` + `TrustedCommand` green).
-2. **`v0.4.0` — `crates/dream-sdk`:**
-   - Curated re-exports (`prelude`, `kernel`, `buffer`, `platform`, default `tui` & `lsp` on native, slim `default-features = false` for GUI/`wasm32`).
-   - `async_api` module (`DreamRuntime`, `CancelToken`, `RedrawCoalescer`, bounded coalescing worker pool, all async methods above, optional `tokio` feature).
-   - Comprehensive Rustdoc (`///`) usage guides + runnable `# Examples` doc-tests verified by `cargo test --doc -p dream-sdk`.
-   - Dedicated tests for: save detach-to-completion + pre-rename abort + concurrent `>64 MiB` edits during save (zero torn files, zero lost keystrokes, zero leftover temps), bounded queue backpressure (`QueueFull` graceful degradation), `ListDir` & `Search` coalescing + `search_gen` stale-result suppression, and `RedrawCoalescer` 10,000-event flood → 1 wake.
-3. **`v0.5.0` — `dream-ui` (Rune GUI workbench):** Built strictly on top of `dream-sdk`.
-4. **`v0.6.0+` — `comp-js` & declarative `.vsix`:** See [comp-js-vscode-plan.md](comp-js-vscode-plan.md).
+1. **`v0.4.0`–`v0.4.1` (`crates/dream-sdk`) — DONE & LIVE ON CRATES.IO:**
+   - Curated re-exports (`prelude`, `kernel`, `buffer`, `platform`, default `tui` & `lsp` on native, slim `default-features = false` for GUI/`wasm32`), `KERNEL_API_VERSION = (0, 2, 0)`, `SDK_API_VERSION = (0, 4, 1)`.
+   - `async_api` module (`DreamRuntime` with reserved durable save/journal lane, `shutdown()`/`Drop` drain, `>64 MiB` paged `save_buffer_async` & `search_buffer_async`, `flush_journal_async`, `CancelToken`, `RedrawCoalescer` firing on all terminal handle outcomes, built-in `block_on`).
+   - `BufferInfo.line_count_exact` and strict-step `prev_char_boundary` / `next_char_boundary`.
+2. **`v0.5.0` — `dream-ui` (GPUI workbench):** Built strictly on top of `dream-sdk`. See [dream-ui-gpui-plan.md](dream-ui-gpui-plan.md).
+3. **`v0.6.0+` — `comp-boa` & `comp-vscode`:** See [comp-js-vscode-plan.md](comp-js-vscode-plan.md).

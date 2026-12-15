@@ -24,7 +24,8 @@ Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06
 | `dream-tui` | Pure-Rust cross-OS terminal editor (`ratatui` + `crossterm`, 0 OSV advisories) built strictly on `dream-kernel`'s public API: bounded input coalescing, Folder Explorer (`@` symlink markers), Text/Hex views, `F5` `>64 MiB` edit opt-in, `--lsp` / `--lsp-arg` live LSP integration (`didOpen`/`didChange`/`didSave`, `E:<n> W:<n>`, dead-server detach), QEmacs-style bindings, `Ctrl+F` Find, `Ctrl+G` far-jump Goto, workspace-confined Save-As, escape sanitization, clean signal & PTY-EOF shutdown, crash-recovery prompts | **Done** |
 | `comp-lsp` | Pure-Rust, `#![forbid(unsafe_code)]`, zero-`cc` background LSP component (`DreamComponent`): `TrustToken`-gated spawning + proactive 50 ms idle revocation watchdog, `Content-Length` JSON-RPC framing, bounded streaming `publishDiagnostics` parser (`~16 ms / 28 MB` on 100k floods), O(N) `LineOffsetIndex` UTF-16 surrogate-pair mapping, stale-version filtering, and off-thread diagnostics + `semanticTokens/full` delivery into `KernelInbox` | **Done** |
 | `dream-sdk` | Unified pure-Rust facade crate (`#![forbid(unsafe_code)]`, sync fast-path + runtime-agnostic async GUI bridge, default TUI & LSP re-exports, runnable Rustdoc examples) | **Done (`v0.4.0`)** |
-| `dream-ui` & Rune Shell | Thin cross-OS Rune workbench shell (Linux, macOS, Windows) built on `dream-sdk` | **Next (`v0.5.0`)** |
+| `dream-ui` (GPUI) | Cross-OS GPU workbench (`GPUI 0.3.0`, Apache-2.0) built strictly on `dream-sdk` | **Next (`v0.5.0`)** |
+| `comp-boa` & `comp-vscode` | Sealed Boa JS sandbox + declarative `.vsix` / sandboxed `vscode.*` compat | Planned (`v0.6.0+`) |
 
 ## Core Design Principles
 
@@ -73,7 +74,7 @@ Measured on Linux x86_64 with `pyperf` (`--processes 3 --values 5 --warmups 1 --
 ## v1 Non-Goals
 
 - **NG1. Executable Node.js `.vsix` extension host in v1** — v1 supports pure-Rust declarative `.vsix` assets from local files / Open VSX (color themes, icon packs, snippets, TextMate grammars, language configs) with zero Node.js; an opt-in out-of-process Node/Bun `vscode.*` sidecar is explicitly deferred to post-v1.
-- **NG2. Embedded Chromium browser engine** — Preview uses Rune's native Markdown + Mermaid + math + structured HTML/XML renderer.
+- **NG2. Embedded Chromium browser engine** — Dream renders natively via GPUI without embedding Electron, CEF, or OS webviews.
 - **NG3. Unlimited dirty-RAM edits on multi-GB files in v1** — Files up to 64 MiB stream-validate and open directly editable; files `>64 MiB` (100 MiB – multi-GiB) open instantaneously in a QEmacs-style disk-backed Piece-Table tier (`4 MiB` LRU read cache, `512 KiB` line index) where `F5` unlocks OOM-safe editing capped at 256 MiB of dirty RAM with atomic streaming save and rebase.
 - **NG4. Built-in Debug Adapter Protocol (DAP) UI in v1** — Component slots are reserved for post-v1.
 
