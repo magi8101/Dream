@@ -325,4 +325,483 @@ fn test_sdk_async_explorer_fs_ops_disk_check_recovery_and_embedded_tui() {
     block_on(runtime.delete_path_async(sub.clone()).unwrap()).unwrap();
     assert!(!sub.exists());
 }
+
+    #[test]
+    fn test_sdk_v041_reserved_save_and_journal_lane_never_gets_queue_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priority.txt");
+        std::fs::write(&path, "old").unwrap();
+
+        let mut kernel = Kernel::new();
+        let id = kernel
+            .open_buffer(BufferSource::FilePath(path.clone()))
+            .unwrap();
+        kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: 0..3,
+                    bytes: b"NEW_V1".to_vec(),
+                },
+            )
+            .unwrap();
+
+        // 1 worker + general queue bound 1: saturate worker + general queue with searches/scans
+        let big = vec![b'a'; 12 * 1024 * 1024];
+        let big_id = kernel
+            .open_buffer(BufferSource::from_bytes("big.txt", &big))
+            .unwrap();
+        let big_snap = kernel.snapshot_buffer(big_id).unwrap();
+
+        let runtime = DreamRuntime::with_capacity(1, 1, None);
+        let slow_search = runtime
+            .search_snapshot_async(big_id, big_snap, 0, b"MISSING_ZZZZ".to_vec(), false)
+            .unwrap();
+        // Fill general queue bound (1) with a directory scan
+        let _q1 = runtime.list_directory_async(dir.path().to_path_buf());
+        let mut saw_general_full = false;
+        let mut extra_scans = Vec::new();
+        for i in 0..8 {
+            match runtime.list_directory_async(dir.path().join(format!("d{i}"))) {
+                Ok(t) => extra_scans.push(t),
+                Err(SdkError::QueueFull) => {
+                    saw_general_full = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            saw_general_full,
+            "general queue must still return retryable QueueFull under saturation"
+        );
+
+        // Reserved durable lane: Ctrl+S save MUST be accepted even while general queue is full!
+        let save_v1 = runtime.save_buffer_async(&mut kernel, id).unwrap();
+
+        // Repeated save while queued coalesces sanely (latest state wins)
+        kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: 0..6,
+                    bytes: b"NEW_V2".to_vec(),
+                },
+            )
+            .unwrap();
+        let save_v2 = runtime.save_buffer_async(&mut kernel, id).unwrap();
+
+        // Journal flush also uses the reserved durable lane (never QueueFull)
+        let rec_dir = dir.path().join("rec");
+        let jrn_task = runtime
+            .flush_journal_async(&mut kernel, id, rec_dir.clone(), "doc-priority".to_owned())
+            .unwrap();
+
+        // Let slow search cancel cleanly so worker drains durable jobs immediately
+        slow_search.cancel();
+        let _ = block_on(slow_search);
+        for t in extra_scans {
+            t.cancel();
+            let _ = block_on(t);
+        }
+
+        // v1 either superseded (Cancelled) or completed before v2; v2 MUST succeed and win on disk!
+        let _ = block_on(save_v1);
+        let out_v2 = block_on(save_v2).unwrap();
+        assert!(out_v2.commit(&mut kernel).unwrap());
+        assert!(!kernel.buffer_info(id).unwrap().is_dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "NEW_V2");
+
+        let jrn_path = block_on(jrn_task).unwrap();
+        assert!(jrn_path.exists());
+    }
+
+    #[test]
+    fn test_sdk_v041_shutdown_and_drop_drain_queued_saves_and_cancel_non_durable() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Probe A: queued detached save survives Drop of DreamRuntime
+        let path_a = dir.path().join("drop_drain.txt");
+        std::fs::write(&path_a, "old").unwrap();
+        let mut kernel = Kernel::new();
+        let id_a = kernel
+            .open_buffer(BufferSource::FilePath(path_a.clone()))
+            .unwrap();
+        kernel
+            .apply_edit(
+                id_a,
+                EditOp::ReplaceBytes {
+                    range: 0..3,
+                    bytes: b"SAVED_ON_DROP".to_vec(),
+                },
+            )
+            .unwrap();
+        let big = vec![b'x'; 16 * 1024 * 1024];
+        let big_id = kernel
+            .open_buffer(BufferSource::from_bytes("big.txt", &big))
+            .unwrap();
+        let big_snap = kernel.snapshot_buffer(big_id).unwrap();
+
+        {
+            let runtime = DreamRuntime::with_capacity(1, 4, None);
+            let _slow = runtime
+                .search_snapshot_async(big_id, big_snap.clone(), 0, b"NOPE_ZZZ".to_vec(), false)
+                .unwrap();
+            let save_handle = runtime.save_buffer_async(&mut kernel, id_a).unwrap();
+            drop(save_handle); // detach-to-completion
+            // Dropping runtime MUST drain queued durable save before joining!
+        }
+        assert_eq!(std::fs::read_to_string(&path_a).unwrap(), "SAVED_ON_DROP");
+
+        // Probe B: explicit shutdown() drains queued save with Ok (not Cancelled) while cancelling queued non-durable work
+        let path_b = dir.path().join("shutdown_drain.txt");
+        std::fs::write(&path_b, "old").unwrap();
+        let id_b = kernel
+            .open_buffer(BufferSource::FilePath(path_b.clone()))
+            .unwrap();
+        kernel
+            .apply_edit(
+                id_b,
+                EditOp::ReplaceBytes {
+                    range: 0..3,
+                    bytes: b"SAVED_ON_SHUTDOWN".to_vec(),
+                },
+            )
+            .unwrap();
+
+        let mut runtime = DreamRuntime::with_capacity(1, 4, None);
+        let slow = runtime
+            .search_snapshot_async(big_id, big_snap, 0, b"NOPE_ZZZ".to_vec(), false)
+            .unwrap();
+        let queued_scan = runtime
+            .list_directory_async(dir.path().to_path_buf())
+            .unwrap();
+        let save_handle = runtime.save_buffer_async(&mut kernel, id_b).unwrap();
+
+        runtime.shutdown();
+
+        let out = block_on(save_handle).expect("drained save handle must resolve Ok, not Cancelled");
+        assert!(out.commit(&mut kernel).unwrap());
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "SAVED_ON_SHUTDOWN");
+        // Non-durable queued/in-flight work cancelled on shutdown
+        let _ = block_on(slow);
+        let scan_res = block_on(queued_scan);
+        assert!(
+            matches!(scan_res, Err(SdkError::Cancelled) | Ok(_)),
+            "unexpected scan result: {scan_res:?}"
+        );
+    }
+
+    #[test]
+    fn test_sdk_v041_paged_70mib_async_save_search_symlink_conflict_concurrent_edit_and_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_path = dir.path().join("real_70mib.bin");
+        // Create 70 MiB file (>64 MiB disk-paged threshold)
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&real_path).unwrap();
+            let block = vec![b'A'; 1024 * 1024];
+            for _ in 0..70 {
+                f.write_all(&block).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+
+        // On Unix, open through a symlink to verify truename routing preserves the symlink!
+        #[cfg(unix)]
+        let open_path = {
+            let link_path = dir.path().join("link_70mib.bin");
+            std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+            link_path
+        };
+        #[cfg(not(unix))]
+        let open_path = real_path.clone();
+
+        let mut kernel = Kernel::new();
+        let runtime = DreamRuntime::new(None);
+
+        let loaded = block_on(runtime.open_file_async(open_path.clone()).unwrap()).unwrap();
+        assert_eq!(loaded.byte_len(), 70 * 1024 * 1024);
+        let id = loaded.attach(&mut kernel);
+        assert_eq!(
+            kernel.buffer_editability(id).unwrap(),
+            Editability::LargeFileReadOnly
+        );
+
+        // Before F5 opt-in, save_buffer_async cleanly refuses read-only paged file
+        assert_eq!(
+            runtime.save_buffer_async(&mut kernel, id).unwrap_err(),
+            SdkError::Kernel(KernelError::NotEditableText)
+        );
+
+        // Enable F5 large-file editing and apply an edit near the start and end
+        kernel.allow_large_file_editing(id).unwrap();
+        kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: 0..6,
+                    bytes: b"PAGED1".to_vec(),
+                },
+            )
+            .unwrap();
+        let tail_off = 70 * 1024 * 1024 - 8;
+        kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: tail_off..tail_off + 8,
+                    bytes: b"ENDMARK!".to_vec(),
+                },
+            )
+            .unwrap();
+
+        // Unified async search works on >64 MiB disk-paged buffers!
+        let found = block_on(
+            runtime
+                .search_buffer_async(&mut kernel, id, 0, b"ENDMARK!".to_vec(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(found, Some(tail_off));
+
+        // 1. Paged async save + concurrent edit mid-save -> commit returns Ok(false), stays dirty
+        let save1 = runtime.save_buffer_async(&mut kernel, id).unwrap();
+        kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: 6..12,
+                    bytes: b"MIDEDT".to_vec(),
+                },
+            )
+            .unwrap();
+        let out1 = block_on(save1).unwrap();
+        let clean1 = out1.commit(&mut kernel).unwrap();
+        assert!(!clean1, "mid-save edit on paged buffer must keep dirty flag");
+        assert!(kernel.buffer_info(id).unwrap().is_dirty);
+
+        // 2. Second paged async save with no concurrent edit -> commits clean + rebases
+        let save2 = runtime.save_buffer_async(&mut kernel, id).unwrap();
+        let out2 = block_on(save2).unwrap();
+        let clean2 = out2.commit(&mut kernel).unwrap();
+        assert!(clean2, "clean paged async save must mark buffer clean");
+        assert!(!kernel.buffer_info(id).unwrap().is_dirty);
+
+        // Verify symlink preserved on Unix and bytes exact at head & tail
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&open_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "paged async save must preserve symlink via truename routing"
+        );
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(&real_path).unwrap();
+            let mut head = [0u8; 12];
+            f.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"PAGED1MIDEDT");
+            f.seek(SeekFrom::Start(tail_off as u64)).unwrap();
+            let mut tail = [0u8; 8];
+            f.read_exact(&mut tail).unwrap();
+            assert_eq!(&tail, b"ENDMARK!");
+        }
+
+        // 3. Abort-before-rename on paged save: never torn, zero temp leftovers
+        kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: 0..6,
+                    bytes: b"ABORTX".to_vec(),
+                },
+            )
+            .unwrap();
+        let abort_handle = runtime.save_buffer_async(&mut kernel, id).unwrap();
+        abort_handle.abort_before_rename();
+        let abort_res = block_on(abort_handle);
+        match abort_res {
+            Err(SdkError::Cancelled) => {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&real_path).unwrap();
+                let mut head = [0u8; 6];
+                f.read_exact(&mut head).unwrap();
+                assert_eq!(&head, b"PAGED1");
+            }
+            Ok(out) => {
+                let _ = out.commit(&mut kernel);
+            }
+            other => panic!("unexpected paged abort result: {other:?}"),
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("dream-paged-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover paged temp files: {leftovers:?}");
+
+        // 4. External modification conflict on 70 MiB paged buffer -> refused with DiskConflict!
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&real_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(100)).unwrap();
+            f.write_all(b"EXTERNAL_TOUCH").unwrap();
+            f.sync_all().unwrap();
+        }
+        assert_eq!(
+            runtime.save_buffer_async(&mut kernel, id).unwrap_err(),
+            SdkError::Kernel(KernelError::DiskConflict)
+        );
+    }
+
+    #[test]
+    fn test_sdk_v041_paged_line_count_exact_cycle_and_char_boundary_seams() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lines_70mib.txt");
+        // 70 MiB of 60-byte lines -> 1,223,339 lines + trailing 40 bytes = 73,400,320 bytes
+        let line = b"01234567890123456789012345678901234567890123456789012345678\n"; // 60 bytes
+        let total_newlines = 1_223_338usize;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).unwrap();
+            let mut batch = Vec::with_capacity(60 * 1024);
+            for _ in 0..1024 {
+                batch.extend_from_slice(line);
+            }
+            let mut rem = total_newlines;
+            while rem >= 1024 {
+                f.write_all(&batch).unwrap();
+                rem -= 1024;
+            }
+            for _ in 0..rem {
+                f.write_all(line).unwrap();
+            }
+            f.write_all(b"tail").unwrap();
+            f.sync_all().unwrap();
+        }
+        let expected_lines = total_newlines + 1; // 1,223,339
+
+        let mut kernel = Kernel::new();
+        let runtime = DreamRuntime::new(None);
+        let loaded = block_on(runtime.open_file_async(path.clone()).unwrap()).unwrap();
+        let id = loaded.attach(&mut kernel);
+
+        // 1. Immediately after open: line_count_exact MUST be false and line_count a lower bound
+        let info0 = kernel.buffer_info(id).unwrap();
+        assert!(!info0.line_count_exact, "fresh >64MiB paged buffer must not claim exact line_count");
+        assert!(info0.line_count < expected_lines);
+
+        // 2. After full scan to EOF (byte_to_pos at EOF): flips true + exact count
+        let eof = info0.byte_len;
+        let _ = kernel.byte_to_pos(id, eof, PositionEncoding::Utf8Bytes).unwrap();
+        let info1 = kernel.buffer_info(id).unwrap();
+        assert!(info1.line_count_exact, "scanned paged buffer must report line_count_exact = true");
+        assert_eq!(info1.line_count, expected_lines);
+
+        // 3. Mid-file edit invalidating checkpoints flips line_count_exact back to false
+        kernel.allow_large_file_editing(id).unwrap();
+        // Insert a 4-byte emoji + newline across a Disk/Mem seam
+        kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: 60..60,
+                    bytes: "🦀\n".as_bytes().to_vec(),
+                },
+            )
+            .unwrap();
+        let info2 = kernel.buffer_info(id).unwrap();
+        assert!(!info2.line_count_exact, "mid-file edit must flip line_count_exact back to false");
+
+        // 4. Rescanning to EOF flips true again with updated exact count (+1 newline)
+        let _ = kernel
+            .byte_to_pos(id, info2.byte_len, PositionEncoding::Utf8Bytes)
+            .unwrap();
+        let info3 = kernel.buffer_info(id).unwrap();
+        assert!(info3.line_count_exact);
+        assert_eq!(info3.line_count, expected_lines + 1);
+
+        // 5. Char-boundary step semantics across DiskRef/Mem seams, exact boundaries, mid-codepoint, 0/EOF, orphan 0x80
+        // At byte 60: DiskRef ends with '\n' (59..60), Mem has "🦀\n" (60..65), DiskRef resumes '0' at 65
+        assert_eq!(kernel.prev_char_boundary(id, 0).unwrap(), 0);
+        assert_eq!(kernel.next_char_boundary(id, info3.byte_len).unwrap(), info3.byte_len);
+        // Exact boundary 60: prev steps backward to 59 ('\n'), next steps forward to 64 (end of '🦀')
+        assert_eq!(kernel.prev_char_boundary(id, 60).unwrap(), 59);
+        assert_eq!(kernel.next_char_boundary(id, 60).unwrap(), 64);
+        // Exact boundary 64: prev steps backward to 60 (start of '🦀'), next steps forward to 65 ('\n')
+        assert_eq!(kernel.prev_char_boundary(id, 64).unwrap(), 60);
+        assert_eq!(kernel.next_char_boundary(id, 64).unwrap(), 65);
+        // Mid-codepoint inside '🦀' (61, 62, 63): prev snaps back to 60, next snaps forward to 64
+        for mid in [61usize, 62, 63] {
+            assert_eq!(kernel.prev_char_boundary(id, mid).unwrap(), 60);
+            assert_eq!(kernel.next_char_boundary(id, mid).unwrap(), 64);
+        }
+
+        // Invalid UTF-8 / orphan continuation bytes in a raw-byte buffer: strict 1-byte step, zero loop
+        let raw_id = kernel
+            .open_buffer(BufferSource::from_bytes("raw.bin", &[b'a', 0x80, 0xBF, 0xFF, b'b']))
+            .unwrap();
+        assert!(kernel.buffer_info(raw_id).unwrap().line_count_exact);
+        assert_eq!(kernel.prev_char_boundary(raw_id, 2).unwrap(), 1);
+        assert_eq!(kernel.next_char_boundary(raw_id, 1).unwrap(), 2);
+        assert_eq!(kernel.prev_char_boundary(raw_id, 4).unwrap(), 3);
+        assert_eq!(kernel.next_char_boundary(raw_id, 3).unwrap(), 4);
+    }
+
+    #[test]
+    fn test_sdk_v041_redraw_coalescer_notifies_on_cancelled_and_failed_saves_but_not_sync_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = Arc::clone(&wakes);
+        let coalescer = RedrawCoalescer::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let runtime = DreamRuntime::with_capacity(1, 1, Some(coalescer.clone()));
+        let mut kernel = Kernel::new();
+
+        // 1. Synchronous submission error (NoPathAssigned) does NOT fire notify()
+        let untitled = kernel
+            .open_buffer(BufferSource::from_bytes("u.txt", b"hi"))
+            .unwrap();
+        assert_eq!(
+            runtime.save_buffer_async(&mut kernel, untitled).unwrap_err(),
+            SdkError::Kernel(KernelError::NoPathAssigned)
+        );
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        // 2. Cancelled SaveHandle (abort_before_rename) DOES fire notify()
+        let p = dir.path().join("notify.txt");
+        std::fs::write(&p, "init").unwrap();
+        let big = vec![b'Z'; 4 * 1024 * 1024];
+        let id = kernel
+            .open_buffer(BufferSource::from_bytes_with_path("notify.txt", p.clone(), &big))
+            .unwrap();
+        let snap = kernel.snapshot_buffer(id).unwrap();
+        coalescer.begin_frame();
+        let h_cancel = runtime.save_snapshot_async(id, p.clone(), snap.clone()).unwrap();
+        h_cancel.abort_before_rename();
+        let _ = block_on(h_cancel);
+        assert!(
+            wakes.load(Ordering::Relaxed) >= 1,
+            "cancelled/completed SaveHandle must trigger RedrawCoalescer::notify()"
+        );
+
+        // 3. Failed SaveHandle (Io error writing into a directory path) DOES fire notify()
+        let before_fail = wakes.load(Ordering::Relaxed);
+        coalescer.begin_frame();
+        let dir_target = dir.path().join("is_a_dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let h_fail = runtime.save_snapshot_async(id, dir_target, snap).unwrap();
+        assert!(matches!(block_on(h_fail), Err(SdkError::Io(_))));
+        assert!(
+            wakes.load(Ordering::Relaxed) > before_fail,
+            "failed SaveHandle must trigger RedrawCoalescer::notify()"
+        );
+    }
 }

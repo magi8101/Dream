@@ -30,6 +30,9 @@ pub use dream_buffer::{
 };
 pub use handles::{BufferId, ComponentId, KernelError, KernelErrorCode, WorkspaceId};
 
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub use workspace::AsyncSavePlan;
 #[cfg(feature = "workspace")]
 pub use workspace::{
     ConflictResolution, ExternalChangeOutcome, FsEntry, FsEntryKind, WorkspaceEditGroupId,
@@ -57,7 +60,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Current kernel ABI version `(major, minor, patch)`.
-pub const KERNEL_API_VERSION: (u32, u32, u32) = (0, 1, 0);
+///
+/// Bumped to `(0, 2, 0)` in v0.4.1 for SDK-era async open/save/paged-save/journal hooks.
+pub const KERNEL_API_VERSION: (u32, u32, u32) = (0, 2, 0);
 
 /// Returns the kernel ABI version so FFI/Python/WASM hosts can detect mismatches.
 #[must_use]
@@ -126,6 +131,10 @@ impl BufferSource {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Metadata snapshot of an open buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferInfo {
@@ -135,6 +144,12 @@ pub struct BufferInfo {
     pub rev: BufferRev,
     pub byte_len: usize,
     pub line_count: usize,
+    /// `true` when `line_count` is exact. Always `true` for in-memory (`<= 64 MiB`)
+    /// buffers; for `>64 MiB` disk-paged buffers, `false` while `line_count` is a
+    /// scanned lower bound (flips `true` once a full scan reaches EOF, and flips back
+    /// to `false` on edits that invalidate checkpoints until rescanned).
+    #[serde(default = "default_true")]
+    pub line_count_exact: bool,
     pub charset: CharsetId,
     pub line_ending: LineEnding,
     pub editability: Editability,
@@ -478,6 +493,7 @@ impl Kernel {
             rev: entry.buffer.rev(),
             byte_len: entry.buffer.len(),
             line_count: entry.buffer.line_count(),
+            line_count_exact: entry.buffer.is_line_count_exact(),
             charset: entry.buffer.charset(),
             line_ending: entry.buffer.line_ending(),
             editability: entry.buffer.editability(),
@@ -489,14 +505,28 @@ impl Kernel {
 
     /// Returns an immutable, `Send + Sync` byte snapshot for `id`.
     ///
-    /// Refuses file-backed `>256 MiB` buffers with [`KernelError::NotEditableText`] so
+    /// Refuses `>64 MiB` disk-paged buffers with [`KernelError::NotEditableText`] so
     /// callers cannot OOM by materializing multi-hundred-MiB / multi-GiB files in RAM.
+    /// For `>64 MiB` buffers, use `dream-sdk`'s streaming `save_buffer_async` and
+    /// `search_buffer_async` APIs instead.
     pub fn snapshot_buffer(&mut self, id: BufferId) -> Result<KernelSnapshot, KernelError> {
         let entry = self.get_buffer_mut(id)?;
         if entry.buffer.is_file_backed() {
             return Err(KernelError::NotEditableText);
         }
         Ok(entry.snapshot())
+    }
+
+    /// Internal async bridge: captures a zero-copy streaming search handle for `>64 MiB`
+    /// disk-paged buffers (returns `Ok(None)` for in-memory buffers).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn capture_paged_async_search(
+        &self,
+        id: BufferId,
+    ) -> Result<Option<dream_buffer::PagedAsyncSearch>, KernelError> {
+        let entry = self.get_buffer(id)?;
+        Ok(entry.buffer.capture_paged_async_search())
     }
 
     /// Reads up to `count` lines starting at 0-based `start_line`.
@@ -854,32 +884,38 @@ impl Kernel {
         })
     }
 
-    /// Returns the byte offset of the previous UTF-8 character boundary before `byte`
-    /// (treating `\r\n` as a single step and falling back to 1 byte on non-UTF-8 bytes).
+    /// **Always moves backward** (step function, NOT snap-to-self): steps strictly backward
+    /// from `byte` to the start of the previous UTF-8 codepoint (or enclosing codepoint if
+    /// `byte` is mid-codepoint), treating `\r\n` as a single step.
+    ///
+    /// - Clamps `byte` to `byte_len`; returns `0` when already at `0`.
+    /// - At an exact char boundary `b > 0`, returns the **preceding** char's start (ideal
+    ///   for Left arrow / Backspace; never snaps to `b`).
+    /// - On invalid UTF-8 / orphan continuation bytes in raw-byte files, steps back 1 byte
+    ///   (never panics, never infinite-loops, O(1) across rope leaves and `Piece::Disk`/`Mem`
+    ///   seams).
     pub fn prev_char_boundary(&self, id: BufferId, byte: usize) -> Result<usize, KernelError> {
         let entry = self.get_buffer(id)?;
         let pos = byte.min(entry.buffer.len());
         if pos == 0 {
             return Ok(0);
         }
-        let win_start = pos.saturating_sub(4);
-        let window = entry.buffer.slice_bytes(win_start..pos);
-        if window.ends_with(b"\r\n") {
+        if pos >= 2 && entry.buffer.slice_bytes(pos - 2..pos) == b"\r\n" {
             return Ok(pos - 2);
         }
-        let mut back = 1usize;
-        while back < window.len() && (window[window.len() - back] & 0xC0) == 0x80 {
-            back += 1;
-        }
-        if std::str::from_utf8(&window[window.len() - back..]).is_ok() {
-            Ok(pos - back)
-        } else {
-            Ok(pos - 1)
-        }
+        Ok(entry.buffer.prev_char_boundary(pos))
     }
 
-    /// Returns the byte offset of the next UTF-8 character boundary after `byte`
-    /// (treating `\r\n` as a single step and falling back to 1 byte on non-UTF-8 bytes).
+    /// **Always moves forward** (step function, NOT snap-to-self): steps strictly forward
+    /// from `byte` to the end of the UTF-8 codepoint starting at (or enclosing) `byte`,
+    /// treating `\r\n` as a single step.
+    ///
+    /// - Clamps `byte` to `byte_len`; returns `byte_len` when already at EOF.
+    /// - At an exact char boundary `b < len`, returns the **following** char's end (ideal
+    ///   for Right arrow / Delete; never snaps to `b`).
+    /// - On invalid UTF-8 / orphan continuation bytes in raw-byte files, steps forward 1 byte
+    ///   (never panics, never infinite-loops, O(1) across rope leaves and `Piece::Disk`/`Mem`
+    ///   seams).
     pub fn next_char_boundary(&self, id: BufferId, byte: usize) -> Result<usize, KernelError> {
         let entry = self.get_buffer(id)?;
         let len = entry.buffer.len();
@@ -887,17 +923,10 @@ impl Kernel {
         if pos >= len {
             return Ok(len);
         }
-        let win_end = (pos + 4).min(len);
-        let window = entry.buffer.slice_bytes(pos..win_end);
-        if window.starts_with(b"\r\n") {
+        if pos + 2 <= len && entry.buffer.slice_bytes(pos..pos + 2) == b"\r\n" {
             return Ok(pos + 2);
         }
-        for step in 1..=window.len() {
-            if std::str::from_utf8(&window[..step]).is_ok() {
-                return Ok(pos + step);
-            }
-        }
-        Ok(pos + 1)
+        Ok(entry.buffer.next_char_boundary(pos))
     }
 
     pub(crate) fn get_buffer(&self, id: BufferId) -> Result<&BufferEntry, KernelError> {

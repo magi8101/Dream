@@ -1,4 +1,4 @@
-use crate::{DiskFingerprint, EditBuffer};
+use crate::{BufferSnapshot, DiskFingerprint, EditBuffer, PendingJournalEdit};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -261,6 +261,353 @@ pub fn flush_incremental_journal(
     }
 
     Ok(jrn_path)
+}
+
+/// Self-contained payload prepared on the UI thread in µs for off-thread crash-recovery
+/// journaling on `dream-sdk`'s reserved durable lane.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum AsyncJournalPayload {
+    Snapshot {
+        recovery_dir: PathBuf,
+        doc_id: String,
+        original_path: Option<PathBuf>,
+        snapshot: BufferSnapshot,
+        stale_journal: Option<PathBuf>,
+    },
+    Delta {
+        recovery_dir: PathBuf,
+        doc_id: String,
+        original_path: PathBuf,
+        base_fp: Option<DiskFingerprint>,
+        needs_reset: bool,
+        pending_edits: Vec<PendingJournalEdit>,
+        buf_len: usize,
+        compact_snapshot: Option<BufferSnapshot>,
+    },
+}
+
+/// Prepares an [`AsyncJournalPayload`] on the UI thread by draining `pending_journal_edits`
+/// (zero-copy `Arc<[u8]>`) or taking an O(1) CoW [`BufferSnapshot`], so all disk I/O runs
+/// off-thread on `DreamRuntime`'s durable lane.
+#[doc(hidden)]
+pub fn prepare_async_journal_flush(
+    recovery_dir: PathBuf,
+    doc_id: String,
+    original_path: Option<PathBuf>,
+    buf: &mut EditBuffer,
+) -> io::Result<AsyncJournalPayload> {
+    let Some(orig_path) = original_path else {
+        if buf.is_file_backed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot journal file-backed buffer without original path",
+            ));
+        }
+        let _ = buf.take_pending_journal_edits();
+        return Ok(AsyncJournalPayload::Snapshot {
+            recovery_dir,
+            doc_id,
+            original_path: None,
+            snapshot: buf.snapshot(),
+            stale_journal: None,
+        });
+    };
+
+    if buf.disk_fingerprint().is_none() && !buf.is_file_backed() {
+        let _ = buf.take_pending_journal_edits();
+        return Ok(AsyncJournalPayload::Snapshot {
+            recovery_dir,
+            doc_id,
+            original_path: Some(orig_path),
+            snapshot: buf.snapshot(),
+            stale_journal: None,
+        });
+    }
+
+    if buf.journal_force_snapshot() && !buf.is_file_backed() {
+        let stale_jrn = recovery_dir.join(expected_journal_filename(&doc_id));
+        let _ = buf.take_pending_journal_edits();
+        return Ok(AsyncJournalPayload::Snapshot {
+            recovery_dir,
+            doc_id,
+            original_path: Some(orig_path),
+            snapshot: buf.snapshot(),
+            stale_journal: Some(stale_jrn),
+        });
+    }
+
+    let (needs_reset, pending_edits) = buf.take_pending_journal_edits();
+    let buf_len = buf.len();
+    let compact_snapshot = if !buf.is_file_backed() && buf_len <= 8 * 1024 * 1024 {
+        Some(buf.snapshot())
+    } else {
+        None
+    };
+
+    Ok(AsyncJournalPayload::Delta {
+        recovery_dir,
+        doc_id,
+        original_path: orig_path,
+        base_fp: buf.disk_fingerprint(),
+        needs_reset,
+        pending_edits,
+        buf_len,
+        compact_snapshot,
+    })
+}
+
+impl AsyncJournalPayload {
+    /// Executes the recovery snapshot or incremental `DRMJRN03` journal write off-thread.
+    pub fn execute(self) -> io::Result<PathBuf> {
+        match self {
+            Self::Snapshot {
+                recovery_dir,
+                doc_id,
+                original_path,
+                snapshot,
+                stale_journal,
+            } => {
+                if let Some(stale) = stale_journal {
+                    let _ = clear_snapshot(&stale);
+                }
+                write_snapshot_from_snapshot(
+                    &recovery_dir,
+                    &doc_id,
+                    original_path.as_deref(),
+                    &snapshot,
+                )
+            }
+            Self::Delta {
+                recovery_dir,
+                doc_id,
+                original_path,
+                base_fp,
+                needs_reset,
+                pending_edits,
+                buf_len,
+                compact_snapshot,
+            } => {
+                let base_fp = match base_fp {
+                    Some(fp) => fp,
+                    None => DiskFingerprint::from_path(&original_path)?,
+                };
+                if let Ok(meta) = fs::symlink_metadata(&recovery_dir)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to write recovery journal into symlink directory",
+                    ));
+                }
+                fs::create_dir_all(&recovery_dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&recovery_dir, fs::Permissions::from_mode(0o700));
+                }
+
+                let jrn_path = recovery_dir.join(expected_journal_filename(&doc_id));
+                if needs_reset || !jrn_path.exists() {
+                    let header = JournalHeader {
+                        doc_id: doc_id.clone(),
+                        original_path: original_path.clone(),
+                        base_fingerprint: base_fp,
+                    };
+                    let header_bytes = serde_json::to_vec(&header)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let header_len = u32::try_from(header_bytes.len()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "journal header too large")
+                    })?;
+                    let header_len_bytes = header_len.to_le_bytes();
+                    let mut hasher = crate::hash::Sha256::new();
+                    hasher.update(&header_len_bytes);
+                    hasher.update(&header_bytes);
+                    let digest = hasher.finalize();
+
+                    let chunks: [&[u8]; 4] =
+                        [MAGIC_JOURNAL_V3, &digest, &header_len_bytes, &header_bytes];
+                    dream_platform::atomic_write_chunks(&jrn_path, chunks).map_err(|e| match e {
+                        dream_platform::SaveError::Io(err) => err,
+                        other => io::Error::other(other.to_string()),
+                    })?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&jrn_path, fs::Permissions::from_mode(0o600));
+                    }
+                }
+
+                if !pending_edits.is_empty() {
+                    const MAX_JOURNAL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+                    let estimated_payload_bytes: u64 = pending_edits
+                        .iter()
+                        .map(|e| 20u64 + e.inserted.len() as u64)
+                        .sum::<u64>()
+                        .saturating_add(4);
+                    let existing_len = fs::metadata(&jrn_path).map(|m| m.len()).unwrap_or(0);
+                    let compact_threshold = (buf_len as u64).saturating_mul(2).max(256 * 1024);
+                    if let Some(ref snap) = compact_snapshot
+                        && existing_len.saturating_add(estimated_payload_bytes) > compact_threshold
+                    {
+                        let _ = clear_snapshot(&jrn_path);
+                        return write_snapshot_from_snapshot(
+                            &recovery_dir,
+                            &doc_id,
+                            Some(&original_path),
+                            snap,
+                        );
+                    }
+
+                    let mut file = dream_platform::open_append_nofollow(&jrn_path)?;
+                    let has_large_edit = pending_edits
+                        .iter()
+                        .any(|e| e.inserted.len() > MAX_JOURNAL_CHUNK_BYTES)
+                        || estimated_payload_bytes > MAX_JOURNAL_CHUNK_BYTES as u64;
+                    if !has_large_edit {
+                        let count = u32::try_from(pending_edits.len()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "too many journal deltas")
+                        })?;
+                        let count_bytes = count.to_le_bytes();
+                        let rec_len = u32::try_from(estimated_payload_bytes).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "journal record too large")
+                        })?;
+                        let mut hasher = crate::hash::Sha256::new();
+                        hasher.update(&count_bytes);
+                        for e in &pending_edits {
+                            hasher.update(&(e.deleted_range.start as u64).to_le_bytes());
+                            hasher.update(&(e.deleted_range.end as u64).to_le_bytes());
+                            hasher.update(&(e.inserted.len() as u32).to_le_bytes());
+                            hasher.update(&e.inserted);
+                        }
+                        let rec_digest = hasher.finalize();
+                        file.write_all(&rec_len.to_le_bytes())?;
+                        file.write_all(&rec_digest)?;
+                        file.write_all(&count_bytes)?;
+                        for e in &pending_edits {
+                            file.write_all(&(e.deleted_range.start as u64).to_le_bytes())?;
+                            file.write_all(&(e.deleted_range.end as u64).to_le_bytes())?;
+                            file.write_all(&(e.inserted.len() as u32).to_le_bytes())?;
+                            file.write_all(&e.inserted)?;
+                        }
+                    } else {
+                        let one_bytes = 1u32.to_le_bytes();
+                        for e in &pending_edits {
+                            if e.inserted.is_empty() {
+                                let rec_len = 24u32;
+                                let start_b = (e.deleted_range.start as u64).to_le_bytes();
+                                let end_b = (e.deleted_range.end as u64).to_le_bytes();
+                                let ins_b = 0u32.to_le_bytes();
+                                let mut hasher = crate::hash::Sha256::new();
+                                hasher.update(&one_bytes);
+                                hasher.update(&start_b);
+                                hasher.update(&end_b);
+                                hasher.update(&ins_b);
+                                let rec_digest = hasher.finalize();
+                                file.write_all(&rec_len.to_le_bytes())?;
+                                file.write_all(&rec_digest)?;
+                                file.write_all(&one_bytes)?;
+                                file.write_all(&start_b)?;
+                                file.write_all(&end_b)?;
+                                file.write_all(&ins_b)?;
+                                continue;
+                            }
+                            let mut offset = 0usize;
+                            while offset < e.inserted.len() {
+                                let chunk_end =
+                                    (offset + MAX_JOURNAL_CHUNK_BYTES).min(e.inserted.len());
+                                let slice = &e.inserted[offset..chunk_end];
+                                let chunk_start = e.deleted_range.start + offset;
+                                let chunk_del_end = if offset == 0 {
+                                    e.deleted_range.end
+                                } else {
+                                    chunk_start
+                                };
+                                let start_b = (chunk_start as u64).to_le_bytes();
+                                let end_b = (chunk_del_end as u64).to_le_bytes();
+                                let ins_b = (slice.len() as u32).to_le_bytes();
+                                let rec_len = (24 + slice.len()) as u32;
+                                let mut hasher = crate::hash::Sha256::new();
+                                hasher.update(&one_bytes);
+                                hasher.update(&start_b);
+                                hasher.update(&end_b);
+                                hasher.update(&ins_b);
+                                hasher.update(slice);
+                                let rec_digest = hasher.finalize();
+                                file.write_all(&rec_len.to_le_bytes())?;
+                                file.write_all(&rec_digest)?;
+                                file.write_all(&one_bytes)?;
+                                file.write_all(&start_b)?;
+                                file.write_all(&end_b)?;
+                                file.write_all(&ins_b)?;
+                                file.write_all(slice)?;
+                                offset = chunk_end;
+                            }
+                        }
+                    }
+                    file.sync_data()?;
+                }
+                Ok(jrn_path)
+            }
+        }
+    }
+}
+
+fn write_snapshot_from_snapshot(
+    recovery_dir: &Path,
+    doc_id: &str,
+    original_path: Option<&Path>,
+    snapshot: &BufferSnapshot,
+) -> io::Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(recovery_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write recovery snapshot into symlink directory",
+        ));
+    }
+    fs::create_dir_all(recovery_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(recovery_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let meta = RecoveryMeta {
+        doc_id: doc_id.to_owned(),
+        original_path: original_path.map(Path::to_path_buf),
+    };
+    let meta_bytes =
+        serde_json::to_vec(&meta).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let meta_len = u32::try_from(meta_bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "recovery metadata too large"))?;
+    let meta_len_bytes = meta_len.to_le_bytes();
+
+    let mut hasher = crate::hash::Sha256::new();
+    hasher.update(&meta_len_bytes);
+    hasher.update(&meta_bytes);
+    for chunk in snapshot.chunks() {
+        hasher.update(chunk);
+    }
+    let digest = hasher.finalize();
+
+    let snap_path = recovery_dir.join(expected_snapshot_filename(doc_id));
+    let header_chunks: [&[u8]; 4] = [MAGIC, &digest, &meta_len_bytes, &meta_bytes];
+    dream_platform::atomic_write_chunks(
+        &snap_path,
+        header_chunks.into_iter().chain(snapshot.chunks()),
+    )
+    .map_err(|e| match e {
+        dream_platform::SaveError::Io(err) => err,
+        other => io::Error::other(other.to_string()),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(snap_path)
 }
 
 /// A validated pending crash-recovery snapshot or delta journal loaded from disk.

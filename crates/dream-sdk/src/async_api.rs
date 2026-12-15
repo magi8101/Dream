@@ -40,9 +40,11 @@
 //! ```
 
 use dream_buffer::recovery::{PendingRecovery, scan_pending_recoveries};
-use dream_buffer::{BufferRev, DiskFingerprint, EditBuffer};
-use dream_kernel::{BufferId, FsEntry, FsEntryKind, Kernel, KernelError, KernelSnapshot};
-use std::collections::{HashMap, VecDeque};
+use dream_buffer::{BufferRev, DiskFingerprint, EditBuffer, PagedSaveError};
+use dream_kernel::{
+    AsyncSavePlan, BufferId, FsEntry, FsEntryKind, Kernel, KernelError, KernelSnapshot,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -127,6 +129,10 @@ impl CancelToken {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn as_atomic(&self) -> &AtomicBool {
+        &self.cancelled
     }
 }
 
@@ -230,6 +236,9 @@ pub enum CoalesceKey {
     DiskCheck(BufferId),
     /// Cancels superseded reload requests for this buffer.
     Reload(BufferId),
+    /// Coalesces repeated queued saves for the same buffer on the reserved durable lane
+    /// (latest queued state wins; in-flight saves for the same buffer run strictly in FIFO order).
+    Save(BufferId),
 }
 
 struct TaskSlot<T> {
@@ -283,6 +292,13 @@ impl<T> TaskShared<T> {
 /// For read/search/scan operations, dropping an incomplete `AsyncTask` cooperatively
 /// cancels the background job. For durable writes (see [`SaveHandle`]), dropping detaches
 /// to completion so a UI unmount never leaves a torn file.
+///
+/// **Redraw wakeup:** When [`DreamRuntime`] is constructed with `Some(redraw)`,
+/// [`RedrawCoalescer::notify`] fires automatically on **every** terminal outcome of an
+/// accepted `AsyncTask` (`Ok`, `Err(SdkError::Cancelled)`, `Err(SdkError::Kernel(_))`,
+/// and `Err(SdkError::Io(_))`). Synchronous submission errors returned before queueing
+/// (`SdkError::QueueFull`, `SdkError::Shutdown`, immediate `KernelError`) return directly
+/// on the UI thread without calling `notify()`.
 pub struct AsyncTask<T> {
     shared: Arc<TaskShared<T>>,
     cancel: CancelToken,
@@ -362,13 +378,21 @@ impl<T> Drop for AsyncTask<T> {
 
 /// Handle to an off-thread atomic file save.
 ///
-/// **Durability contract:**
+/// **Durability & wakeup contract:**
 /// - **Dropping a `SaveHandle` detaches to completion** — the background worker still
-///   finishes the atomic write + `sync_all` + `rename(2)` cleanly so a tab switch or UI
-///   unmount can never discard a user's save or leave a torn file.
+///   finishes the atomic write + `sync_all` + `rename(2)` cleanly (including across
+///   [`DreamRuntime::shutdown`] / [`Drop`]) so a tab switch or app exit never loses a save
+///   or leaves a torn file.
 /// - Calling [`Self::abort_before_rename`] explicitly opts in to aborting **only** during
 ///   the `O_EXCL` temp-file streaming phase (unlinking the temp file, leaving the target
 ///   untouched). Once `rename(2)` begins, cancellation is ignored.
+/// - **Redraw wakeup:** When [`DreamRuntime`] is constructed with `Some(redraw)`,
+///   [`RedrawCoalescer::notify`] fires automatically on **every** terminal outcome of an
+///   accepted `SaveHandle` (`Ok(SaveOutcome)`, `Err(SdkError::Cancelled)`,
+///   `Err(SdkError::Kernel(_))`, and `Err(SdkError::Io(_))`) so a sleeping GUI/TUI frame
+///   loop wakes up to poll [`Self::try_take`]. Synchronous submission errors returned
+///   before queueing (e.g. `Shutdown`, immediate `DiskConflict`, or `QueueFull` on
+///   non-durable jobs) return directly on the UI thread without calling `notify()`.
 #[derive(Debug)]
 pub struct SaveHandle {
     task: AsyncTask<SaveOutcome>,
@@ -461,14 +485,26 @@ pub enum DiskCheckResult {
 
 struct QueuedJob {
     key: Option<CoalesceKey>,
+    durable_buffer_id: Option<BufferId>,
     cancel: CancelToken,
     run: Box<dyn FnOnce() + Send>,
     on_cancel: Box<dyn FnOnce() + Send>,
 }
 
 struct PoolState {
-    queue: VecDeque<QueuedJob>,
+    /// Reserved high-priority durable lane for saves and crash-recovery journal flushes.
+    /// Never subject to `max_queue` (`QueueFull`) and always drained to completion on shutdown.
+    durable_queue: VecDeque<QueuedJob>,
+    /// Bounded general lane for reads, searches, directory scans, and explorer actions.
+    general_queue: VecDeque<QueuedJob>,
+    /// Buffers with an in-flight durable operation (strictly serializes saves & journal
+    /// flushes per buffer so two writes never rename out of order).
+    active_durable_buffers: HashSet<BufferId>,
     shutdown: bool,
+    /// Shared cancellation token tripped immediately on runtime shutdown so in-flight
+    /// non-durable jobs (searches, directory scans, opens) abort quickly and free workers
+    /// to drain `durable_queue`.
+    non_durable_shutdown: CancelToken,
     max_queue: usize,
     /// Tracks the active search generation + cancel token per buffer so a newer
     /// search cancels any in-flight search and suppresses stale results.
@@ -482,7 +518,9 @@ struct PoolShared {
 
 /// Bounded, coalescing background worker pool powering `dream-sdk`'s async GUI APIs.
 ///
-/// Spawns `2..=4` worker threads on creation and joins them cleanly on [`Drop`].
+/// Spawns `2..=4` worker threads on creation with a **reserved durable lane** for saves
+/// and journal flushes (never rejected with `QueueFull`, always drained on [`Self::shutdown`]
+/// and [`Drop`]) and a bounded general lane for search/explorer work.
 pub struct DreamRuntime {
     shared: Arc<PoolShared>,
     redraw: Option<RedrawCoalescer>,
@@ -500,7 +538,7 @@ impl fmt::Debug for DreamRuntime {
 
 impl DreamRuntime {
     /// Creates a runtime with `available_parallelism().clamp(2, 4)` workers and a
-    /// bounded queue of [`DEFAULT_MAX_QUEUED_JOBS`] (`64`) jobs.
+    /// bounded general queue of [`DEFAULT_MAX_QUEUED_JOBS`] (`64`) jobs.
     #[must_use]
     pub fn new(redraw: Option<RedrawCoalescer>) -> Self {
         let workers = thread::available_parallelism()
@@ -509,7 +547,10 @@ impl DreamRuntime {
         Self::with_capacity(workers, DEFAULT_MAX_QUEUED_JOBS, redraw)
     }
 
-    /// Creates a runtime with an explicit worker count (`>= 1`) and queue bound (`>= 1`).
+    /// Creates a runtime with an explicit worker count (`>= 1`) and general queue bound (`>= 1`).
+    ///
+    /// Saves and crash-recovery journal flushes run on a separate reserved durable lane
+    /// and are never rejected by `max_queue`.
     #[must_use]
     pub fn with_capacity(
         num_workers: usize,
@@ -520,8 +561,11 @@ impl DreamRuntime {
         let max_queue = max_queue.max(1);
         let shared = Arc::new(PoolShared {
             state: Mutex::new(PoolState {
-                queue: VecDeque::with_capacity(max_queue.min(64)),
+                durable_queue: VecDeque::new(),
+                general_queue: VecDeque::with_capacity(max_queue.min(64)),
+                active_durable_buffers: HashSet::new(),
                 shutdown: false,
+                non_durable_shutdown: CancelToken::new(),
                 max_queue,
                 active_searches: HashMap::new(),
             }),
@@ -545,6 +589,34 @@ impl DreamRuntime {
         }
     }
 
+    /// Gracefully shuts down the runtime: cancels queued and in-flight non-durable work
+    /// (searches, directory scans, loads) so shutdown stays fast, **drains all queued and
+    /// in-flight durable saves and journal flushes to completion**, and joins worker threads.
+    ///
+    /// Idempotent and also invoked automatically on [`Drop`].
+    pub fn shutdown(&mut self) {
+        if self.workers.is_empty() {
+            return;
+        }
+        let cancelled_general = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            state.non_durable_shutdown.cancel();
+            for (_, (_, tok)) in state.active_searches.drain() {
+                tok.cancel();
+            }
+            self.shared.cv.notify_all();
+            std::mem::take(&mut state.general_queue)
+        };
+        for job in cancelled_general {
+            job.cancel.cancel();
+            (job.on_cancel)();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
     fn submit<T, F>(
         &self,
         key: Option<CoalesceKey>,
@@ -553,7 +625,7 @@ impl DreamRuntime {
     ) -> Result<AsyncTask<T>, SdkError>
     where
         T: Send + 'static,
-        F: FnOnce(&CancelToken) -> Result<T, SdkError> + Send + 'static,
+        F: FnOnce(&CancelToken, &CancelToken) -> Result<T, SdkError> + Send + 'static,
     {
         let cancel = CancelToken::new();
         let task_shared = TaskShared::<T>::new(self.redraw.clone());
@@ -561,38 +633,40 @@ impl DreamRuntime {
         let shared_for_cancel = Arc::clone(&task_shared);
         let cancel_for_run = cancel.clone();
 
-        let job = QueuedJob {
-            key: key.clone(),
-            cancel: cancel.clone(),
-            run: Box::new(move || {
-                let res = work(&cancel_for_run);
-                shared_for_run.complete(res);
-            }),
-            on_cancel: Box::new(move || {
-                shared_for_cancel.complete(Err(SdkError::Cancelled));
-            }),
-        };
-
         let mut superseded: Vec<QueuedJob> = Vec::new();
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
                 return Err(SdkError::Shutdown);
             }
+            let shutdown_tok = state.non_durable_shutdown.clone();
+            let job = QueuedJob {
+                key: key.clone(),
+                durable_buffer_id: None,
+                cancel: cancel.clone(),
+                run: Box::new(move || {
+                    let res = work(&cancel_for_run, &shutdown_tok);
+                    shared_for_run.complete(res);
+                }),
+                on_cancel: Box::new(move || {
+                    shared_for_cancel.complete(Err(SdkError::Cancelled));
+                }),
+            };
+
             // Keyed coalescing: evict superseded queued jobs with the same key BEFORE
             // checking queue capacity so rapid explorer/search bursts stay responsive.
             if let Some(ref k) = key {
-                let mut kept = VecDeque::with_capacity(state.queue.len());
-                while let Some(existing) = state.queue.pop_front() {
+                let mut kept = VecDeque::with_capacity(state.general_queue.len());
+                while let Some(existing) = state.general_queue.pop_front() {
                     if existing.key.as_ref() == Some(k) {
                         superseded.push(existing);
                     } else {
                         kept.push_back(existing);
                     }
                 }
-                state.queue = kept;
+                state.general_queue = kept;
             }
-            if state.queue.len() >= state.max_queue {
+            if state.general_queue.len() >= state.max_queue {
                 drop(state);
                 for old in superseded {
                     old.cancel.cancel();
@@ -600,7 +674,7 @@ impl DreamRuntime {
                 }
                 return Err(SdkError::QueueFull);
             }
-            state.queue.push_back(job);
+            state.general_queue.push_back(job);
             self.shared.cv.notify_one();
         }
 
@@ -617,16 +691,86 @@ impl DreamRuntime {
         })
     }
 
+    /// Submits a durable job (file save or crash-recovery journal flush) on the reserved
+    /// high-priority `durable_queue` lane:
+    /// - Never rejected with [`SdkError::QueueFull`].
+    /// - Always prioritized ahead of `general_queue` and drained to completion on shutdown.
+    /// - Strictly serialized per `buffer_id` so two writes to the same buffer never race.
+    /// - If `key` is `Some(CoalesceKey::Save(id))`, supersedes any older not-yet-started
+    ///   queued save for `id` so the latest state wins cleanly.
+    fn submit_durable<T, F>(
+        &self,
+        key: Option<CoalesceKey>,
+        buffer_id: Option<BufferId>,
+        work: F,
+    ) -> Result<AsyncTask<T>, SdkError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&CancelToken) -> Result<T, SdkError> + Send + 'static,
+    {
+        let cancel = CancelToken::new();
+        let task_shared = TaskShared::<T>::new(self.redraw.clone());
+        let shared_for_run = Arc::clone(&task_shared);
+        let shared_for_cancel = Arc::clone(&task_shared);
+        let cancel_for_run = cancel.clone();
+
+        let job = QueuedJob {
+            key: key.clone(),
+            durable_buffer_id: buffer_id,
+            cancel: cancel.clone(),
+            run: Box::new(move || {
+                let res = work(&cancel_for_run);
+                shared_for_run.complete(res);
+            }),
+            on_cancel: Box::new(move || {
+                shared_for_cancel.complete(Err(SdkError::Cancelled));
+            }),
+        };
+
+        let mut superseded: Vec<QueuedJob> = Vec::new();
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return Err(SdkError::Shutdown);
+            }
+            if let Some(ref k) = key {
+                let mut kept = VecDeque::with_capacity(state.durable_queue.len());
+                while let Some(existing) = state.durable_queue.pop_front() {
+                    if existing.key.as_ref() == Some(k) {
+                        superseded.push(existing);
+                    } else {
+                        kept.push_back(existing);
+                    }
+                }
+                state.durable_queue = kept;
+            }
+            state.durable_queue.push_back(job);
+            self.shared.cv.notify_all();
+        }
+
+        for old in superseded {
+            old.cancel.cancel();
+            (old.on_cancel)();
+        }
+
+        Ok(AsyncTask {
+            shared: task_shared,
+            cancel,
+            cancel_on_drop: false,
+            completed: false,
+        })
+    }
+
     /// Loads `path` off-thread (including streaming UTF-8 validation or O(1) `>64 MiB`
     /// `PagedFile` setup). Call [`LoadedFile::attach`] on the UI thread to register it
     /// in [`Kernel`] with zero double-read.
     pub fn open_file_async(&self, path: PathBuf) -> Result<AsyncTask<LoadedFile>, SdkError> {
-        self.submit(None, true, move |cancel| {
-            if cancel.is_cancelled() {
+        self.submit(None, true, move |cancel, shutdown| {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
                 return Err(SdkError::Cancelled);
             }
             let buffer = EditBuffer::load_path(&path)?;
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
                 return Err(SdkError::Cancelled);
             }
             Ok(LoadedFile { path, buffer })
@@ -639,23 +783,29 @@ impl DreamRuntime {
         buffer_id: BufferId,
         path: PathBuf,
     ) -> Result<AsyncTask<LoadedFile>, SdkError> {
-        self.submit(Some(CoalesceKey::Reload(buffer_id)), true, move |cancel| {
-            if cancel.is_cancelled() {
-                return Err(SdkError::Cancelled);
-            }
-            let buffer = EditBuffer::load_path(&path)?;
-            if cancel.is_cancelled() {
-                return Err(SdkError::Cancelled);
-            }
-            Ok(LoadedFile { path, buffer })
-        })
+        self.submit(
+            Some(CoalesceKey::Reload(buffer_id)),
+            true,
+            move |cancel, shutdown| {
+                if cancel.is_cancelled() || shutdown.is_cancelled() {
+                    return Err(SdkError::Cancelled);
+                }
+                let buffer = EditBuffer::load_path(&path)?;
+                if cancel.is_cancelled() || shutdown.is_cancelled() {
+                    return Err(SdkError::Cancelled);
+                }
+                Ok(LoadedFile { path, buffer })
+            },
+        )
     }
 
-    /// Atomically writes `snapshot` to `path` off-thread using an `O_EXCL` `0600` sibling
-    /// temp file + `sync_all` + `rename(2)`.
+    /// Atomically writes `snapshot` to `path` off-thread on the **reserved durable lane**
+    /// using an `O_EXCL` `0600` sibling temp file + `sync_all` + `rename(2)`.
     ///
-    /// Dropping the returned [`SaveHandle`] **detaches to completion** (never tears the file);
-    /// call [`SaveHandle::abort_before_rename`] to explicitly opt into pre-commit abort.
+    /// - Never rejected with [`SdkError::QueueFull`] under search/explorer load.
+    /// - Dropping the returned [`SaveHandle`] **detaches to completion** (even across
+    ///   [`DreamRuntime::shutdown`] / [`Drop`]).
+    /// - Call [`SaveHandle::abort_before_rename`] to explicitly opt into pre-commit abort.
     pub fn save_snapshot_async(
         &self,
         buffer_id: BufferId,
@@ -663,39 +813,188 @@ impl DreamRuntime {
         snapshot: KernelSnapshot,
     ) -> Result<SaveHandle, SdkError> {
         let saved_rev = snapshot.rev;
-        let task = self.submit(None, false, move |cancel| {
-            let fingerprint =
-                atomic_write_cancellable_before_rename(&path, &snapshot.bytes, cancel)?;
-            Ok(SaveOutcome {
-                buffer_id,
-                saved_rev,
-                path,
-                fingerprint,
-            })
-        })?;
+        let task =
+            self.submit_durable(Some(CoalesceKey::Save(buffer_id)), Some(buffer_id), move |cancel| {
+                let fingerprint =
+                    atomic_write_cancellable_before_rename(&path, &snapshot.bytes, cancel)?;
+                Ok(SaveOutcome {
+                    buffer_id,
+                    saved_rev,
+                    path,
+                    fingerprint,
+                })
+            })?;
         Ok(SaveHandle { task })
     }
 
-    /// Captures an O(1) [`KernelSnapshot`] of an in-memory buffer (`<= 64 MiB`), verifies
-    /// it has a path and no unresolved disk conflict, and dispatches an off-thread atomic save.
+    /// Validates all kernel save safety guards on the UI thread (parent-directory TOCTOU,
+    /// symlink-retarget, external conflict, editability) and dispatches an off-thread
+    /// atomic save on the **reserved durable lane** for **both `<= 64 MiB` in-memory and
+    /// `> 64 MiB` disk-paged (`F5`-enabled) buffers**.
     ///
-    /// When the returned [`SaveHandle`] completes, call [`SaveOutcome::commit`] on the UI
-    /// thread to update kernel metadata cleanly (preserving dirty state if the user typed
-    /// while the save was streaming).
+    /// - Never rejected with [`SdkError::QueueFull`] under search/explorer bursts.
+    /// - Repeated queued saves for the same buffer coalesce cleanly (latest state wins);
+    ///   in-flight saves for the same buffer are strictly serialized.
+    /// - Paged buffers stream `[Piece::Disk + Piece::Mem]` in 64 KiB chunks at flat ~4 MB
+    ///   RSS while preserving symlinks (`truename` routing) and supporting
+    ///   [`SaveHandle::abort_before_rename`].
+    /// - Call [`SaveOutcome::commit`] on the UI thread when complete to update kernel
+    ///   metadata, rebase paged handles cleanly, and preserve dirty state if newer edits
+    ///   arrived mid-save.
     pub fn save_buffer_async(
         &self,
         kernel: &mut Kernel,
         id: BufferId,
     ) -> Result<SaveHandle, SdkError> {
-        let info = kernel.buffer_info(id)?;
-        if info.has_disk_conflict {
-            return Err(SdkError::Kernel(KernelError::DiskConflict));
+        let plan = kernel.prepare_async_save(id)?;
+        let task = match plan {
+            AsyncSavePlan::InMemory {
+                buffer_id,
+                saved_rev,
+                path,
+                snapshot,
+                expected_fp,
+                stat_unchanged_and_safe,
+            } => self.submit_durable(
+                Some(CoalesceKey::Save(buffer_id)),
+                Some(buffer_id),
+                move |cancel| {
+                    if !stat_unchanged_and_safe
+                        && let (Some(expected), Ok(on_disk_fp)) =
+                            (expected_fp, DiskFingerprint::from_path(&path))
+                        && on_disk_fp != expected
+                    {
+                        return Err(SdkError::Kernel(KernelError::DiskConflict));
+                    }
+                    let fingerprint =
+                        atomic_write_cancellable_before_rename(&path, &snapshot.bytes, cancel)?;
+                    Ok(SaveOutcome {
+                        buffer_id,
+                        saved_rev,
+                        path,
+                        fingerprint,
+                    })
+                },
+            )?,
+            AsyncSavePlan::Paged {
+                buffer_id,
+                saved_rev,
+                path,
+                paged_save,
+            } => self.submit_durable(
+                Some(CoalesceKey::Save(buffer_id)),
+                Some(buffer_id),
+                move |cancel| {
+                    let res = paged_save
+                        .execute_cancellable(&path, cancel.as_atomic())
+                        .map_err(|e| match e {
+                            PagedSaveError::Cancelled => SdkError::Cancelled,
+                            PagedSaveError::Conflict => SdkError::Kernel(KernelError::DiskConflict),
+                            PagedSaveError::Io(io_err) => SdkError::Io(io_err.to_string()),
+                        })?;
+                    Ok(SaveOutcome {
+                        buffer_id,
+                        saved_rev,
+                        path,
+                        fingerprint: res.fingerprint,
+                    })
+                },
+            )?,
+        };
+        Ok(SaveHandle { task })
+    }
+
+    /// Flushes unflushed crash-recovery deltas (`DRMJRN03`) or a recovery snapshot
+    /// (`DRMRCV01`) for `id` off-thread on the **reserved durable lane**.
+    ///
+    /// Protected identically to [`Self::save_buffer_async`]: never gets `QueueFull`,
+    /// strictly serialized in FIFO order per buffer (never drops delta batches), and
+    /// drained to completion on [`Self::shutdown`] / [`Drop`].
+    pub fn flush_journal_async(
+        &self,
+        kernel: &mut Kernel,
+        id: BufferId,
+        recovery_dir: PathBuf,
+        doc_id: String,
+    ) -> Result<AsyncTask<PathBuf>, SdkError> {
+        let payload = kernel.prepare_async_journal_flush(id, recovery_dir, doc_id)?;
+        self.submit_durable(None, Some(id), move |_cancel| {
+            let path = payload.execute()?;
+            Ok(path)
+        })
+    }
+
+    /// Searches any buffer (`<= 64 MiB` in-memory OR `> 64 MiB` disk-paged) for `needle`
+    /// off-thread in 64 KiB chunks (checking [`CancelToken`] every 64 KiB).
+    ///
+    /// **Auto-superseding:** starting a new search on `buffer_id` automatically cancels any
+    /// prior queued or in-flight search for that buffer so stale/partial results are never
+    /// published. For `> 64 MiB` paged buffers, streams directly from a zero-copy
+    /// `PieceTree` clone at flat ~128 KiB scratch RAM.
+    pub fn search_buffer_async(
+        &self,
+        kernel: &mut Kernel,
+        buffer_id: BufferId,
+        start_offset: usize,
+        needle: Vec<u8>,
+        wrap: bool,
+    ) -> Result<AsyncTask<Option<usize>>, SdkError> {
+        if let Some(paged_search) = kernel.capture_paged_async_search(buffer_id)? {
+            let cancel = CancelToken::new();
+            let search_gen = {
+                let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.shutdown {
+                    return Err(SdkError::Shutdown);
+                }
+                let next_gen = if let Some((prev_gen, prev_cancel)) =
+                    state.active_searches.get(&buffer_id)
+                {
+                    prev_cancel.cancel();
+                    prev_gen.wrapping_add(1)
+                } else {
+                    1
+                };
+                state
+                    .active_searches
+                    .insert(buffer_id, (next_gen, cancel.clone()));
+                next_gen
+            };
+
+            let pool = Arc::clone(&self.shared);
+            let outer_cancel = cancel.clone();
+            return self.submit(
+                Some(CoalesceKey::Search(buffer_id)),
+                true,
+                move |job_cancel, shutdown| {
+                    let is_stale = || {
+                        if job_cancel.is_cancelled()
+                            || outer_cancel.is_cancelled()
+                            || shutdown.is_cancelled()
+                        {
+                            return true;
+                        }
+                        let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state
+                            .active_searches
+                            .get(&buffer_id)
+                            .is_some_and(|(cur_gen, _)| *cur_gen != search_gen)
+                    };
+                    if is_stale() {
+                        return Err(SdkError::Cancelled);
+                    }
+                    let found = paged_search
+                        .search_cancellable(start_offset, &needle, wrap, &is_stale)
+                        .map_err(|_| SdkError::Cancelled)?;
+                    if is_stale() {
+                        return Err(SdkError::Cancelled);
+                    }
+                    Ok(found)
+                },
+            );
         }
-        let path = info
-            .path
-            .ok_or(SdkError::Kernel(KernelError::NoPathAssigned))?;
-        let snapshot = kernel.snapshot_buffer(id)?;
-        self.save_snapshot_async(id, path, snapshot)
+
+        let snapshot = kernel.snapshot_buffer(buffer_id)?;
+        self.search_snapshot_async(buffer_id, snapshot, start_offset, needle, wrap)
     }
 
     /// Searches `snapshot` for `needle` off-thread in 64 KiB chunks (checking [`CancelToken`]
@@ -735,27 +1034,40 @@ impl DreamRuntime {
 
         let pool = Arc::clone(&self.shared);
         let outer_cancel = cancel.clone();
-        let task = self.submit(Some(CoalesceKey::Search(buffer_id)), true, move |job_cancel| {
-            let is_stale = || {
-                if job_cancel.is_cancelled() || outer_cancel.is_cancelled() {
-                    return true;
-                }
-                let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                state
-                    .active_searches
-                    .get(&buffer_id)
-                    .is_some_and(|(cur_gen, _)| *cur_gen != search_gen)
-            };
+        let task = self.submit(
+            Some(CoalesceKey::Search(buffer_id)),
+            true,
+            move |job_cancel, shutdown| {
+                let is_stale = || {
+                    if job_cancel.is_cancelled()
+                        || outer_cancel.is_cancelled()
+                        || shutdown.is_cancelled()
+                    {
+                        return true;
+                    }
+                    let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state
+                        .active_searches
+                        .get(&buffer_id)
+                        .is_some_and(|(cur_gen, _)| *cur_gen != search_gen)
+                };
 
-            if is_stale() {
-                return Err(SdkError::Cancelled);
-            }
-            let found = search_bytes_cancellable(&snapshot.bytes, start_offset, &needle, wrap, &is_stale)?;
-            if is_stale() {
-                return Err(SdkError::Cancelled);
-            }
-            Ok(found)
-        })?;
+                if is_stale() {
+                    return Err(SdkError::Cancelled);
+                }
+                let found = search_bytes_cancellable(
+                    &snapshot.bytes,
+                    start_offset,
+                    &needle,
+                    wrap,
+                    &is_stale,
+                )?;
+                if is_stale() {
+                    return Err(SdkError::Cancelled);
+                }
+                Ok(found)
+            },
+        )?;
         Ok(task)
     }
 
@@ -765,13 +1077,13 @@ impl DreamRuntime {
     /// Coalesced per `dir`: duplicate queued scans for the same directory are deduplicated.
     pub fn list_directory_async(&self, dir: PathBuf) -> Result<AsyncTask<Vec<FsEntry>>, SdkError> {
         let key = CoalesceKey::ListDir(dir.clone());
-        self.submit(Some(key), true, move |cancel| {
-            if cancel.is_cancelled() {
+        self.submit(Some(key), true, move |cancel, shutdown| {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
                 return Err(SdkError::Cancelled);
             }
             let mut entries = Vec::new();
             for item in fs::read_dir(&dir)? {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || shutdown.is_cancelled() {
                     return Err(SdkError::Cancelled);
                 }
                 let item = item?;
@@ -821,22 +1133,28 @@ impl DreamRuntime {
         path: PathBuf,
         expected: Option<DiskFingerprint>,
     ) -> Result<AsyncTask<DiskCheckResult>, SdkError> {
-        self.submit(Some(CoalesceKey::DiskCheck(buffer_id)), true, move |cancel| {
-            if cancel.is_cancelled() {
-                return Err(SdkError::Cancelled);
-            }
-            match DiskFingerprint::from_path(&path) {
-                Ok(fp) => {
-                    if expected == Some(fp) {
-                        Ok(DiskCheckResult::Unchanged)
-                    } else {
-                        Ok(DiskCheckResult::Changed(fp))
-                    }
+        self.submit(
+            Some(CoalesceKey::DiskCheck(buffer_id)),
+            true,
+            move |cancel, shutdown| {
+                if cancel.is_cancelled() || shutdown.is_cancelled() {
+                    return Err(SdkError::Cancelled);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DiskCheckResult::Missing),
-                Err(e) => Err(SdkError::Io(e.to_string())),
-            }
-        })
+                match DiskFingerprint::from_path(&path) {
+                    Ok(fp) => {
+                        if expected == Some(fp) {
+                            Ok(DiskCheckResult::Unchanged)
+                        } else {
+                            Ok(DiskCheckResult::Changed(fp))
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(DiskCheckResult::Missing)
+                    }
+                    Err(e) => Err(SdkError::Io(e.to_string())),
+                }
+            },
+        )
     }
 
     /// Scans `recovery_dir` off-thread for checksum-verified crash-recovery snapshots
@@ -845,12 +1163,12 @@ impl DreamRuntime {
         &self,
         recovery_dir: PathBuf,
     ) -> Result<AsyncTask<Vec<PendingRecovery>>, SdkError> {
-        self.submit(None, true, move |cancel| {
-            if cancel.is_cancelled() {
+        self.submit(None, true, move |cancel, shutdown| {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
                 return Err(SdkError::Cancelled);
             }
             let recs = scan_pending_recoveries(&recovery_dir)?;
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
                 return Err(SdkError::Cancelled);
             }
             Ok(recs)
@@ -859,7 +1177,7 @@ impl DreamRuntime {
 
     /// Creates a new empty file at `path` off-thread (`O_EXCL`, failing if it already exists).
     pub fn create_file_async(&self, path: PathBuf) -> Result<AsyncTask<()>, SdkError> {
-        self.submit(None, false, move |_| {
+        self.submit(None, false, move |_, _| {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -872,7 +1190,7 @@ impl DreamRuntime {
 
     /// Creates a directory (and any missing parents) at `path` off-thread.
     pub fn create_dir_async(&self, path: PathBuf) -> Result<AsyncTask<()>, SdkError> {
-        self.submit(None, false, move |_| {
+        self.submit(None, false, move |_, _| {
             fs::create_dir_all(&path)?;
             Ok(())
         })
@@ -886,7 +1204,7 @@ impl DreamRuntime {
         to: PathBuf,
         overwrite: bool,
     ) -> Result<AsyncTask<()>, SdkError> {
-        self.submit(None, false, move |_| {
+        self.submit(None, false, move |_, _| {
             if !overwrite && to.exists() {
                 return Err(SdkError::Kernel(KernelError::PathExists));
             }
@@ -898,7 +1216,7 @@ impl DreamRuntime {
     /// Deletes a file or directory tree at `path` off-thread (never blocks GUI frames on
     /// deep directory trees). Trusted-host-only operation for confirmed Explorer actions.
     pub fn delete_path_async(&self, path: PathBuf) -> Result<AsyncTask<()>, SdkError> {
-        self.submit(None, false, move |_| {
+        self.submit(None, false, move |_, _| {
             let meta = fs::symlink_metadata(&path)?;
             if meta.file_type().is_dir() {
                 fs::remove_dir_all(&path)?;
@@ -912,21 +1230,21 @@ impl DreamRuntime {
 
 impl Drop for DreamRuntime {
     fn drop(&mut self) {
-        let pending = {
+        self.shutdown();
+    }
+}
+
+struct DurableBufferGuard<'a> {
+    shared: &'a PoolShared,
+    buffer_id: Option<BufferId>,
+}
+
+impl Drop for DurableBufferGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.buffer_id {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.shutdown = true;
-            for (_, (_, tok)) in state.active_searches.drain() {
-                tok.cancel();
-            }
+            state.active_durable_buffers.remove(&id);
             self.shared.cv.notify_all();
-            std::mem::take(&mut state.queue)
-        };
-        for job in pending {
-            job.cancel.cancel();
-            (job.on_cancel)();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
         }
     }
 }
@@ -936,17 +1254,40 @@ fn worker_loop(shared: Arc<PoolShared>) {
         let job = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(j) = state.queue.pop_front() {
+                // 1. Always prioritize eligible jobs on the reserved durable lane
+                //    (saves + crash-recovery journal flushes), even during shutdown!
+                if let Some(idx) = state.durable_queue.iter().position(|j| {
+                    j.durable_buffer_id
+                        .is_none_or(|id| !state.active_durable_buffers.contains(&id))
+                }) {
+                    let j = state.durable_queue.remove(idx).expect("valid index");
+                    if let Some(id) = j.durable_buffer_id {
+                        state.active_durable_buffers.insert(id);
+                    }
                     break Some(j);
                 }
-                if state.shutdown {
+
+                // 2. When not shutting down, serve general bounded-queue work.
+                if !state.shutdown
+                    && let Some(j) = state.general_queue.pop_front()
+                {
+                    break Some(j);
+                }
+
+                // 3. During shutdown, exit ONLY once all durable jobs have drained.
+                if state.shutdown && state.durable_queue.is_empty() {
                     break None;
                 }
+
                 state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
         let Some(job) = job else {
             return;
+        };
+        let _durable_guard = DurableBufferGuard {
+            shared: &shared,
+            buffer_id: job.durable_buffer_id,
         };
         if job.cancel.is_cancelled() {
             (job.on_cancel)();

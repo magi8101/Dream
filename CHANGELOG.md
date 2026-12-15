@@ -2,6 +2,30 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.4.1] - 2026-12-15
+
+### Fixed — `dream-sdk` Async GUI Bridge Gaps (Pre-GUI Gate)
+- **Reserved durable lane for saves & crash-recovery journal flushes (`dream-sdk`):**
+  - Split `DreamRuntime` into a high-priority **durable lane** (`durable_queue`) and a bounded `general_queue` (`DEFAULT_MAX_QUEUED_JOBS = 64`).
+  - `save_buffer_async`, `save_snapshot_async`, and the new `flush_journal_async` NEVER return `SdkError::QueueFull` under search/explorer bursts, always preempt queued non-durable work, and are strictly serialized per `BufferId` (`active_durable_buffers`) so concurrent saves never race or rename out of order.
+  - Repeated queued saves for the same buffer coalesce via `CoalesceKey::Save(BufferId)` (latest state wins), while incremental journal flushes execute strictly in FIFO order without dropping delta batches.
+  - General reads/searches/scans continue to return retryable `SdkError::QueueFull` under saturation.
+- **Graceful shutdown draining queued durable saves (`dream-sdk`):**
+  - Added explicit `DreamRuntime::shutdown(&mut self)` (also invoked automatically on `Drop`): cancels queued and in-flight non-durable work (searches, directory scans, file loads) immediately so shutdown stays fast, then **drains every queued and in-flight durable save and journal flush to completion** before joining worker threads.
+  - Detach-to-completion now holds even across app exit / `DreamRuntime::drop`, and held `SaveHandle`s resolve `Ok(SaveOutcome)` (never `Cancelled`).
+- **Off-thread async save & search for `>64 MiB` disk-paged buffers (`dream-buffer`, `dream-kernel`, `dream-sdk`):**
+  - `DreamRuntime::save_buffer_async` now supports **both `<= 64 MiB` in-memory and `> 64 MiB` disk-paged (`F5`-enabled) buffers**, streaming `[Piece::Disk + Piece::Mem]` in 64 KiB chunks at flat ~4 MB RSS through an `O_EXCL` `0600` sibling temp file + atomic `rename(2)`.
+  - Enforces full kernel safety guards (parent-directory TOCTOU, symlink-retarget, symlink `truename` preservation, external-change `DiskConflict` refusal), supports `SaveHandle::abort_before_rename()` with zero torn files or temp leftovers, and preserves dirty state + valid backing handles when user edits arrive mid-save (rebasing & releasing old inodes cleanly on `SaveOutcome::commit`).
+  - Added unified `DreamRuntime::search_buffer_async` supporting cancellable 64 KiB-chunked off-thread search across both `<= 64 MiB` and `> 64 MiB` (1 GiB+) buffers using a zero-copy `PieceTree` clone (~128 KiB scratch RAM).
+
+### Polish & ABI Versioning
+- **Honest paged line counts (`BufferInfo.line_count_exact`):** Added `line_count_exact: bool` to `BufferInfo` (always `true` for in-memory `<= 64 MiB` buffers; for `>64 MiB` disk-paged buffers, `false` while `line_count` is a scanned lower bound, flipping `true` only once a full scan reaches EOF and back to `false` on edits that invalidate checkpoints until rescanned).
+- **Hardened O(1) UTF-8 char-boundary stepping (`prev_char_boundary` / `next_char_boundary`):** Added `EditBuffer::prev_char_boundary` / `next_char_boundary` and hardened `Kernel::prev_char_boundary` / `next_char_boundary` so both are strict **step functions** (always moving backward/forward, NOT snap-to-self; treating `\r\n` as one unit in `Kernel`), snapping mid-codepoint offsets cleanly to enclosing valid UTF-8 boundaries, stepping 1 byte safely on invalid UTF-8 / orphan continuation bytes across rope and `Piece::Disk`/`Piece::Mem` seams, and verified via proptest against a naive walk.
+- **Explicit `RedrawCoalescer` wakeup contract (`SaveHandle` / `AsyncTask`):** Documented and tested that synchronous submission errors do not fire `notify()`, while every accepted handle fires `notify()` on all terminal outcomes (`Ok`, `Cancelled`, `Kernel`, `Io`).
+- **ABI & SDK version constants:** Bumped `KERNEL_API_VERSION` to `(0, 2, 0)` for SDK-era async hooks and added `dream_sdk::SDK_API_VERSION` (`(0, 4, 1)`).
+- **Zero manifest warnings:** Removed redundant `package.homepage` (identical to `package.repository`) across all 6 crates, clearing all 6× `cargo::redundant_homepage` clippy/publish warnings.
+- **TUI UX text fixes (`dream-tui`):** Updated stale `--lsp` `--help` text to reflect scoped per-command trust (does not trust workspace globally) and fixed delta recovery banner wording to show `(N delta(s))` instead of `Unsaved snapshot ... (0 bytes)`.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added — `dream-sdk` & crates.io Publishing

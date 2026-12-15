@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 description = "Embeddable, pure-Rust in-process editor microkernel with generational handles, workspace trust epochs, decorations, and inbox."
 keywords = ["editor", "microkernel", "ide", "text-editor", "wasm"]
@@ -18,8 +17,8 @@ workspace = ["core", "dep:dream-platform"]
 extensibility = ["core"]
 
 [dependencies]
-dream-buffer = { version = "0.4.0", path = "../dream-buffer" }
-dream-platform = { version = "0.4.0", path = "../dream-platform", optional = true }
+dream-buffer = { version = "0.4.1", path = "../dream-buffer" }
+dream-platform = { version = "0.4.1", path = "../dream-platform", optional = true }
 serde.workspace = true
 
 [dev-dependencies]

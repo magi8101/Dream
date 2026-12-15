@@ -15,7 +15,7 @@ Embeddable, synchronous, in-process editor microkernel (`#![forbid(unsafe_code)]
 - `read_lines(id, expected_rev, start, count)` / `read_bytes(id, expected_rev, range)` — revision-checked viewport reads (capped safely on `>64 MiB` paged files).
 - `buffer_info(id)` / `buffer_editability(id)` / `buffer_rev(id)` — zero-syscall metadata (`buffer_editability` and `buffer_rev` are O(1), zero-allocation for typing hot paths).
 - `snapshot_buffer(id)` — O(1) `Send + Sync` `KernelSnapshot` for background workers.
-- `find_bytes`, `byte_to_pos`, `pos_to_byte`, `create_mark`, `mark_offset`, `kernel_capabilities()`, `KERNEL_API_VERSION`.
+- `find_bytes`, `byte_to_pos`, `pos_to_byte`, `prev_char_boundary`, `next_char_boundary` (strict UTF-8/CRLF step helpers), `create_mark`, `mark_offset`, `kernel_capabilities()`, `KERNEL_API_VERSION`.
 
 ### 2. Workspaces, Trust & Disk Safety (`workspace`)
 - `open_workspace(root)` / `close_workspace(ws)` / `set_workspace_trusted(ws, bool)` / `mint_trust_token(ws)` / `mint_explicit_command_token(ws, program)` — workspaces start untrusted (Restricted Mode); scoped tokens authorize a single binary without globally trusting the workspace and die immediately on revocation.

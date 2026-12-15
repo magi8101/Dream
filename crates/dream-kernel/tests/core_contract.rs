@@ -57,7 +57,7 @@ fn test_core_generational_reuse_stale_rev_and_cow_snapshot() {
 #[test]
 fn test_core_marks_utf16_and_capabilities() {
     let mut k = Kernel::new();
-    assert_eq!(kernel_api_version(), (0, 1, 0));
+    assert_eq!(kernel_api_version(), (0, 2, 0));
     assert!(kernel_capabilities().core);
 
     let id = k

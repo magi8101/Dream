@@ -17,6 +17,28 @@ use dream_platform::{TrustAuthority, TrustToken};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
+/// Internal async save plan prepared on the UI thread after passing all kernel
+/// safety guards (parent-dir TOCTOU, symlink-retarget, external conflict, editability).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum AsyncSavePlan {
+    InMemory {
+        buffer_id: BufferId,
+        saved_rev: dream_buffer::BufferRev,
+        path: PathBuf,
+        snapshot: crate::KernelSnapshot,
+        expected_fp: Option<DiskFingerprint>,
+        stat_unchanged_and_safe: bool,
+    },
+    Paged {
+        buffer_id: BufferId,
+        saved_rev: dream_buffer::BufferRev,
+        path: PathBuf,
+        paged_save: dream_buffer::PagedAsyncSave,
+    },
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 static KERNEL_TRUST_AUTHORITY: OnceLock<Option<TrustAuthority>> = OnceLock::new();
 
@@ -491,8 +513,157 @@ impl Kernel {
         Ok(())
     }
 
+    /// Internal async bridge: validates all kernel save guards on the UI thread and
+    /// captures either an O(1) CoW `KernelSnapshot` (`<= 64 MiB`) or a zero-copy
+    /// `PagedAsyncSave` (`> 64 MiB`) for off-thread atomic streaming.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn prepare_async_save(&mut self, id: BufferId) -> Result<AsyncSavePlan, KernelError> {
+        let (
+            path,
+            conflict,
+            expected_fp,
+            prev_meta,
+            opened_parent,
+            opened_symlink_target,
+            is_file_backed,
+            editability,
+            saved_rev,
+        ) = {
+            let entry = self.get_buffer(id)?;
+            (
+                entry.path.clone(),
+                entry.has_disk_conflict,
+                entry.buffer.disk_fingerprint(),
+                entry.last_disk_meta,
+                entry.opened_canonical_parent.clone(),
+                entry.symlink_target.clone(),
+                entry.buffer.is_file_backed(),
+                entry.buffer.editability(),
+                entry.buffer.rev(),
+            )
+        };
+        if conflict {
+            return Err(KernelError::DiskConflict);
+        }
+        let path = path.ok_or(KernelError::NoPathAssigned)?;
+        if is_file_backed && editability != dream_buffer::Editability::EditableText {
+            return Err(KernelError::NotEditableText);
+        }
+
+        // 1. Kernel-level parent-directory TOCTOU guard (exact match with save_buffer)
+        if let Some((expected_parent, was_symlink_at_open)) = opened_parent {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let parent_is_symlink = std::fs::symlink_metadata(parent)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let cur_canon = std::fs::canonicalize(parent).ok();
+            let newly_symlinked = !was_symlink_at_open && parent_is_symlink;
+            if newly_symlinked || cur_canon.as_deref() != Some(expected_parent.as_path()) {
+                return Err(KernelError::Io(
+                    "refused save: parent directory changed or became a symlink".to_owned(),
+                ));
+            }
+        }
+
+        // 2. External mid-session symlink retarget guard
+        let cur_symlink_target = crate::resolve_symlink_target_if_differs(&path);
+        if cur_symlink_target != opened_symlink_target {
+            if let Ok(entry) = self.get_buffer_mut(id) {
+                entry.has_disk_conflict = true;
+            }
+            return Err(KernelError::DiskConflict);
+        }
+
+        let cur_meta = crate::read_disk_meta(&path);
+
+        if is_file_backed {
+            // Catch external file replacement/modification on path before streaming
+            if let (Some(cur), Some(prev)) = (cur_meta, prev_meta)
+                && cur != prev
+            {
+                if let Ok(entry) = self.get_buffer_mut(id) {
+                    entry.has_disk_conflict = true;
+                }
+                return Err(KernelError::DiskConflict);
+            }
+            let paged_save = {
+                let entry = self.get_buffer(id)?;
+                match entry.buffer.capture_paged_async_save(false) {
+                    Some(Ok(save)) => save,
+                    Some(Err(dream_buffer::PagedSaveError::Conflict)) => {
+                        if let Ok(e) = self.get_buffer_mut(id) {
+                            e.has_disk_conflict = true;
+                        }
+                        return Err(KernelError::DiskConflict);
+                    }
+                    Some(Err(dream_buffer::PagedSaveError::Io(e))) => {
+                        return Err(KernelError::Io(e.to_string()));
+                    }
+                    Some(Err(dream_buffer::PagedSaveError::Cancelled)) => {
+                        return Err(KernelError::Io("paged save capture cancelled".to_owned()));
+                    }
+                    None => return Err(KernelError::NotEditableText),
+                }
+            };
+            return Ok(AsyncSavePlan::Paged {
+                buffer_id: id,
+                saved_rev,
+                path,
+                paged_save,
+            });
+        }
+
+        let stat_unchanged_and_safe =
+            if let (Some(cur), Some(prev)) = (cur_meta, prev_meta) {
+                if cur == prev && cur.ctime.is_some() {
+                    cur.mtime
+                        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                        .is_some_and(|age| age >= std::time::Duration::from_secs(2))
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+        let snapshot = self.snapshot_buffer(id)?;
+        Ok(AsyncSavePlan::InMemory {
+            buffer_id: id,
+            saved_rev,
+            path,
+            snapshot,
+            expected_fp,
+            stat_unchanged_and_safe,
+        })
+    }
+
+    /// Internal async bridge: prepares a self-contained recovery journal/snapshot flush
+    /// payload on the UI thread for off-thread execution on `dream-sdk`'s durable lane.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn prepare_async_journal_flush(
+        &mut self,
+        id: BufferId,
+        recovery_dir: PathBuf,
+        doc_id: String,
+    ) -> Result<dream_buffer::recovery::AsyncJournalPayload, KernelError> {
+        let entry = self.get_buffer_mut(id)?;
+        let path = entry.path.clone();
+        let payload = dream_buffer::recovery::prepare_async_journal_flush(
+            recovery_dir,
+            doc_id,
+            path,
+            &mut entry.buffer,
+        )?;
+        Ok(payload)
+    }
+
     /// Commits post-save metadata on the UI thread after an off-thread atomic snapshot
-    /// save (`dream-sdk::async_api`) completes.
+    /// or paged save (`dream-sdk::async_api`) completes.
     ///
     /// Returns `Ok(true)` if the buffer remained at `saved_rev` and was marked clean, or
     /// `Ok(false)` if newer user edits arrived while the background save was streaming
@@ -505,10 +676,31 @@ impl Kernel {
         saved_path: PathBuf,
         saved_fp: DiskFingerprint,
     ) -> Result<bool, KernelError> {
+        #[cfg(unix)]
+        let old_target_file_id = self.get_buffer(id).ok().and_then(|e| e.file_id);
+
+        let resolved_target = if std::fs::symlink_metadata(&saved_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            std::fs::canonicalize(&saved_path).unwrap_or_else(|_| saved_path.clone())
+        } else {
+            saved_path.clone()
+        };
+
         let exact_rev = {
             let entry = self.get_buffer_mut(id)?;
             let exact = entry.buffer.rev() == saved_rev;
-            entry.buffer.mark_saved_with_fingerprint(saved_fp, exact);
+            if entry.buffer.is_file_backed() {
+                entry.buffer.commit_paged_async_save(
+                    &resolved_target,
+                    saved_fp.len,
+                    saved_fp,
+                    exact,
+                )?;
+            } else {
+                entry.buffer.mark_saved_with_fingerprint(saved_fp, exact);
+            }
             entry.last_disk_meta = crate::read_disk_meta(&saved_path);
             entry.opened_canonical_parent = crate::canonical_parent_of(&saved_path);
             entry.symlink_target = crate::resolve_symlink_target_if_differs(&saved_path);
@@ -520,6 +712,33 @@ impl Kernel {
             entry.has_disk_conflict = false;
             exact
         };
+
+        // Notify sibling open buffers sharing the same canonical path or hardlink inode
+        let canon_saved = std::fs::canonicalize(&saved_path).unwrap_or_else(|_| saved_path.clone());
+        #[cfg(unix)]
+        let new_target_file_id = crate::read_disk_file_id(&saved_path);
+
+        for ((idx, generation), other) in self.buffers.iter_mut() {
+            let other_id = BufferId::from_parts(idx, generation);
+            if other_id == id {
+                continue;
+            }
+            let path_matches = other.path.as_ref().is_some_and(|other_path| {
+                let canon_other =
+                    std::fs::canonicalize(other_path).unwrap_or_else(|_| other_path.clone());
+                canon_other == canon_saved
+            });
+            #[cfg(unix)]
+            let inode_matches = other.file_id.is_some()
+                && (other.file_id == old_target_file_id || other.file_id == new_target_file_id);
+            #[cfg(not(unix))]
+            let inode_matches = false;
+
+            if path_matches || inode_matches {
+                other.has_disk_conflict = true;
+            }
+        }
+
         Ok(exact_rev)
     }
 

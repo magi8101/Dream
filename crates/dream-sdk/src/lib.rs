@@ -167,8 +167,12 @@ pub mod tui {
     pub use dream_tui::{FocusPane, FolderExplorer, PromptState, TreeRow, TuiApp, ViewMode};
 }
 
+/// Semantic version of the `dream-sdk` API `(major, minor, patch)`.
+pub const SDK_API_VERSION: (u32, u32, u32) = (0, 4, 1);
+
 /// Everyday imports for building editors, GUIs, and developer tools with `dream-sdk`.
 pub mod prelude {
+    pub use crate::SDK_API_VERSION;
     pub use crate::buffer::{
         BufferError, BufferRev, BufferSnapshot, ByteEdit, CaretSnapshot, CharsetId,
         DiskFingerprint, EditBuffer, Editability, LineEnding, MarkId,

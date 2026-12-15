@@ -33,7 +33,7 @@ OPTIONS:
         --enable-update-check  Re-enable background update checks (clears ignored release)
         --hex                  Start in Hex view mode
         --no-explorer   Start with the Folder Explorer sidebar hidden
-        --lsp <CMD>     Attach a language server (trusts opened workspace)
+        --lsp <CMD>     Attach a language server (scoped to CMD; does not trust workspace)
         --lsp-arg <ARG> Pass an argument to --lsp (repeatable, no shell expansion)
         --              End of options (allows opening filenames starting with '-')
 

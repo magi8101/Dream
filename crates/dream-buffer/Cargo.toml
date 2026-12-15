@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 description = "Raw-byte 4 KiB CoW B-tree rope, O(log P) disk-paged PieceTree, encoding-safe editing, and DRMJRN03 crash recovery."
 keywords = ["editor", "rope", "piece-table", "text-buffer", "utf8"]
@@ -16,7 +15,7 @@ encoding_rs.workspace = true
 serde.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-dream-platform = { version = "0.4.0", path = "../dream-platform" }
+dream-platform = { version = "0.4.1", path = "../dream-platform" }
 serde_json.workspace = true
 
 [dev-dependencies]

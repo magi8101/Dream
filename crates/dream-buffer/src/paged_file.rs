@@ -19,9 +19,12 @@ use crate::history::{ByteEdit, CaretSnapshot};
 use crate::piece_tree::{Piece, PieceTree};
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
+
+static PAGED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const PAGE_SIZE: usize = 64 * 1024;
 const MAX_CACHED_PAGES: usize = 64; // 64 * 64 KiB = 4 MiB hard LRU read-cache ceiling
@@ -879,6 +882,14 @@ impl PagedFile {
         }
     }
 
+    /// Returns `true` only once the entire logical document has been scanned for newlines
+    /// (`scanned_bytes >= total_len`). Flips back to `false` on edits that invalidate
+    /// checkpoints until rescanned.
+    pub(crate) fn is_line_count_exact(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.scanned_bytes >= state.total_len
+    }
+
     fn line_start_locked(&self, state: &mut PagedState, line: usize) -> u64 {
         if line == 0 {
             return 0;
@@ -1041,5 +1052,567 @@ impl PagedFile {
             }
         }
         None
+    }
+
+    /// Captures a lightweight, zero-copy snapshot of `[Piece::Disk + Piece::Mem]` for
+    /// off-thread atomic streaming save (`dream-sdk::async_api`).
+    ///
+    /// Verifies `fstat` immediately so external truncation/modification is rejected
+    /// before any background worker starts.
+    pub(crate) fn capture_async_save(
+        this: &Arc<Self>,
+        allow_metadata_change: bool,
+    ) -> Result<PagedAsyncSave, PagedSaveError> {
+        let expected_stat = *this.opened_stat.read().unwrap_or_else(|e| e.into_inner());
+        {
+            let guard = this.file.read().unwrap_or_else(|e| e.into_inner());
+            let f = guard
+                .as_ref()
+                .ok_or_else(|| PagedSaveError::Io(io::Error::other("backing file handle unavailable")))?;
+            let cur_stat = fstat_file(f).map_err(PagedSaveError::Io)?;
+            if cur_stat.len != expected_stat.len
+                || (!allow_metadata_change && cur_stat != expected_stat)
+            {
+                return Err(PagedSaveError::Conflict);
+            }
+        }
+        let (pieces, total_len) = {
+            let state = this.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.pieces.collect_pieces(), state.total_len)
+        };
+        Ok(PagedAsyncSave {
+            paged: Arc::clone(this),
+            pieces,
+            total_len,
+            expected_stat,
+            allow_metadata_change,
+        })
+    }
+
+    /// Rebases this `PagedFile` onto the freshly saved file at `resolved_target` once
+    /// an off-thread async save commits with `exact_rev_match == true`.
+    ///
+    /// Materializes small (`<= 16 MiB`) `Piece::Disk` undo entries from the still-open
+    /// old handle before swapping handles so old unlinked inodes are freed immediately
+    /// while undo across save keeps working.
+    pub(crate) fn rebase_after_async_save(
+        &self,
+        resolved_target: &Path,
+        new_len: u64,
+    ) -> io::Result<()> {
+        // 1. Materialize small undo/redo Disk pieces while the old handle is still open
+        {
+            let mut state_guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = &mut *state_guard;
+            let mut materialized = 0usize;
+            for stack in [&mut state.undo_stack, &mut state.redo_stack] {
+                let mut kept = Vec::with_capacity(stack.len());
+                for mut u in stack.drain(..) {
+                    let disk_bytes: usize = u
+                        .deleted_pieces
+                        .iter()
+                        .map(|p| match p {
+                            Piece::Disk { len, .. } => *len,
+                            Piece::Mem(_) => 0,
+                        })
+                        .sum();
+                    if disk_bytes == 0 {
+                        kept.push(u);
+                    } else if materialized.saturating_add(disk_bytes) <= UNDO_MATERIALIZE_LIMIT {
+                        let mut new_del = Vec::with_capacity(u.deleted_pieces.len());
+                        let mut ok = true;
+                        for p in u.deleted_pieces {
+                            match p {
+                                Piece::Mem(b) => new_del.push(Piece::Mem(b)),
+                                Piece::Disk { offset, len } => {
+                                    let mut buf = vec![0u8; len];
+                                    let n = {
+                                        let guard =
+                                            self.file.read().unwrap_or_else(|e| e.into_inner());
+                                        guard
+                                            .as_ref()
+                                            .and_then(|f| {
+                                                dream_platform::read_at_exact_or_eof(
+                                                    f, offset, &mut buf,
+                                                )
+                                                .ok()
+                                            })
+                                            .unwrap_or(0)
+                                    };
+                                    if n == len {
+                                        materialized += len;
+                                        new_del.push(Piece::Mem(Arc::from(buf)));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if ok {
+                            u.deleted_pieces = new_del;
+                            kept.push(u);
+                        }
+                    }
+                }
+                *stack = kept;
+            }
+        }
+
+        // 2. Open fresh backing handle and release old unlinked inode
+        let fresh = dream_platform::open_shared_read(resolved_target)?;
+        let fresh_stat = fstat_file(&fresh)?;
+        {
+            let mut file_guard = self.file.write().unwrap_or_else(|e| e.into_inner());
+            *file_guard = Some(fresh);
+            *self.opened_stat.write().unwrap_or_else(|e| e.into_inner()) = fresh_stat;
+            *self.disk_len.write().unwrap_or_else(|e| e.into_inner()) = fresh_stat.len;
+        }
+
+        // 3. Rebase PieceTree to a single fresh Piece::Disk(0..new_len) and clear stale LRU
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pieces = if new_len > 0 {
+                PieceTree::from_pieces(vec![Piece::Disk {
+                    offset: 0,
+                    len: usize::try_from(new_len).unwrap_or(usize::MAX),
+                }])
+            } else {
+                PieceTree::default()
+            };
+            state.total_len = new_len;
+            state.cache.clear();
+            state.invalidate_checkpoints_from(0);
+            state.save_point = Some(state.undo_stack.len());
+            state.recompute_dirty_mem_full();
+        }
+        Ok(())
+    }
+
+    /// Marks the paged buffer dirty after an async save completed for an older revision
+    /// (user edits arrived while the background save was streaming).
+    ///
+    /// On Unix, our own atomic `rename(2)` over the target decrements `nlink` of the
+    /// still-open old backing inode from 1 to 0, which bumps its `ctime` even though its
+    /// bytes and `mtime` are untouched. Refresh `opened_stat` if `(len, mtime)` still
+    /// match so the follow-up save for the newer revision doesn't trip a false `DiskConflict`
+    /// (while external edits to the path on disk remain caught by `last_disk_meta`).
+    pub(crate) fn mark_dirty_after_concurrent_async_save(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.save_point = None;
+        }
+        let prev = *self.opened_stat.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.file.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = guard.as_ref()
+            && let Ok(cur) = fstat_file(f)
+            && cur.len == prev.len
+            && cur.mtime == prev.mtime
+        {
+            *self.opened_stat.write().unwrap_or_else(|e| e.into_inner()) = cur;
+        }
+    }
+
+    /// Captures a lightweight, zero-copy `PieceTree` snapshot for off-thread cancellable
+    /// streaming search (`dream-sdk::async_api`).
+    pub(crate) fn capture_async_search(this: &Arc<Self>) -> PagedAsyncSearch {
+        let (pieces, total_len) = {
+            let state = this.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.pieces.clone(), state.total_len)
+        };
+        PagedAsyncSearch {
+            paged: Arc::clone(this),
+            pieces,
+            total_len,
+        }
+    }
+}
+
+/// Errors produced by an off-thread disk-paged atomic save.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum PagedSaveError {
+    Cancelled,
+    Conflict,
+    Io(io::Error),
+}
+
+/// Output of a completed off-thread disk-paged atomic save.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct PagedSaveResult {
+    pub fingerprint: crate::DiskFingerprint,
+    pub resolved_target: PathBuf,
+    pub new_len: u64,
+}
+
+/// Opaque zero-copy snapshot for streaming an atomic save of a `>64 MiB` disk-paged buffer
+/// on a background worker thread without blocking the UI thread or materializing the file.
+#[doc(hidden)]
+pub struct PagedAsyncSave {
+    paged: Arc<PagedFile>,
+    pieces: Vec<Piece>,
+    total_len: u64,
+    expected_stat: BackingStat,
+    allow_metadata_change: bool,
+}
+
+impl std::fmt::Debug for PagedAsyncSave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PagedAsyncSave")
+            .field("piece_count", &self.pieces.len())
+            .field("total_len", &self.total_len)
+            .finish()
+    }
+}
+
+impl PagedAsyncSave {
+    /// Streams `[Piece::Disk + Piece::Mem]` in 64 KiB chunks into an `O_EXCL` `0600` sibling
+    /// temp file (checking `cancel` every 64 KiB BEFORE `rename(2)`), preserves symlinks
+    /// (`truename` routing), re-checks `fstat`, and atomically renames over the target.
+    pub fn execute_cancellable(
+        &self,
+        target: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<PagedSaveResult, PagedSaveError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(PagedSaveError::Cancelled);
+        }
+
+        // Resolve symlinks (truename routing) so saving preserves the symlink itself
+        let resolved_target = if std::fs::symlink_metadata(target)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            std::fs::canonicalize(target).map_err(PagedSaveError::Io)?
+        } else {
+            target.to_path_buf()
+        };
+
+        let existing_perms = std::fs::metadata(&resolved_target)
+            .ok()
+            .map(|m| m.permissions());
+        if existing_perms.as_ref().is_some_and(|p| p.readonly()) {
+            return Err(PagedSaveError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("target file is read-only: {}", resolved_target.display()),
+            )));
+        }
+
+        let parent = resolved_target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = resolved_target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dream");
+        let pid = std::process::id();
+
+        let (mut out, tmp_path) = {
+            let mut created = None;
+            let mut last_err = None;
+            for attempt in 0u64..64 {
+                let seq = PAGED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let candidate = parent.join(format!(
+                    ".{file_name}.dream-paged-tmp-{pid}-{nanos:x}-{seq}-{attempt}"
+                ));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((f, candidate));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+                    Err(e) => return Err(PagedSaveError::Io(e)),
+                }
+            }
+            created.ok_or_else(|| {
+                PagedSaveError::Io(
+                    last_err.unwrap_or_else(|| io::Error::other("could not create paged temp file")),
+                )
+            })?
+        };
+
+        // Phase A (cancellable): stream 64 KiB chunks + compute FastHash128 in one pass
+        let mut hasher = crate::hash::FastHash128::new();
+        let stream_res = (|| -> Result<(), PagedSaveError> {
+            let mut scratch = vec![0u8; PAGE_SIZE];
+            for p in &self.pieces {
+                match p {
+                    Piece::Mem(bytes) => {
+                        for chunk in bytes.chunks(PAGE_SIZE) {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(PagedSaveError::Cancelled);
+                            }
+                            out.write_all(chunk).map_err(PagedSaveError::Io)?;
+                            hasher.update(chunk);
+                        }
+                    }
+                    Piece::Disk { offset, len } => {
+                        let mut rem = *len;
+                        let mut cur = *offset;
+                        while rem > 0 {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(PagedSaveError::Cancelled);
+                            }
+                            let take = rem.min(PAGE_SIZE);
+                            let n = {
+                                let guard =
+                                    self.paged.file.read().unwrap_or_else(|e| e.into_inner());
+                                let f = guard.as_ref().ok_or_else(|| {
+                                    PagedSaveError::Io(io::Error::other("backing file closed"))
+                                })?;
+                                dream_platform::read_at_exact_or_eof(f, cur, &mut scratch[..take])
+                                    .map_err(PagedSaveError::Io)?
+                            };
+                            if n != take {
+                                return Err(PagedSaveError::Conflict);
+                            }
+                            out.write_all(&scratch[..n]).map_err(PagedSaveError::Io)?;
+                            hasher.update(&scratch[..n]);
+                            cur += n as u64;
+                            rem -= n;
+                        }
+                    }
+                }
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(PagedSaveError::Cancelled);
+            }
+            out.sync_all().map_err(PagedSaveError::Io)?;
+            Ok(())
+        })();
+        drop(out);
+
+        if let Err(err) = stream_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Some(perms) = existing_perms {
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
+
+        // Re-verify backing handle fstat right before atomic rename(2)
+        {
+            let guard = self.paged.file.read().unwrap_or_else(|e| e.into_inner());
+            let cur_stat = guard
+                .as_ref()
+                .ok_or_else(|| PagedSaveError::Io(io::Error::other("backing file closed")))
+                .and_then(|f| fstat_file(f).map_err(PagedSaveError::Io));
+            match cur_stat {
+                Ok(stat)
+                    if stat.len == self.expected_stat.len
+                        && (self.allow_metadata_change || stat == self.expected_stat) => {}
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(PagedSaveError::Conflict);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Final pre-commit cancel check right before atomic rename(2)
+        if cancel.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PagedSaveError::Cancelled);
+        }
+
+        // Phase B (point of no return): atomic rename(2)
+        #[cfg(unix)]
+        {
+            if let Err(e) = std::fs::rename(&tmp_path, &resolved_target) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(PagedSaveError::Io(e));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file_guard = self.paged.file.write().unwrap_or_else(|e| e.into_inner());
+            let _old_handle = file_guard.take();
+            drop(_old_handle);
+            if let Err(rename_err) = std::fs::rename(&tmp_path, &resolved_target) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if let Ok(reopened) = dream_platform::open_shared_read(&resolved_target)
+                    && fstat_file(&reopened).ok() == Some(self.expected_stat)
+                {
+                    *file_guard = Some(reopened);
+                }
+                return Err(PagedSaveError::Io(rename_err));
+            }
+            if let Ok(fresh) = dream_platform::open_shared_read(&resolved_target) {
+                *file_guard = Some(fresh);
+            }
+        }
+
+        Ok(PagedSaveResult {
+            fingerprint: crate::DiskFingerprint {
+                len: self.total_len,
+                hash128: hasher.finalize(),
+            },
+            resolved_target,
+            new_len: self.total_len,
+        })
+    }
+}
+
+/// Marker error returned when a cancellable paged search is cancelled or superseded.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchCancelled;
+
+/// Opaque zero-copy `PieceTree` snapshot for streaming cancellable off-thread search on
+/// `>64 MiB` disk-paged buffers (constant ~128 KiB RAM, zero UI lock contention).
+#[doc(hidden)]
+pub struct PagedAsyncSearch {
+    paged: Arc<PagedFile>,
+    pieces: PieceTree,
+    total_len: u64,
+}
+
+impl std::fmt::Debug for PagedAsyncSearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PagedAsyncSearch")
+            .field("total_len", &self.total_len)
+            .finish()
+    }
+}
+
+impl PagedAsyncSearch {
+    /// Streams logical bytes in 64 KiB chunks checking `is_stale()` every chunk.
+    /// Returns `Err(SearchCancelled)` when cancelled/stale, or `Ok(Some(offset))` / `Ok(None)`.
+    pub fn search_cancellable(
+        &self,
+        start_offset: usize,
+        needle: &[u8],
+        wrap: bool,
+        is_stale: &dyn Fn() -> bool,
+    ) -> Result<Option<usize>, SearchCancelled> {
+        if is_stale() {
+            return Err(SearchCancelled);
+        }
+        if needle.is_empty() || needle.len() as u64 > self.total_len {
+            return Ok(None);
+        }
+        let start = (start_offset as u64).min(self.total_len);
+        if let Some(pos) = self.scan_range(start, self.total_len, needle, is_stale)? {
+            return Ok(Some(pos));
+        }
+        if wrap && start > 0 {
+            let wrap_end = start
+                .saturating_add(needle.len().saturating_sub(1) as u64)
+                .min(self.total_len);
+            if let Some(pos) = self.scan_range(0, wrap_end, needle, is_stale)? {
+                return Ok(Some(pos));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_logical_direct(&self, logical_offset: u64, dst: &mut [u8]) -> usize {
+        if dst.is_empty() || logical_offset >= self.total_len {
+            return 0;
+        }
+        let spans = self.pieces.read_spans(logical_offset, dst.len());
+        let mut written = 0usize;
+        for sp in spans {
+            if written >= dst.len() {
+                break;
+            }
+            match sp {
+                Piece::Mem(bytes) => {
+                    let take = bytes.len().min(dst.len() - written);
+                    dst[written..written + take].copy_from_slice(&bytes[..take]);
+                    written += take;
+                }
+                Piece::Disk { offset, len } => {
+                    let take = len.min(dst.len() - written);
+                    let n = {
+                        let guard = self.paged.file.read().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .as_ref()
+                            .and_then(|f| {
+                                dream_platform::read_at_exact_or_eof(
+                                    f,
+                                    offset,
+                                    &mut dst[written..written + take],
+                                )
+                                .ok()
+                            })
+                            .unwrap_or(0)
+                    };
+                    written += n;
+                    if n < take {
+                        break;
+                    }
+                }
+            }
+        }
+        written
+    }
+
+    fn scan_range(
+        &self,
+        start: u64,
+        end: u64,
+        needle: &[u8],
+        is_stale: &dyn Fn() -> bool,
+    ) -> Result<Option<usize>, SearchCancelled> {
+        let nlen = needle.len();
+        if end.saturating_sub(start) < nlen as u64 {
+            return Ok(None);
+        }
+        let overlap = nlen.saturating_sub(1);
+        let chunk_cap = PAGE_SIZE.max(nlen);
+        let mut buf = vec![0u8; overlap + chunk_cap];
+        let mut carry = 0usize;
+        let mut cursor = start;
+        let first = needle[0];
+
+        while cursor < end {
+            if is_stale() {
+                return Err(SearchCancelled);
+            }
+            let to_read = ((end - cursor) as usize).min(chunk_cap);
+            let filled = self.read_logical_direct(cursor, &mut buf[carry..carry + to_read]);
+            if filled == 0 {
+                break;
+            }
+            let total = carry + filled;
+            let hay = &buf[..total];
+            let base_offset = cursor - carry as u64;
+            let mut pos = 0usize;
+            while pos + nlen <= hay.len() {
+                let Some(rel) = hay[pos..=hay.len() - nlen].iter().position(|&b| b == first) else {
+                    break;
+                };
+                let idx = pos + rel;
+                if &hay[idx..idx + nlen] == needle {
+                    return Ok(usize::try_from(base_offset + idx as u64).ok());
+                }
+                pos = idx + 1;
+            }
+            cursor += filled as u64;
+            if overlap > 0 {
+                let keep = overlap.min(total);
+                buf.copy_within(total - keep..total, 0);
+                carry = keep;
+            }
+        }
+        Ok(None)
     }
 }

@@ -26,6 +26,9 @@ pub use charset::{
 pub use history::{BufferRev, ByteEdit, CaretSnapshot, History};
 pub use line_index::LineIndex;
 pub use marks::{Bias, MarkId, MarkStore};
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use paged_file::{PagedAsyncSave, PagedAsyncSearch, PagedSaveError, PagedSaveResult};
 pub use rope::{ByteRope, ChunkIter};
 
 use serde::{Deserialize, Serialize};
@@ -361,6 +364,60 @@ impl EditBuffer {
         }
     }
 
+    /// Internal async bridge: captures a zero-copy paged save snapshot (`>64 MiB`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn capture_paged_async_save(
+        &self,
+        allow_metadata_change: bool,
+    ) -> Option<Result<PagedAsyncSave, PagedSaveError>> {
+        let pf = self.paged_file.as_ref()?;
+        Some(paged_file::PagedFile::capture_async_save(
+            pf,
+            allow_metadata_change,
+        ))
+    }
+
+    /// Internal async bridge: captures a zero-copy `PieceTree` search snapshot (`>64 MiB`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn capture_paged_async_search(&self) -> Option<PagedAsyncSearch> {
+        let pf = self.paged_file.as_ref()?;
+        Some(paged_file::PagedFile::capture_async_search(pf))
+    }
+
+    /// Internal async bridge: commits a completed off-thread paged atomic save on the UI thread.
+    ///
+    /// When `exact_rev_match` is `true`, rebases the live `PagedFile` onto `resolved_target`
+    /// (freeing the old unlinked inode immediately) and marks the buffer clean.
+    /// When `exact_rev_match` is `false` (user typed while saving), keeps the live `PieceTree`
+    /// and open handle intact and forces the buffer to stay dirty.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn commit_paged_async_save(
+        &mut self,
+        resolved_target: &Path,
+        new_len: u64,
+        fp: DiskFingerprint,
+        exact_rev_match: bool,
+    ) -> io::Result<()> {
+        if let Some(pf) = &self.paged_file {
+            if exact_rev_match {
+                pf.rebase_after_async_save(resolved_target, new_len)?;
+                self.pending_journal_edits.clear();
+                self.journal_needs_reset = true;
+                self.journal_force_snapshot = false;
+                self.disk_fingerprint = Some(fp);
+            } else {
+                pf.mark_dirty_after_concurrent_async_save();
+                // Keep old disk_fingerprint / journal state for the still-dirty live PieceTree
+            }
+            return Ok(());
+        }
+        self.mark_saved_with_fingerprint(fp, exact_rev_match);
+        Ok(())
+    }
+
     /// Returns an immutable, `Send + Sync` snapshot in **O(1)** time (`Arc::clone`).
     #[must_use]
     pub fn snapshot(&self) -> BufferSnapshot {
@@ -641,6 +698,9 @@ impl EditBuffer {
     }
 
     /// Returns the number of lines in the buffer (at least 1) in O(1).
+    ///
+    /// For `>64 MiB` disk-paged buffers before a full scan completes, this is a lower
+    /// bound; check [`Self::is_line_count_exact`] to distinguish exact counts from lower bounds.
     #[must_use]
     pub fn line_count(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
@@ -648,6 +708,68 @@ impl EditBuffer {
             return pf.line_count();
         }
         self.rope.line_count()
+    }
+
+    /// Returns `true` when [`Self::line_count`] is exact.
+    ///
+    /// Always `true` for in-memory (`<= 64 MiB`) buffers. For `>64 MiB` disk-paged
+    /// buffers, `false` until a full scan reaches EOF (and flips back to `false` on
+    /// edits that invalidate scanned checkpoints until rescanned).
+    #[must_use]
+    pub fn is_line_count_exact(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            return pf.is_line_count_exact();
+        }
+        true
+    }
+
+    /// **Always moves backward** (step function, NOT snap-to-self): steps strictly backward
+    /// from `byte_offset` to the start of the previous UTF-8 codepoint (or enclosing
+    /// codepoint if `byte_offset` is mid-codepoint).
+    ///
+    /// - Clamps `byte_offset` to `self.len()`; returns `0` when already at `0`.
+    /// - On exact char boundaries, steps to the **preceding** char's start (ideal for
+    ///   Left arrow / Backspace).
+    /// - On invalid UTF-8 / orphan continuation bytes in raw-byte files, steps back
+    ///   exactly 1 byte (never panics, never loops, O(1) local 7-byte window across
+    ///   rope leaves and `Piece::Disk`/`Piece::Mem` seams).
+    #[must_use]
+    pub fn prev_char_boundary(&self, byte_offset: usize) -> usize {
+        let len = self.len();
+        let off = byte_offset.min(len);
+        if off == 0 {
+            return 0;
+        }
+        let win_start = off.saturating_sub(4);
+        let win_end = off.saturating_add(3).min(len);
+        let win = self.slice_bytes(win_start..win_end);
+        let rel = off - win_start;
+        step_prev_char_in_window(&win, win_start, rel)
+    }
+
+    /// **Always moves forward** (step function, NOT snap-to-self): steps strictly forward
+    /// from `byte_offset` to the end of the UTF-8 codepoint starting at (or enclosing)
+    /// `byte_offset`.
+    ///
+    /// - Clamps `byte_offset` to `self.len()`; returns `self.len()` when already at EOF.
+    /// - On exact char boundaries, steps to the **following** char's end (ideal for
+    ///   Right arrow / Delete).
+    /// - On invalid UTF-8 / orphan continuation bytes in raw-byte files, steps forward
+    ///   exactly 1 byte (never panics, never loops, O(1) local 7-byte window across
+    ///   rope leaves and `Piece::Disk`/`Piece::Mem` seams).
+    #[must_use]
+    pub fn next_char_boundary(&self, byte_offset: usize) -> usize {
+        let len = self.len();
+        let off = byte_offset.min(len);
+        if off >= len {
+            return len;
+        }
+        let win_start = off.saturating_sub(3);
+        let win_end = off.saturating_add(4).min(len);
+        let win = self.slice_bytes(win_start..win_end);
+        let rel = off - win_start;
+        step_next_char_in_window(&win, win_start, rel)
     }
 
     /// Converts a byte offset into `(line, col_utf8_bytes)` in O(log N).
@@ -1023,6 +1145,54 @@ impl EditBuffer {
 
         encode_str_lossless(self.charset, &out_text)
     }
+}
+
+/// Returns the UTF-8 byte width (`1..=4`) if `bytes` begins with a valid UTF-8 codepoint.
+fn valid_utf8_char_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let check_len = bytes.len().min(4);
+    match std::str::from_utf8(&bytes[..check_len]) {
+        Ok(s) => s.chars().next().map(char::len_utf8),
+        Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&bytes[..e.valid_up_to()])
+            .ok()
+            .and_then(|s| s.chars().next().map(char::len_utf8)),
+        Err(_) => None,
+    }
+}
+
+fn step_prev_char_in_window(win: &[u8], win_start: usize, rel: usize) -> usize {
+    if rel == 0 {
+        return win_start;
+    }
+    for back in 1..=rel.min(4) {
+        let start = rel - back;
+        if let Some(w) = valid_utf8_char_len(&win[start..])
+            && start + w >= rel
+        {
+            return win_start + start;
+        }
+    }
+    win_start + rel - 1
+}
+
+fn step_next_char_in_window(win: &[u8], win_start: usize, rel: usize) -> usize {
+    if rel >= win.len() {
+        return win_start + win.len();
+    }
+    if let Some(w) = valid_utf8_char_len(&win[rel..]) {
+        return win_start + rel + w;
+    }
+    for back in 1..=rel.min(3) {
+        let start = rel - back;
+        if let Some(w) = valid_utf8_char_len(&win[start..])
+            && start + w > rel
+        {
+            return win_start + start + w;
+        }
+    }
+    win_start + rel + 1
 }
 
 struct RawLine<'a> {
@@ -1792,6 +1962,85 @@ mod tests {
                     .is_err()
             );
             assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+        }
+    }
+
+    /// Reference naive UTF-8 step walk over a raw byte slice (valid + invalid UTF-8).
+    fn naive_char_spans(bytes: &[u8]) -> Vec<Range<usize>> {
+        let mut spans = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let w = valid_utf8_char_len(&bytes[i..]).unwrap_or(1);
+            spans.push(i..i + w);
+            i += w;
+        }
+        spans
+    }
+
+    fn naive_prev(bytes: &[u8], offset: usize) -> usize {
+        let off = offset.min(bytes.len());
+        if off == 0 {
+            return 0;
+        }
+        for sp in naive_char_spans(bytes) {
+            if sp.start < off && off <= sp.end {
+                return sp.start;
+            }
+        }
+        off - 1
+    }
+
+    fn naive_next(bytes: &[u8], offset: usize) -> usize {
+        let off = offset.min(bytes.len());
+        if off >= bytes.len() {
+            return bytes.len();
+        }
+        for sp in naive_char_spans(bytes) {
+            if sp.start <= off && off < sp.end {
+                return sp.end;
+            }
+        }
+        off + 1
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_char_boundary_steps_match_naive_walk(
+            chunks in prop::collection::vec(
+                prop_oneof![
+                    Just(b"a".to_vec()),
+                    Just("é".as_bytes().to_vec()),      // 2-byte UTF-8
+                    Just("中".as_bytes().to_vec()),     // 3-byte UTF-8
+                    Just("🦀".as_bytes().to_vec()),     // 4-byte UTF-8
+                    Just(vec![0x80u8]),                 // orphan continuation byte
+                    Just(vec![0xBFu8]),                 // orphan continuation byte
+                    Just(vec![0xFFu8]),                 // invalid byte
+                    Just(vec![0xC0u8, 0xAFu8]),         // overlong slash
+                    Just(vec![0xF0u8, 0x9Fu8]),         // truncated 4-byte sequence
+                    Just(vec![0xE2u8, 0x82u8]),         // truncated 3-byte sequence
+                ],
+                0..48,
+            )
+        ) {
+            let raw: Vec<u8> = chunks.into_iter().flatten().collect();
+            let buf = EditBuffer::from_bytes(&raw);
+            prop_assert_eq!(buf.prev_char_boundary(0), 0);
+            prop_assert_eq!(buf.next_char_boundary(raw.len()), raw.len());
+            prop_assert_eq!(buf.next_char_boundary(raw.len() + 99), raw.len());
+            for off in 0..=raw.len() {
+                let p = buf.prev_char_boundary(off);
+                let n = buf.next_char_boundary(off);
+                prop_assert_eq!(p, naive_prev(&raw, off));
+                prop_assert_eq!(n, naive_next(&raw, off));
+                if off > 0 {
+                    prop_assert!(p < off, "prev({off}) must strictly decrease");
+                }
+                if off < raw.len() {
+                    prop_assert!(n > off, "next({off}) must strictly increase");
+                }
+            }
         }
     }
 }

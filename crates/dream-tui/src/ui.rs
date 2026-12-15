@@ -64,11 +64,19 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| rec.doc_id.clone());
-                format!(
-                    " RECOVERY: Unsaved snapshot for '{}' ({} bytes) — [R]ecover / [D]iscard ",
-                    sanitize_for_terminal(&target_label),
-                    rec.bytes.len()
-                )
+                if let Some(ref deltas) = rec.replayed_deltas {
+                    format!(
+                        " RECOVERY: Unsaved edits for '{}' ({} delta(s)) — [R]ecover / [D]iscard ",
+                        sanitize_for_terminal(&target_label),
+                        deltas.len()
+                    )
+                } else {
+                    format!(
+                        " RECOVERY: Unsaved snapshot for '{}' ({} bytes) — [R]ecover / [D]iscard ",
+                        sanitize_for_terminal(&target_label),
+                        rec.bytes.len()
+                    )
+                }
             }
             PromptState::DiskConflict => {
                 if let Ok(info) = app.buffer_info()
