@@ -79,9 +79,9 @@ The initial GPUI `0.3.0` spike already passed on `muse-box` (`38.2 MiB`, `592` c
 
 ### B. Editing Semantics (IME, Syntax Highlighting, Multi-Caret Undo)
 - **IME preedit overlay (never `apply_edit` until commit):** While composing, `dream-workbench` holds `preedit: Option<PreeditState { anchor_byte, text, cursor_in_preedit }>`. The `Kernel` buffer stays **untouched** (zero undo entries, zero `DRMJRN03` journal deltas, zero dirty flip, zero LSP `didChange` churn); the renderer splices underlined `preedit.text` visually at `anchor_byte`. Only IME **commit** executes `Kernel::apply_edit`; cancel/blur simply clears `preedit`.
-- **Syntax highlighting (`v0.5.0` scope, 100% pure Rust, zero `cc`):**
-  - **`comp-lsp` semantic tokens** (`DecorationKind::SemanticToken`, already shipped) when an LSP server is attached, **plus** a lightweight built-in pure-Rust line-stateful lexer (keywords/strings/comments/numbers for common languages) for instant colors on frame 1 with no LSP.
-  - Hard per-line length cap (`8 KiB`) prevents backtracking/regex stalls on minified files. Full TextMate / `.vsix` grammars stay decoupled for `v0.6.0+`.
+- **Syntax highlighting (`v0.5.0` scope — intentionally NOT bundled):**
+  - `dream-ui` `v0.5.0` does **not** ship built-in language lexers or bundled grammars. It renders crisp plain text plus `comp-lsp` diagnostics / semantic tokens (`DecorationKind::SemanticToken`) when an LSP server is attached.
+  - Syntax highlighting and color themes are installed on demand from VS Code marketplace extensions (`.vsix`) in **`v0.6.0+` (`comp-vscode`)**, keeping `dream-ui` lean and decoupled from language grammar maintenance.
 - **Multi-caret undo grouping:**
   - All carets' edits from a single keystroke commit as **1 atomic undo entry** (requires a small additive `apply_multi_edit` / undo-group primitive in `dream-kernel` so multi-caret undo/redo/`rev`/journal stay 1-to-1 atomic).
   - Consecutive plain-character inserts coalesce by Emacs-style undo boundaries (~400 ms idle, whitespace/newline, cursor jump, paste, or insert↔delete switch).
@@ -100,7 +100,7 @@ The initial GPUI `0.3.0` spike already passed on `muse-box` (`38.2 MiB`, `592` c
 
 ## 5. Milestone 1 — `v0.5.0` Workbench Scope
 
-1. **Editor surface:** Virtualized viewport (`read_lines`), line-number gutter, caret + selection + multi-cursor (atomic undo), Unicode & CRLF stepping (`prev_char_boundary` / `next_char_boundary`), mouse click/drag selection, smooth wheel scroll, IME preedit overlay, pure-Rust + LSP semantic syntax highlighting, inline diagnostics squiggles & LSP hover/goto-definition.
+1. **Editor surface:** Virtualized viewport (`read_lines`), line-number gutter, caret + selection + multi-cursor (atomic undo), Unicode & CRLF stepping (`prev_char_boundary` / `next_char_boundary`), mouse click/drag selection, smooth wheel scroll, IME preedit overlay, plain-text rendering + `comp-lsp` semantic tokens, inline diagnostics squiggles & LSP hover/goto-definition.
 2. **Workbench chrome (VS Code geography):** Activity bar, collapsible/overlay Folder Explorer (`list_directory_async` + create/rename/delete), multi-tab bar with dirty `[+]` indicators, overflow menu & close guard, split panes, priority-ranked status bar (`LargeFileReadOnly` unlock control), non-modal banners (`DiskConflict`, crash `RECOVERY`, update available), and Command Palette.
 3. **Zero-block async UX:** Reserved durable save & `flush_journal_async` lane, graceful `DreamRuntime::shutdown()` on app quit, cancellable `search_buffer_async` find bar (works up to 1 GiB+).
 

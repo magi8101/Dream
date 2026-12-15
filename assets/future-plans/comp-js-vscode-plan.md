@@ -62,9 +62,9 @@ Built strictly on top of `comp-boa` + `dream-sdk`, `comp-vscode` implements a cu
 ### A. Milestone A — Declarative-Only `.vsix` & LSP Manifest Handoff (Zero JS First)
 Ship this milestone **before** building any `vscode.*` JS shims, and measure what extensions users actually load:
 - Color themes (`contributes.themes`) and file/UI icon themes (`contributes.iconThemes`)
+- Syntax highlighting grammars (`contributes.grammars`) installed on demand from VS Code marketplace `.vsix` packages (keeping `dream-ui` `v0.5.0` free of bundled language lexers; per-line length cap `8 KiB` prevents backtracking stalls on minified files)
 - Snippets (`contributes.snippets`) and language configurations (`contributes.languages`)
 - **Declarative LSP handoff to `comp-lsp`:** Extensions declare language servers in manifest metadata (`languageId → { command, args, initializationOptions }`) rather than calling Node `child_process`. The manifest loader verifies user consent / workspace trust, mints a scoped `TrustedCommand` (`mint_explicit_command_token(ws, program)`), and hands it straight to **`comp-lsp`**.
-- **TextMate grammars decoupled:** Full TextMate grammars require Oniguruma-class regexes (lookbehinds/backreferences) which are a separate project and must not block `dream-sdk` (`v0.4.0`), `dream-ui` (`v0.5.0`), or color themes.
 
 ### B. Milestone B — Demand-Driven Sandboxed `vscode.*` JS Shim (Deferred Until Post-Declarative)
 Only implement JS shims driven by real extension usage (avoiding premature surface sprawl around `activeTextEditor.edit`, selections, and events):
