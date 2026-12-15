@@ -80,7 +80,7 @@ Measured on Linux x86_64 with `pyperf` (`--processes 3 --values 5 --warmups 1 --
 
 ## Building & Testing
 
-Requires Rust `1.85+` (Edition 2024) for core crates and `1.88+` for `dream-tui`.
+Requires Rust `1.88+` (Edition 2024).
 
 ```bash
 # Run the minimal TUI editor on any file or folder
@@ -95,3 +95,7 @@ cargo check --target wasm32-unknown-unknown -p dream-platform -p dream-buffer -p
 # Run Criterion benchmarks
 cargo bench -p dream-buffer --bench buffer_bench
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).

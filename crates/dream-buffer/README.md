@@ -24,4 +24,4 @@ Raw-byte, encoding-safe editing buffer (`#![forbid(unsafe_code)]`, zero `cc`, `w
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Licensed under the [MIT License](../../LICENSE).

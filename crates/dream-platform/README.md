@@ -22,4 +22,4 @@ Cross-OS platform abstractions (`#![forbid(unsafe_code)]`, zero `cc`, `wasm32`-r
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Licensed under the [MIT License](../../LICENSE).

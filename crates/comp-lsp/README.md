@@ -20,4 +20,4 @@ All JSON-RPC framing, UTF-16 surrogate-pair offset mapping (`LineOffsetIndex`), 
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Licensed under the [MIT License](../../LICENSE).

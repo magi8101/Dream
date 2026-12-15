@@ -29,4 +29,4 @@ For developers embedding a headless terminal editor inside their own `ratatui` a
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Licensed under the [MIT License](../../LICENSE).
