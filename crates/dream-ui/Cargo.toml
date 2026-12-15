@@ -1,0 +1,43 @@
+[workspace]
+
+[package]
+name = "dream-ui"
+version = "0.5.0-dev"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/magi8101/Dream"
+readme = "README.md"
+description = "Cross-platform GPU desktop IDE workbench for Dream built on GPUI 0.3.0, dream-workbench, and dream-sdk."
+keywords = ["editor", "ide", "gui", "gpui", "dream"]
+categories = ["text-editors", "gui"]
+
+[features]
+default = ["wayland"]
+wayland = ["gpui_platform/wayland"]
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+async-channel = "2"
+comp-csv = { path = "../comp-csv" }
+comp-data = { path = "../comp-data" }
+comp-markdown = { path = "../comp-markdown" }
+comp-pdf = { path = "../comp-pdf" }
+dream-sdk = { path = "../dream-sdk", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp"] }
+dream-workbench = { path = "../dream-workbench" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+strip = true

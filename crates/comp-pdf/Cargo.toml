@@ -1,0 +1,16 @@
+[package]
+name = "comp-pdf"
+version = "0.5.0-dev"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/magi8101/Dream"
+description = "Pure-Rust, zero-cc, forbid(unsafe_code) PDF reader component for Dream powered by lopdf."
+keywords = ["pdf", "reader", "parser", "dream"]
+categories = ["text-processing", "parsing"]
+
+[dependencies]
+lopdf = { version = "0.35", default-features = false, features = ["nom_parser"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,4243 @@
+//! Sleek, reactive VS Code Modern GPUI workbench shell backed by [`dream_workbench::Workbench`].
+//!
+//! Features:
+//! - Native OS file/folder/save-as pickers (`Ctrl+O`, `Ctrl+Shift+O`, `Ctrl+Shift+S`) via GPUI
+//!   `prompt_for_paths` / `prompt_for_new_path` + window drag-and-drop (`ExternalPaths`).
+//! - VS Code Quick Open (`Ctrl+P` / centered Titlebar Command Center): fuzzy file search,
+//!   `>` switches to Command Palette (`Ctrl+Shift+P`), `:` switches to Go to Line (`Ctrl+G`).
+//! - Floating VS Code Find & Replace widget (`Ctrl+F` / `Ctrl+H`) anchored top-right of the editor.
+//! - Daily-driver editor ergonomics: smart `Home`/`End`, word jump/delete (`Ctrl+Left/Right/Backspace`),
+//!   double-click word select, triple-click & gutter line select, `Ctrl+D` multi-caret next match,
+//!   `Ctrl+L` select line, `Ctrl+Shift+K` delete line, `Shift+Alt+Down` duplicate line, `Alt+Up/Down` move line.
+//! - Interactive `4 px` resize sashes for Sidebar (`170 px` snap-collapse) & Bottom Panel,
+//!   plus draggable right-edge vertical scrollbar and VS Code Empty-Editor Watermark with keycaps.
+
+use crate::editor_canvas::{
+    EditorCanvasElement, PaintedLineLayout, SCROLLBAR_WIDTH_PX, scrollbar_geometry,
+};
+use crate::menubar::{
+    MenubarState, activate_selected_menu_item, move_menu_selection, render_menubar_buttons,
+    render_menubar_dropdown,
+};
+use crate::readers::{
+    ReaderKind, ReaderViewState, TabViewMode, detect_reader_kind, render_reader_pane,
+};
+use crate::theme_bridge::c;
+use dream_sdk::async_api::RedrawCoalescer;
+use dream_sdk::buffer::Editability;
+use dream_sdk::kernel::{BufferId, ConflictResolution, FsEntryKind, PositionEncoding};
+use dream_workbench::editor_state::{ByteLruCache, Selection, ShapeCacheKey};
+use dream_workbench::layout::{ActivityView, Breakpoint, FocusTarget, OverlayKind, PanelTab};
+use dream_workbench::theme::{RgbaColor, ThemeKind, metrics};
+use dream_workbench::{Workbench, WorkbenchEffect};
+use gpui::{
+    App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, EntityInputHandler,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, Role, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, Task, UTF16Selection, Window, actions, div, point,
+    prelude::*, px,
+};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+actions!(
+    dream_ui,
+    [
+        Save,
+        SaveAs,
+        OpenFile,
+        OpenFolder,
+        QuickOpen,
+        GoToLine,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        Quit,
+        Undo,
+        Redo,
+        Copy,
+        Cut,
+        Paste,
+        SelectAll,
+        Find,
+        Replace,
+        SelectNextOccurrence,
+        SelectLine,
+        DeleteLine,
+        DuplicateLine,
+        MoveLineUp,
+        MoveLineDown,
+        ToggleSidebar,
+        TogglePanel,
+        TogglePreview,
+        ToggleSplitPreview,
+        CommandPalette,
+        ToggleTheme,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        AllowLargeEdit,
+        ToggleTelemetry,
+        Escape,
+        Backspace,
+        WordBackspace,
+        Delete,
+        WordDelete,
+        Enter,
+        TabKey,
+        Left,
+        Right,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        DocStart,
+        DocEnd,
+        PageUp,
+        PageDown,
+    ]
+);
+
+/// Active interactive drag target (resize sashes or editor scrollbar thumb).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    SidebarSash,
+    PanelSash,
+    SplitDivider,
+    EditorScrollbar,
+}
+
+/// Registers VS Code-standard desktop keybindings on the GPUI [`App`].
+pub fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-s", Save, None),
+        KeyBinding::new("cmd-s", Save, None),
+        KeyBinding::new("ctrl-shift-s", SaveAs, None),
+        KeyBinding::new("cmd-shift-s", SaveAs, None),
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("cmd-o", OpenFile, None),
+        KeyBinding::new("ctrl-shift-o", OpenFolder, None),
+        KeyBinding::new("cmd-shift-o", OpenFolder, None),
+        KeyBinding::new("ctrl-p", QuickOpen, None),
+        KeyBinding::new("cmd-p", QuickOpen, None),
+        KeyBinding::new("ctrl-g", GoToLine, None),
+        KeyBinding::new("cmd-g", GoToLine, None),
+        KeyBinding::new("ctrl-n", NewTab, None),
+        KeyBinding::new("cmd-n", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-pagedown", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("ctrl-pageup", PrevTab, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("ctrl-z", Undo, None),
+        KeyBinding::new("cmd-z", Undo, None),
+        KeyBinding::new("ctrl-y", Redo, None),
+        KeyBinding::new("ctrl-shift-z", Redo, None),
+        KeyBinding::new("cmd-shift-z", Redo, None),
+        KeyBinding::new("ctrl-c", Copy, None),
+        KeyBinding::new("cmd-c", Copy, None),
+        KeyBinding::new("ctrl-x", Cut, None),
+        KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("ctrl-h", Replace, None),
+        KeyBinding::new("cmd-alt-f", Replace, None),
+        KeyBinding::new("ctrl-d", SelectNextOccurrence, None),
+        KeyBinding::new("cmd-d", SelectNextOccurrence, None),
+        KeyBinding::new("ctrl-l", SelectLine, None),
+        KeyBinding::new("cmd-l", SelectLine, None),
+        KeyBinding::new("ctrl-shift-k", DeleteLine, None),
+        KeyBinding::new("cmd-shift-k", DeleteLine, None),
+        KeyBinding::new("shift-alt-down", DuplicateLine, None),
+        KeyBinding::new("alt-up", MoveLineUp, None),
+        KeyBinding::new("alt-down", MoveLineDown, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-j", TogglePanel, None),
+        KeyBinding::new("cmd-j", TogglePanel, None),
+        KeyBinding::new("ctrl-shift-v", TogglePreview, None),
+        KeyBinding::new("cmd-shift-v", TogglePreview, None),
+        KeyBinding::new("ctrl-alt-v", ToggleSplitPreview, None),
+        KeyBinding::new("cmd-alt-v", ToggleSplitPreview, None),
+        KeyBinding::new("ctrl-shift-p", CommandPalette, None),
+        KeyBinding::new("cmd-shift-p", CommandPalette, None),
+        KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("f5", AllowLargeEdit, None),
+        KeyBinding::new("f12", ToggleTelemetry, None),
+        KeyBinding::new("escape", Escape, None),
+        KeyBinding::new("backspace", Backspace, None),
+        KeyBinding::new("ctrl-backspace", WordBackspace, None),
+        KeyBinding::new("alt-backspace", WordBackspace, None),
+        KeyBinding::new("delete", Delete, None),
+        KeyBinding::new("ctrl-delete", WordDelete, None),
+        KeyBinding::new("alt-delete", WordDelete, None),
+        KeyBinding::new("enter", Enter, None),
+        KeyBinding::new("tab", TabKey, None),
+        KeyBinding::new("left", Left, None),
+        KeyBinding::new("right", Right, None),
+        KeyBinding::new("ctrl-left", WordLeft, None),
+        KeyBinding::new("ctrl-right", WordRight, None),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, None),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, None),
+        KeyBinding::new("up", Up, None),
+        KeyBinding::new("down", Down, None),
+        KeyBinding::new("shift-left", SelectLeft, None),
+        KeyBinding::new("shift-right", SelectRight, None),
+        KeyBinding::new("shift-up", SelectUp, None),
+        KeyBinding::new("shift-down", SelectDown, None),
+        KeyBinding::new("home", Home, None),
+        KeyBinding::new("end", End, None),
+        KeyBinding::new("shift-home", SelectHome, None),
+        KeyBinding::new("shift-end", SelectEnd, None),
+        KeyBinding::new("ctrl-home", DocStart, None),
+        KeyBinding::new("ctrl-end", DocEnd, None),
+        KeyBinding::new("pageup", PageUp, None),
+        KeyBinding::new("pagedown", PageDown, None),
+    ]);
+}
+
+/// Color-coded file-extension badge `(label, accent_color)` for VS Code-style tabs & Explorer.
+fn file_badge(name: &str) -> (&'static str, RgbaColor) {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => ("RS", RgbaColor::rgb(0xDE935F)),
+        "toml" => ("TM", RgbaColor::rgb(0x9C9C9C)),
+        "md" | "mdx" | "markdown" => ("MD", RgbaColor::rgb(0x519ABA)),
+        "csv" | "tsv" => ("TB", RgbaColor::rgb(0x4EC9B0)),
+        "pdf" => ("PD", RgbaColor::rgb(0xF14C4C)),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => ("IM", RgbaColor::rgb(0xC586C0)),
+        "json" | "jsonc" => ("{}", RgbaColor::rgb(0xCBCB41)),
+        "ts" | "tsx" => ("TS", RgbaColor::rgb(0x3178C6)),
+        "js" | "jsx" | "mjs" => ("JS", RgbaColor::rgb(0xF1E05A)),
+        "py" => ("PY", RgbaColor::rgb(0x3572A5)),
+        "c" | "h" | "cpp" | "hpp" => ("C+", RgbaColor::rgb(0x5555FF)),
+        "sh" | "bash" | "zsh" => ("SH", RgbaColor::rgb(0x89E051)),
+        "css" | "scss" => ("CS", RgbaColor::rgb(0x563D7C)),
+        "html" | "htm" => ("HT", RgbaColor::rgb(0xE34C26)),
+        "yml" | "yaml" => ("YM", RgbaColor::rgb(0xCB171E)),
+        "lock" => ("LK", RgbaColor::rgb(0x6E7681)),
+        "txt" | "log" => ("TX", RgbaColor::rgb(0x8E95A0)),
+        _ => ("··", RgbaColor::rgb(0x7A828E)),
+    }
+}
+
+/// Subtle floating elevation shadow matching VS Code Modern overlays & Find widget.
+pub(crate) fn floating_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: c(RgbaColor::rgba(0x00000077)).into(),
+        offset: point(px(0.0), px(8.0)),
+        blur_radius: px(20.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+/// Renders VS Code-style keyboard keycap pills for a shortcut string like `"Ctrl+Shift+P"`.
+fn render_keycaps(shortcut: &str, theme: dream_workbench::theme::DreamTheme) -> gpui::Div {
+    let mut row = div().flex().items_center().gap(px(3.0));
+    if shortcut.is_empty() {
+        return row;
+    }
+    for part in shortcut.split('+') {
+        row = row.child(
+            div()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(c(theme.input_background))
+                .border_1()
+                .border_color(c(theme.input_border))
+                .text_size(px(10.0))
+                .text_color(c(theme.description_foreground))
+                .child(part.to_owned()),
+        );
+    }
+    row
+}
+
+/// Root GPUI view wrapping [`Workbench`].
+pub struct DreamApp {
+    pub workbench: Workbench,
+    pub focus_handle: FocusHandle,
+    pub redraw_coalescer: RedrawCoalescer,
+    pub shape_cache: ByteLruCache<ShapeCacheKey, Arc<ShapedLine>>,
+    pub painted_lines: Vec<PaintedLineLayout>,
+    pub last_editor_bounds: Option<Bounds<Pixels>>,
+    pub last_visible_rows: usize,
+    pub last_gutter_width_px: f32,
+    pub last_first_visible_byte: usize,
+    scrollbar_grab_offset_px: f32,
+    pub is_selecting: bool,
+    drag_target: Option<DragTarget>,
+    toast: Option<(String, bool)>,
+    pub reader_states: HashMap<BufferId, ReaderViewState>,
+    pub split_ratio: f32,
+    pub menubar: MenubarState,
+    editor_scroll_accum: f32,
+    explorer_scroll_accum: f32,
+    pub wake_count: usize,
+    _wake_task: Task<()>,
+}
+
+impl DreamApp {
+    /// Creates a new `DreamApp` anchored at `workspace_root` with the zero-polling
+    /// `RedrawCoalescer -> bounded(1) -> cx.notify()` foreground wake bridge.
+    pub fn new(workspace_root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        let coalescer = RedrawCoalescer::new(move || {
+            let _ = tx.try_send(());
+        });
+        let workbench = Workbench::new(workspace_root, Some(coalescer.clone()));
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let wake_task = cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                let alive = this
+                    .update(cx, |app, cx| {
+                        app.redraw_coalescer.begin_frame();
+                        app.wake_count = app.wake_count.saturating_add(1);
+                        if app.workbench.drain_completions() {
+                            app.process_effects(cx);
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            workbench,
+            focus_handle,
+            redraw_coalescer: coalescer,
+            shape_cache: ByteLruCache::with_default_budget(),
+            painted_lines: Vec::new(),
+            last_editor_bounds: None,
+            last_visible_rows: 30,
+            last_gutter_width_px: 52.0,
+            last_first_visible_byte: 0,
+            scrollbar_grab_offset_px: 14.0,
+            is_selecting: false,
+            drag_target: None,
+            toast: None,
+            reader_states: HashMap::new(),
+            split_ratio: 0.5,
+            menubar: MenubarState::default(),
+            editor_scroll_accum: 0.0,
+            explorer_scroll_accum: 0.0,
+            wake_count: 0,
+            _wake_task: wake_task,
+        }
+    }
+
+    pub fn reader_state(&self, id: BufferId) -> Option<&ReaderViewState> {
+        self.reader_states.get(&id)
+    }
+
+    pub fn reader_state_mut(&mut self, id: BufferId) -> &mut ReaderViewState {
+        self.reader_states.entry(id).or_default()
+    }
+
+    pub fn reader_scroll_row(&self, id: BufferId) -> usize {
+        self.reader_states
+            .get(&id)
+            .map(|s| s.scroll_row)
+            .unwrap_or(0)
+    }
+
+    /// Detects the native pure-Rust reader for the active buffer, if any.
+    pub fn active_reader_kind(&self) -> Option<ReaderKind> {
+        let info = self.workbench.active_buffer_info()?;
+        detect_reader_kind(info.path.as_deref(), &info.name, info.editability)
+    }
+
+    /// Returns `(active_buffer_id, detected_reader_kind, active_view_mode)`, lazily
+    /// initializing per-buffer reader state so PDFs, CSVs, images, and binaries open
+    /// directly in their native reader while Markdown/JSON/TOML default to Editor.
+    pub fn active_view_mode(&mut self) -> (Option<BufferId>, Option<ReaderKind>, TabViewMode) {
+        let Some(tab) = self.workbench.active_tab() else {
+            return (None, None, TabViewMode::Editor);
+        };
+        let buf_id = tab.buffer_id;
+        let kind = self.active_reader_kind();
+        let mode = self
+            .reader_states
+            .entry(buf_id)
+            .or_insert_with(|| ReaderViewState::for_kind(kind))
+            .mode;
+        (Some(buf_id), kind, mode)
+    }
+
+    fn prune_reader_states(&mut self) {
+        let open_ids: Vec<BufferId> = self.workbench.tabs.iter().map(|t| t.buffer_id).collect();
+        self.reader_states.retain(|id, _| open_ids.contains(id));
+    }
+
+    pub fn prune_reader_states_pub(&mut self) {
+        self.prune_reader_states();
+    }
+
+    pub fn show_toast(&mut self, message: String, is_error: bool) {
+        self.toast = Some((message, is_error));
+    }
+
+    pub fn toggle_active_preview_mode(&mut self) {
+        let (Some(buf_id), _kind, cur_mode) = self.active_view_mode() else {
+            return;
+        };
+        let next = if cur_mode == TabViewMode::Preview {
+            TabViewMode::Editor
+        } else {
+            TabViewMode::Preview
+        };
+        self.reader_state_mut(buf_id).mode = next;
+    }
+
+    pub fn toggle_active_split_preview_mode(&mut self) {
+        let (Some(buf_id), kind, cur_mode) = self.active_view_mode() else {
+            return;
+        };
+        let supports_split = kind.is_some_and(ReaderKind::supports_split);
+        let next = if !supports_split {
+            if cur_mode == TabViewMode::Preview {
+                TabViewMode::Editor
+            } else {
+                TabViewMode::Preview
+            }
+        } else if cur_mode == TabViewMode::SplitPreview {
+            TabViewMode::Editor
+        } else {
+            TabViewMode::SplitPreview
+        };
+        self.reader_state_mut(buf_id).mode = next;
+    }
+
+    pub fn is_dragging_scrollbar(&self) -> bool {
+        self.drag_target == Some(DragTarget::EditorScrollbar)
+    }
+
+    fn sync_caret_scroll(&mut self) {
+        let rows = self.last_visible_rows.max(1);
+        self.workbench.ensure_caret_visible(rows);
+    }
+
+    fn current_scrollbar_geometry(&self) -> Option<(f32, f32, f32)> {
+        let bounds = self.last_editor_bounds?;
+        let track_h = f32::from(bounds.size.height);
+        let info = self.workbench.active_buffer_info()?;
+        let scroll_line = self.workbench.active_tab()?.view.scroll_line;
+        let vis_rows = self.last_visible_rows.max(1);
+        let (thumb_top, thumb_h) = scrollbar_geometry(
+            track_h,
+            info.line_count.max(1),
+            vis_rows,
+            scroll_line,
+            self.last_first_visible_byte,
+            info.byte_len,
+            info.line_count_exact,
+        )?;
+        Some((track_h, thumb_top, thumb_h))
+    }
+
+    fn scrub_scrollbar_to_y(&mut self, y: Pixels) {
+        let Some(bounds) = self.last_editor_bounds else {
+            return;
+        };
+        let Some(info) = self.workbench.active_buffer_info() else {
+            return;
+        };
+        let Some((track_h, _thumb_top, thumb_h)) = self.current_scrollbar_geometry() else {
+            return;
+        };
+        let usable = f64::from((track_h - thumb_h).max(1.0));
+        let rel_top = f64::from(f32::from(y) - f32::from(bounds.top()) - self.scrollbar_grab_offset_px);
+        let frac = (rel_top / usable).clamp(0.0, 1.0);
+
+        if info.line_count_exact {
+            let max_scroll = info.line_count.saturating_sub(self.last_visible_rows.max(1));
+            if let Some(tab) = self.workbench.active_tab_mut() {
+                tab.view.scroll_line = (frac * max_scroll as f64).round() as usize;
+            }
+        } else if let Some(buf_id) = self.workbench.active_tab().map(|t| t.buffer_id) {
+            let target_byte = if info.byte_len == 0 {
+                0
+            } else {
+                ((frac * info.byte_len.saturating_sub(1) as f64).round() as usize)
+                    .min(info.byte_len.saturating_sub(1))
+            };
+            if let Ok(pos) =
+                self.workbench
+                    .kernel
+                    .byte_to_pos(buf_id, target_byte, PositionEncoding::Utf8Bytes)
+                && let Some(tab) = self.workbench.active_tab_mut()
+            {
+                tab.view.scroll_line = pos.line as usize;
+                self.last_first_visible_byte = target_byte;
+            }
+        }
+    }
+
+    fn open_native_file_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open File".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    for p in paths {
+                        if p.is_dir() {
+                            app.workbench.set_workspace_root(p);
+                        } else {
+                            app.workbench.open_file_async(p);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_native_folder_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(dir) = paths.pop()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.workbench.set_workspace_root(dir);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_native_save_as_picker(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+        let dir = self
+            .workbench
+            .kernel
+            .buffer_info(buffer_id)
+            .ok()
+            .and_then(|i| i.path)
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.workbench.workspace_root.clone());
+        let suggested = self
+            .workbench
+            .kernel
+            .buffer_info(buffer_id)
+            .ok()
+            .map(|i| i.name)
+            .unwrap_or_else(|| "untitled.txt".to_owned());
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(dest))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.workbench.save_buffer_as_path(buffer_id, dest);
+                    app.process_effects(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Executes declarative [`WorkbenchEffect`]s emitted by [`Workbench`].
+    pub fn process_effects(&mut self, cx: &mut Context<Self>) {
+        for effect in self.workbench.take_effects() {
+            match effect {
+                WorkbenchEffect::CopyToClipboard(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                WorkbenchEffect::OpenFileDialog => {
+                    self.open_native_file_picker(cx);
+                }
+                WorkbenchEffect::OpenFolderDialog => {
+                    self.open_native_folder_picker(cx);
+                }
+                WorkbenchEffect::SaveAsDialog(buf_id) => {
+                    self.open_native_save_as_picker(buf_id, cx);
+                }
+                WorkbenchEffect::ShowNotification { message, is_error } => {
+                    self.toast = Some((message, is_error));
+                }
+                WorkbenchEffect::ConfirmQuit { dirty_count } => {
+                    self.toast = Some((
+                        format!("{dirty_count} unsaved file(s) — press Ctrl+Q again to quit"),
+                        false,
+                    ));
+                }
+                WorkbenchEffect::QuitApp => {
+                    cx.quit();
+                }
+            }
+        }
+    }
+
+    fn on_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for p in paths.paths() {
+            if p.is_dir() {
+                self.workbench.set_workspace_root(p.clone());
+            } else {
+                self.workbench.open_file_async(p.clone());
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn hit_test_row(&self, pos: Point<Pixels>) -> Option<&PaintedLineLayout> {
+        if self.painted_lines.is_empty() {
+            return None;
+        }
+        if let Some(first) = self.painted_lines.first()
+            && pos.y < first.origin.y
+        {
+            return Some(first);
+        }
+        for row in &self.painted_lines {
+            let bottom = row.origin.y + row.line_height;
+            if pos.y >= row.origin.y && pos.y < bottom {
+                return Some(row);
+            }
+        }
+        self.painted_lines.last()
+    }
+
+    fn hit_test_editor(&self, pos: Point<Pixels>) -> Option<usize> {
+        let row = self.hit_test_row(pos)?;
+        let local_x = (pos.x - row.origin.x).max(px(0.0));
+        Some(row.byte_offset_for_x(local_x))
+    }
+
+    fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+            if self.drag_target.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(target) = self.drag_target {
+            match target {
+                DragTarget::SidebarSash => {
+                    let act_w = if self.workbench.layout.breakpoint == Breakpoint::Compact {
+                        metrics::ACTIVITYBAR_COMPACT_WIDTH
+                    } else {
+                        metrics::ACTIVITYBAR_WIDTH
+                    };
+                    let proposed = f32::from(event.position.x) - act_w;
+                    self.workbench.layout.drag_sidebar_width(proposed);
+                    cx.notify();
+                }
+                DragTarget::PanelSash => {
+                    let bottom_edge =
+                        self.workbench.layout.window_height - metrics::STATUSBAR_HEIGHT;
+                    let proposed_h = bottom_edge - f32::from(event.position.y);
+                    self.workbench.layout.set_panel_height_px(proposed_h);
+                    cx.notify();
+                }
+                DragTarget::SplitDivider => {
+                    let act_w = if self.workbench.layout.breakpoint == Breakpoint::Compact {
+                        metrics::ACTIVITYBAR_COMPACT_WIDTH
+                    } else {
+                        metrics::ACTIVITYBAR_WIDTH
+                    };
+                    let sidebar_used = if self.workbench.layout.is_sidebar_docked() {
+                        self.workbench.layout.sidebar_width + 4.0
+                    } else {
+                        0.0
+                    };
+                    let editor_left = act_w + sidebar_used;
+                    let editor_w = (self.workbench.layout.window_width - editor_left).max(200.0);
+                    let frac = (f32::from(event.position.x) - editor_left) / editor_w;
+                    self.split_ratio = frac.clamp(0.2, 0.8);
+                    cx.notify();
+                }
+                DragTarget::EditorScrollbar => {
+                    self.scrub_scrollbar_to_y(event.position.y);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn on_root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = false;
+        if self.drag_target.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_editor_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench.layout.dismiss_overlay();
+        self.workbench.layout.focus = FocusTarget::Editor;
+        window.focus(&self.focus_handle, cx);
+
+        // 1. Check right-edge vertical scrollbar hit (14 px track)
+        if let Some(bounds) = self.last_editor_bounds
+            && event.position.x >= bounds.right() - px(SCROLLBAR_WIDTH_PX)
+            && let Some((_track_h, thumb_top, thumb_h)) = self.current_scrollbar_geometry()
+        {
+            self.drag_target = Some(DragTarget::EditorScrollbar);
+            let rel_y = f32::from(event.position.y) - f32::from(bounds.top());
+            if rel_y >= thumb_top && rel_y <= thumb_top + thumb_h {
+                // Preserve exact grab point inside the thumb so clicking never teleports
+                self.scrollbar_grab_offset_px = rel_y - thumb_top;
+            } else {
+                // Clicked on track: center thumb smoothly on click position
+                self.scrollbar_grab_offset_px = thumb_h * 0.5;
+                self.scrub_scrollbar_to_y(event.position.y);
+            }
+            cx.notify();
+            return;
+        }
+
+        // 2. Check line-number gutter click -> selects whole line (VS Code gutter_mouse)
+        if let Some(bounds) = self.last_editor_bounds
+            && event.position.x <= bounds.left() + px(self.last_gutter_width_px)
+        {
+            if let Some(line_idx) = self.hit_test_row(event.position).map(|r| r.line_idx) {
+                self.workbench
+                    .select_line_at(line_idx, event.modifiers.shift);
+            }
+            cx.notify();
+            return;
+        }
+
+        // 3. Click inside text: double-click selects word, triple-click selects line
+        if event.click_count >= 3 {
+            if let Some(line_idx) = self.hit_test_row(event.position).map(|r| r.line_idx) {
+                self.workbench.select_line_at(line_idx, false);
+            }
+            self.is_selecting = false;
+            cx.notify();
+            return;
+        }
+        if event.click_count == 2 {
+            if let Some(offset) = self.hit_test_editor(event.position) {
+                self.workbench.select_word_at(offset);
+            }
+            self.is_selecting = false;
+            cx.notify();
+            return;
+        }
+
+        self.is_selecting = true;
+        if let Some(offset) = self.hit_test_editor(event.position)
+            && let Some(tab) = self.workbench.active_tab_mut()
+        {
+            if event.modifiers.alt {
+                tab.view.add_caret(offset);
+            } else if event.modifiers.shift {
+                let anchor = tab.view.primary().anchor;
+                tab.view.selections = vec![Selection {
+                    anchor,
+                    focus: offset,
+                }];
+                tab.view.break_undo_group();
+            } else {
+                tab.view.set_caret(offset);
+            }
+            tab.view.clear_preedit();
+        }
+        cx.notify();
+    }
+
+    fn on_editor_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+            return;
+        }
+        if !self.is_selecting || self.drag_target.is_some() {
+            return;
+        }
+        if let Some(offset) = self.hit_test_editor(event.position)
+            && let Some(tab) = self.workbench.active_tab_mut()
+        {
+            let anchor = tab.view.primary().anchor;
+            tab.view.selections = vec![Selection {
+                anchor,
+                focus: offset,
+            }];
+            cx.notify();
+        }
+    }
+
+    fn on_editor_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = false;
+    }
+
+    fn on_editor_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_h = self.workbench.layout.line_height_px().max(12.0);
+        // Wayland/OS already scales ScrollDelta::Lines by system lines (~3 per notch).
+        let delta_lines: f32 = match event.delta {
+            ScrollDelta::Lines(pt) => -pt.y,
+            ScrollDelta::Pixels(pt) => -f32::from(pt.y) / line_h,
+        };
+        let delta_x: f32 = match event.delta {
+            ScrollDelta::Lines(pt) => -pt.x * 16.0,
+            ScrollDelta::Pixels(pt) => -f32::from(pt.x),
+        };
+        self.editor_scroll_accum += delta_lines;
+        let step = self.editor_scroll_accum.trunc() as isize;
+        if step != 0 {
+            self.editor_scroll_accum -= step as f32;
+        }
+        let (max_line, line_count_exact) = self
+            .workbench
+            .active_buffer_info()
+            .map(|i| (i.line_count.saturating_sub(1), i.line_count_exact))
+            .unwrap_or((0, true));
+        if let Some(tab) = self.workbench.active_tab_mut() {
+            if step != 0 {
+                let cur = tab.view.scroll_line as isize;
+                let next = if line_count_exact {
+                    (cur + step).clamp(0, max_line as isize) as usize
+                } else {
+                    // For lazily-paged >64 MiB files, allow scrolling past the current
+                    // scanned-prefix frontier so viewport reads advance smoothly toward EOF.
+                    (cur + step).max(0) as usize
+                };
+                if next == 0 || (line_count_exact && next == max_line) {
+                    self.editor_scroll_accum = 0.0;
+                }
+                tab.view.scroll_line = next;
+            }
+            tab.view.scroll_x_px = (tab.view.scroll_x_px + delta_x).max(0.0);
+            cx.notify();
+        }
+    }
+
+    fn on_explorer_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_rows: f32 = match event.delta {
+            ScrollDelta::Lines(pt) => -pt.y,
+            ScrollDelta::Pixels(pt) => -f32::from(pt.y) / metrics::TREE_ROW_HEIGHT,
+        };
+        self.explorer_scroll_accum += delta_rows;
+        let step = self.explorer_scroll_accum.trunc() as isize;
+        if step == 0 {
+            return;
+        }
+        self.explorer_scroll_accum -= step as f32;
+        let max_row = self.workbench.explorer_rows.len().saturating_sub(1);
+        let cur = self.workbench.explorer_scroll_row as isize;
+        let next = (cur + step).clamp(0, max_row as isize) as usize;
+        if next == 0 || next == max_row {
+            self.explorer_scroll_accum = 0.0;
+        }
+        self.workbench.explorer_scroll_row = next;
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Action Handlers (Immediate Sync Dispatch)
+    // -----------------------------------------------------------------------
+
+    fn on_save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("file.save");
+        self.process_effects(cx);
+        cx.notify();
+    }
+
+    fn on_save_as(&mut self, _: &SaveAs, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("file.saveAs");
+        self.process_effects(cx);
+        cx.notify();
+    }
+
+    fn on_open_file(&mut self, _: &OpenFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("file.open");
+        self.process_effects(cx);
+        cx.notify();
+    }
+
+    fn on_open_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("file.openFolder");
+        self.process_effects(cx);
+        cx.notify();
+    }
+
+    fn on_quick_open(&mut self, _: &QuickOpen, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.open_quick_open();
+        cx.notify();
+    }
+
+    fn on_go_to_line(&mut self, _: &GoToLine, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.open_go_to_line();
+        cx.notify();
+    }
+
+    fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("file.new");
+        cx.notify();
+    }
+
+    fn on_close_tab(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("file.closeTab");
+        self.prune_reader_states();
+        cx.notify();
+    }
+
+    fn on_toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_active_preview_mode();
+        cx.notify();
+    }
+
+    fn on_toggle_split_preview(
+        &mut self,
+        _: &ToggleSplitPreview,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_active_split_preview_mode();
+        cx.notify();
+    }
+
+    fn on_next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.cycle_tab(1);
+        cx.notify();
+    }
+
+    fn on_prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.cycle_tab(-1);
+        cx.notify();
+    }
+
+    fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.request_quit();
+        self.process_effects(cx);
+        cx.notify();
+    }
+
+    fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.undo();
+        self.sync_caret_scroll();
+        cx.notify();
+    }
+
+    fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.redo();
+        self.sync_caret_scroll();
+        cx.notify();
+    }
+
+    fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.copy_selection();
+        self.process_effects(cx);
+    }
+
+    fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.copy_selection();
+        self.process_effects(cx);
+        if self
+            .workbench
+            .active_tab()
+            .is_some_and(|t| t.view.selections.iter().any(|s| !s.is_empty()))
+        {
+            self.workbench.backspace();
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        match self.workbench.layout.focus {
+            FocusTarget::FindInput => {
+                let mut q = self.workbench.find.query.clone();
+                q.push_str(&text.replace('\n', " "));
+                let offset = self
+                    .workbench
+                    .active_tab()
+                    .map(|t| t.view.primary().focus)
+                    .unwrap_or(0);
+                self.workbench.start_find_async(q, offset, true);
+            }
+            FocusTarget::ReplaceInput => {
+                self.workbench
+                    .find
+                    .replace_text
+                    .push_str(&text.replace('\n', " "));
+            }
+            FocusTarget::CommandPalette => {
+                self.workbench
+                    .palette_query
+                    .push_str(&text.replace('\n', " "));
+                self.workbench.palette_selected = 0;
+            }
+            FocusTarget::QuickOpen => {
+                self.workbench
+                    .quick_open_query
+                    .push_str(&text.replace('\n', " "));
+                self.workbench.quick_open_selected = 0;
+            }
+            FocusTarget::GoToLine => {
+                self.workbench.go_to_line_query.push_str(text.trim());
+            }
+            _ => {
+                self.workbench.insert_text(&text, false);
+                self.sync_caret_scroll();
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(info) = self.workbench.active_buffer_info()
+            && let Some(tab) = self.workbench.active_tab_mut()
+        {
+            tab.view.selections = vec![Selection {
+                anchor: 0,
+                focus: info.byte_len,
+            }];
+            tab.view.break_undo_group();
+            cx.notify();
+        }
+    }
+
+    fn on_find(&mut self, _: &Find, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.open_find(false);
+        cx.notify();
+    }
+
+    fn on_replace(&mut self, _: &Replace, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.open_find(true);
+        cx.notify();
+    }
+
+    fn on_select_next_occurrence(
+        &mut self,
+        _: &SelectNextOccurrence,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.select_next_occurrence();
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_line(&mut self, _: &SelectLine, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.expand_select_line();
+            cx.notify();
+        }
+    }
+
+    fn on_delete_line(&mut self, _: &DeleteLine, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.delete_active_line();
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_duplicate_line(&mut self, _: &DuplicateLine, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.duplicate_active_line();
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_move_line_up(&mut self, _: &MoveLineUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_active_line(true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_move_line_down(&mut self, _: &MoveLineDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_active_line(false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("view.toggleSidebar");
+        cx.notify();
+    }
+
+    fn on_toggle_panel(&mut self, _: &TogglePanel, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.execute_command("view.togglePanel");
+        cx.notify();
+    }
+
+    fn on_command_palette(&mut self, _: &CommandPalette, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.open_command_palette();
+        cx.notify();
+    }
+
+    fn on_toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.toggle_theme();
+        self.shape_cache.clear();
+        cx.notify();
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.layout.zoom_in();
+        cx.notify();
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.layout.zoom_out();
+        cx.notify();
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.layout.zoom_reset();
+        cx.notify();
+    }
+
+    fn on_allow_large_edit(&mut self, _: &AllowLargeEdit, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.allow_large_file_editing_active();
+        cx.notify();
+    }
+
+    fn on_toggle_telemetry(&mut self, _: &ToggleTelemetry, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.layout.show_frame_telemetry = !self.workbench.layout.show_frame_telemetry;
+        cx.notify();
+    }
+
+    fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menubar.is_open() {
+            self.menubar.close();
+            cx.notify();
+            return;
+        }
+        if self.toast.take().is_some() && self.workbench.layout.overlay == OverlayKind::None {
+            cx.notify();
+        }
+        if self.workbench.layout.dismiss_overlay() {
+            cx.notify();
+            return;
+        }
+        if self.workbench.find.visible {
+            self.workbench.find.visible = false;
+            self.workbench.layout.focus = FocusTarget::Editor;
+            cx.notify();
+            return;
+        }
+        if let Some(tab) = self.workbench.active_tab_mut() {
+            if tab.view.preedit.is_some() {
+                tab.view.clear_preedit();
+            } else if tab.view.selections.len() > 1 {
+                let primary = tab.view.primary();
+                tab.view.set_caret(primary.focus);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        match self.workbench.layout.focus {
+            FocusTarget::FindInput => {
+                let mut q = self.workbench.find.query.clone();
+                q.pop();
+                let offset = self
+                    .workbench
+                    .active_tab()
+                    .map(|t| t.view.primary().focus)
+                    .unwrap_or(0);
+                self.workbench.start_find_async(q, offset, true);
+            }
+            FocusTarget::ReplaceInput => {
+                self.workbench.find.replace_text.pop();
+            }
+            FocusTarget::CommandPalette => {
+                if self.workbench.palette_query.is_empty() {
+                    self.workbench.open_quick_open();
+                } else {
+                    self.workbench.palette_query.pop();
+                    self.workbench.palette_selected = 0;
+                }
+            }
+            FocusTarget::QuickOpen => {
+                self.workbench.quick_open_query.pop();
+                self.workbench.quick_open_selected = 0;
+            }
+            FocusTarget::GoToLine => {
+                if self.workbench.go_to_line_query.is_empty() {
+                    self.workbench.open_quick_open();
+                } else {
+                    self.workbench.go_to_line_query.pop();
+                }
+            }
+            _ => {
+                self.workbench.backspace();
+                self.sync_caret_scroll();
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_word_backspace(&mut self, _: &WordBackspace, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.delete_word(true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.delete_forward();
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_word_delete(&mut self, _: &WordDelete, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.delete_word(false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menubar.is_open() {
+            activate_selected_menu_item(self, window, cx);
+            return;
+        }
+        match self.workbench.layout.focus {
+            FocusTarget::CommandPalette => {
+                let cmds = self.workbench.filtered_palette_commands();
+                if let Some(cmd) = cmds.get(self.workbench.palette_selected) {
+                    let id = cmd.id;
+                    self.workbench.execute_command(id);
+                    self.process_effects(cx);
+                } else {
+                    self.workbench.layout.dismiss_overlay();
+                }
+            }
+            FocusTarget::QuickOpen => {
+                let files = self.workbench.filtered_quick_open_files();
+                if let Some((path, _)) = files.get(self.workbench.quick_open_selected) {
+                    let path = path.clone();
+                    self.workbench.layout.dismiss_overlay();
+                    self.workbench.open_file_async(path);
+                } else {
+                    self.workbench.layout.dismiss_overlay();
+                }
+            }
+            FocusTarget::GoToLine => {
+                let raw = self.workbench.go_to_line_query.trim().to_owned();
+                let mut parts = raw.split(':');
+                let line = parts.next().and_then(|s| s.parse::<usize>().ok());
+                let col = parts.next().and_then(|s| s.parse::<usize>().ok());
+                if let Some(ln) = line {
+                    self.workbench.jump_to_line(ln, col);
+                } else {
+                    self.workbench.layout.dismiss_overlay();
+                }
+            }
+            FocusTarget::FindInput => {
+                let q = self.workbench.find.query.clone();
+                let start = self
+                    .workbench
+                    .find
+                    .last_match_offset
+                    .map(|o| o.saturating_add(1))
+                    .unwrap_or(0);
+                self.workbench.start_find_async(q, start, true);
+            }
+            FocusTarget::ReplaceInput => {
+                self.workbench.replace_current_match();
+            }
+            _ => {
+                self.workbench.insert_text("\n", false);
+                self.sync_caret_scroll();
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_tab_key(&mut self, _: &TabKey, _: &mut Window, cx: &mut Context<Self>) {
+        match self.workbench.layout.focus {
+            FocusTarget::FindInput if self.workbench.find.replace_visible => {
+                self.workbench.layout.focus = FocusTarget::ReplaceInput;
+                cx.notify();
+            }
+            FocusTarget::ReplaceInput => {
+                self.workbench.layout.focus = FocusTarget::FindInput;
+                cx.notify();
+            }
+            FocusTarget::Editor => {
+                self.workbench.insert_text("    ", false);
+                self.sync_caret_scroll();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menubar.open_menu {
+            if self.menubar.recent_submenu_open {
+                self.menubar.recent_submenu_open = false;
+            } else {
+                self.menubar.open(menu.prev());
+            }
+            cx.notify();
+            return;
+        }
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_horizontal(false, false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menubar.open_menu {
+            self.menubar.open(menu.next());
+            cx.notify();
+            return;
+        }
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_horizontal(true, false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_word(false, false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_word(true, false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_word(false, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_word_right(
+        &mut self,
+        _: &SelectWordRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_word(true, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_horizontal(false, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_horizontal(true, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menubar.open_menu.is_some() {
+            move_menu_selection(self, -1);
+            cx.notify();
+            return;
+        }
+        match self.workbench.layout.focus {
+            FocusTarget::CommandPalette => {
+                self.workbench.palette_selected = self.workbench.palette_selected.saturating_sub(1);
+                cx.notify();
+            }
+            FocusTarget::QuickOpen => {
+                self.workbench.quick_open_selected =
+                    self.workbench.quick_open_selected.saturating_sub(1);
+                cx.notify();
+            }
+            FocusTarget::Editor => {
+                self.workbench.move_vertical(-1, false);
+                self.sync_caret_scroll();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menubar.open_menu.is_some() {
+            move_menu_selection(self, 1);
+            cx.notify();
+            return;
+        }
+        match self.workbench.layout.focus {
+            FocusTarget::CommandPalette => {
+                let max = self
+                    .workbench
+                    .filtered_palette_commands()
+                    .len()
+                    .saturating_sub(1);
+                self.workbench.palette_selected = (self.workbench.palette_selected + 1).min(max);
+                cx.notify();
+            }
+            FocusTarget::QuickOpen => {
+                let max = self
+                    .workbench
+                    .filtered_quick_open_files()
+                    .len()
+                    .saturating_sub(1);
+                self.workbench.quick_open_selected =
+                    (self.workbench.quick_open_selected + 1).min(max);
+                cx.notify();
+            }
+            FocusTarget::Editor => {
+                self.workbench.move_vertical(1, false);
+                self.sync_caret_scroll();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_vertical(-1, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_vertical(1, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_to_line_boundary(false, false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_to_line_boundary(true, false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_to_line_boundary(false, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.move_to_line_boundary(true, true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.workbench.active_tab_mut() {
+            tab.view.set_caret(0);
+            tab.view.scroll_line = 0;
+            cx.notify();
+        }
+    }
+
+    fn on_doc_end(&mut self, _: &DocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(info) = self.workbench.active_buffer_info()
+            && let Some(tab) = self.workbench.active_tab_mut()
+        {
+            tab.view.set_caret(info.byte_len);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            let step = self.last_visible_rows.max(10);
+            self.workbench.move_vertical(-(step as isize), false);
+            if let Some(tab) = self.workbench.active_tab_mut() {
+                tab.view.scroll_line = tab.view.scroll_line.saturating_sub(step);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            let step = self.last_visible_rows.max(10);
+            self.workbench.move_vertical(step as isize, false);
+            let max_line = self
+                .workbench
+                .active_buffer_info()
+                .map(|i| i.line_count.saturating_sub(1))
+                .unwrap_or(0);
+            if let Some(tab) = self.workbench.active_tab_mut() {
+                tab.view.scroll_line = tab.view.scroll_line.saturating_add(step).min(max_line);
+            }
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for DreamApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+/// Routes OS keyboard text and IME composition cleanly into [`Workbench`].
+///
+/// `replace_and_mark_text_in_range` updates only [`Workbench::set_ime_preedit`]
+/// (non-mutating overlay) — NEVER calling `Kernel::apply_edit` until IME commits.
+impl EntityInputHandler for DreamApp {
+    fn text_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        Some(String::new())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.workbench
+            .active_tab()
+            .and_then(|t| t.view.preedit.as_ref())
+            .map(|p| 0..p.text.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.cancel_ime_preedit();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if new_text.is_empty() {
+            return;
+        }
+        match self.workbench.layout.focus {
+            FocusTarget::FindInput => {
+                let mut q = self.workbench.find.query.clone();
+                q.push_str(new_text);
+                let offset = self
+                    .workbench
+                    .active_tab()
+                    .map(|t| t.view.primary().focus)
+                    .unwrap_or(0);
+                self.workbench.start_find_async(q, offset, true);
+            }
+            FocusTarget::ReplaceInput => {
+                self.workbench.find.replace_text.push_str(new_text);
+            }
+            FocusTarget::CommandPalette => {
+                self.workbench.palette_query.push_str(new_text);
+                self.workbench.palette_selected = 0;
+            }
+            FocusTarget::QuickOpen => {
+                // Exact VS Code UX: '>' -> Command Palette, ':' -> Go to Line!
+                if self.workbench.quick_open_query.is_empty() && new_text == ">" {
+                    self.workbench.open_command_palette();
+                } else if self.workbench.quick_open_query.is_empty() && new_text == ":" {
+                    self.workbench.open_go_to_line();
+                } else {
+                    self.workbench.quick_open_query.push_str(new_text);
+                    self.workbench.quick_open_selected = 0;
+                }
+            }
+            FocusTarget::GoToLine => {
+                for ch in new_text.chars() {
+                    if ch.is_ascii_digit() || ch == ':' {
+                        self.workbench.go_to_line_query.push(ch);
+                    }
+                }
+            }
+            _ => {
+                let had_preedit = self
+                    .workbench
+                    .active_tab()
+                    .is_some_and(|t| t.view.preedit.is_some());
+                if had_preedit {
+                    self.workbench.commit_ime_text(new_text);
+                } else {
+                    self.workbench.insert_text(new_text, true);
+                }
+                self.sync_caret_scroll();
+            }
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench.layout.focus != FocusTarget::Editor {
+            return;
+        }
+        let cursor_byte = new_selected_range_utf16
+            .map(|r| utf16_offset_to_utf8(new_text, r.end))
+            .unwrap_or(new_text.len());
+        self.workbench
+            .set_ime_preedit(new_text.to_owned(), cursor_byte);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(
+            element_bounds.origin,
+            gpui::size(px(2.0), px(self.workbench.layout.line_height_px())),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
+}
+
+fn utf16_offset_to_utf8(s: &str, utf16_target: usize) -> usize {
+    let mut u16_pos = 0usize;
+    let mut u8_pos = 0usize;
+    for ch in s.chars() {
+        if u16_pos >= utf16_target {
+            break;
+        }
+        u16_pos += ch.len_utf16();
+        u8_pos += ch.len_utf8();
+    }
+    u8_pos
+}
+
+// ---------------------------------------------------------------------------
+// Sleek VS Code Modern UI Rendering
+// ---------------------------------------------------------------------------
+
+impl DreamApp {
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let compact = self.workbench.layout.breakpoint == Breakpoint::Compact;
+        let h = if compact {
+            metrics::TITLEBAR_COMPACT_HEIGHT
+        } else {
+            metrics::TITLEBAR_HEIGHT
+        };
+        let ws_name = self
+            .workbench
+            .workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Dream")
+            .to_owned();
+        let theme_glyph = match t.kind {
+            ThemeKind::DarkModern => "☀",
+            ThemeKind::LightModern => "☾",
+        };
+
+        let left = render_menubar_buttons(self, cx);
+
+        div()
+            .id("titlebar")
+            .role(Role::Banner)
+            .aria_label("Title Bar")
+            .h(px(h))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .bg(c(t.title_bar_background))
+            .text_color(c(t.title_bar_foreground))
+            .border_b_1()
+            .border_color(c(t.border))
+            .text_size(px(12.0))
+            .child(left)
+            // Center: VS Code Command Center pill (Ctrl+P Go to File, '>' Commands, ':' Go to Line)
+            .child(
+                div()
+                    .id("command-center")
+                    .role(Role::Button)
+                    .aria_label("Go to File or Command Palette (Ctrl+P)")
+                    .h(px(22.0))
+                    .px_3()
+                    .min_w(px(if compact { 120.0 } else { 220.0 }))
+                    .max_w(px(460.0))
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .rounded(px(6.0))
+                    .bg(c(t.input_background))
+                    .border_1()
+                    .border_color(c(t.input_border))
+                    .hover(|s| {
+                        s.border_color(c(t.focus_border))
+                            .bg(c(t.quick_input_background))
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.workbench.open_quick_open();
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(div().flex_none().text_color(c(t.description_foreground)).child("⌕"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(c(t.title_bar_foreground))
+                            .child(ws_name),
+                    )
+                    .when(!compact, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(c(t.input_placeholder_foreground))
+                                .child("Ctrl+P"),
+                        )
+                    }),
+            )
+            // Right: Sleek layout & theme toggles
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("toggle-sidebar-btn")
+                            .role(Role::Button)
+                            .aria_label("Toggle Primary Side Bar (Ctrl+B)")
+                            .w(px(26.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_color(c(if self.workbench.layout.is_sidebar_docked()
+                                || self.workbench.layout.is_sidebar_overlay()
+                            {
+                                t.activity_bar_foreground
+                            } else {
+                                t.activity_bar_inactive_foreground
+                            }))
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.toggle_sidebar();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("◧"),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-panel-btn")
+                            .role(Role::Button)
+                            .aria_label("Toggle Bottom Panel (Ctrl+J)")
+                            .w(px(26.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_color(c(if self.workbench.layout.is_panel_docked() {
+                                t.activity_bar_foreground
+                            } else {
+                                t.activity_bar_inactive_foreground
+                            }))
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.toggle_panel();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("⬓"),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-theme-btn")
+                            .role(Role::Button)
+                            .aria_label("Toggle Dark / Light Modern Theme")
+                            .w(px(26.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.toggle_theme();
+                                this.shape_cache.clear();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(theme_glyph),
+                    ),
+            )
+    }
+
+    fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let compact = self.workbench.layout.breakpoint == Breakpoint::Compact;
+        let w = if compact {
+            metrics::ACTIVITYBAR_COMPACT_WIDTH
+        } else {
+            metrics::ACTIVITYBAR_WIDTH
+        };
+        let active = self.workbench.layout.active_activity;
+        let sidebar_open = self.workbench.layout.is_sidebar_docked()
+            || self.workbench.layout.is_sidebar_overlay();
+
+        let item = |id: &'static str,
+                    label: &'static str,
+                    glyph: &'static str,
+                    view: ActivityView,
+                    cx: &mut Context<Self>| {
+            let is_active = active == view && sidebar_open;
+            let mut el = div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .w(px(w))
+                .h(px(metrics::ACTIVITYBAR_ITEM_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(18.0))
+                .text_color(c(if is_active {
+                    t.activity_bar_foreground
+                } else {
+                    t.activity_bar_inactive_foreground
+                }))
+                .hover(|s| s.text_color(c(t.activity_bar_foreground)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.workbench.click_activity(view);
+                    if view == ActivityView::Search {
+                        this.workbench.open_find(false);
+                    }
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }));
+            if is_active {
+                el = el
+                    .border_l(px(metrics::ACTIVITYBAR_ACTIVE_BORDER))
+                    .border_color(c(t.activity_bar_active_border));
+            }
+            el.child(glyph)
+        };
+
+        div()
+            .id("activity-bar")
+            .role(Role::Navigation)
+            .aria_label("Activity Bar")
+            .w(px(w))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .bg(c(t.activity_bar_background))
+            .border_r_1()
+            .border_color(c(t.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(item("act-explorer", "Explorer (Ctrl+B)", "⊟", ActivityView::Explorer, cx))
+                    .child(item("act-search", "Search (Ctrl+F)", "⌕", ActivityView::Search, cx))
+                    .child(item("act-problems", "Problems (Ctrl+J)", "⚠", ActivityView::Problems, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .pb_1()
+                    .child(
+                        div()
+                            .id("act-telemetry")
+                            .role(Role::Button)
+                            .aria_label("Toggle 120 Hz Telemetry (F12)")
+                            .w(px(w))
+                            .h(px(36.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(if self.workbench.layout.show_frame_telemetry {
+                                t.focus_border
+                            } else {
+                                t.activity_bar_inactive_foreground
+                            }))
+                            .hover(|s| s.text_color(c(t.activity_bar_foreground)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.show_frame_telemetry =
+                                    !this.workbench.layout.show_frame_telemetry;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("Hz"),
+                    )
+                    .child(
+                        div()
+                            .id("act-commands")
+                            .role(Role::Button)
+                            .aria_label("Command Palette (Ctrl+Shift+P)")
+                            .w(px(w))
+                            .h(px(40.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(17.0))
+                            .text_color(c(t.activity_bar_inactive_foreground))
+                            .hover(|s| s.text_color(c(t.activity_bar_foreground)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.open_command_palette();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("⚙"),
+                    ),
+            )
+    }
+
+    fn render_sidebar_contents(&self, width_px: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.workbench.theme;
+
+        if self.workbench.layout.active_activity == ActivityView::Search {
+            let q = if self.workbench.find.query.is_empty() {
+                "Find in active file...".to_owned()
+            } else {
+                self.workbench.find.query.clone()
+            };
+            let repl = if self.workbench.find.replace_text.is_empty() {
+                "Replace with...".to_owned()
+            } else {
+                self.workbench.find.replace_text.clone()
+            };
+            let st = self
+                .workbench
+                .find
+                .status
+                .clone()
+                .unwrap_or_else(|| "Async search works up to 1 GiB+ files".to_owned());
+
+            return div()
+                .id("primary-sidebar")
+                .role(Role::Region)
+                .aria_label("Search Sidebar")
+                .w(px(width_px))
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(c(t.side_bar_background))
+                .child(
+                    div()
+                        .h(px(metrics::SIDEBAR_HEADER_HEIGHT))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.side_bar_title_foreground))
+                        .child("SEARCH"),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("sidebar-search-input")
+                                .px_2()
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(c(t.input_background))
+                                .border_1()
+                                .border_color(c(
+                                    if self.workbench.layout.focus == FocusTarget::FindInput {
+                                        t.focus_border
+                                    } else {
+                                        t.input_border
+                                    },
+                                ))
+                                .text_size(px(12.0))
+                                .text_color(c(t.quick_input_foreground))
+                                .cursor_text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.workbench.find.visible = true;
+                                    this.workbench.layout.focus = FocusTarget::FindInput;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(q),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-replace-input")
+                                .px_2()
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(c(t.input_background))
+                                .border_1()
+                                .border_color(c(
+                                    if self.workbench.layout.focus == FocusTarget::ReplaceInput {
+                                        t.focus_border
+                                    } else {
+                                        t.input_border
+                                    },
+                                ))
+                                .text_size(px(12.0))
+                                .text_color(c(t.quick_input_foreground))
+                                .cursor_text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.workbench.find.visible = true;
+                                    this.workbench.find.replace_visible = true;
+                                    this.workbench.layout.focus = FocusTarget::ReplaceInput;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(repl),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("sidebar-replace-one")
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(t.input_background))
+                                        .hover(|s| s.bg(c(t.list_hover_background)))
+                                        .text_size(px(11.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.workbench.replace_current_match();
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Replace"),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-replace-all")
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(t.button_background))
+                                        .text_color(c(t.button_foreground))
+                                        .hover(|s| s.bg(c(t.button_hover_background)))
+                                        .text_size(px(11.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.workbench.replace_all_matches();
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Replace All"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(c(t.description_foreground))
+                                .child(st),
+                        ),
+                );
+        }
+
+        let active_path = self.workbench.active_buffer_info().and_then(|i| i.path);
+        let ws_title = self
+            .workbench
+            .workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("WORKSPACE")
+            .to_uppercase();
+
+        let start = self
+            .workbench
+            .explorer_scroll_row
+            .min(self.workbench.explorer_rows.len());
+        let rows: Vec<_> = self
+            .workbench
+            .explorer_rows
+            .iter()
+            .skip(start)
+            .take(80)
+            .cloned()
+            .collect();
+
+        let mut list = div()
+            .id("explorer-tree")
+            .role(Role::Tree)
+            .aria_label("Workspace Files")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .on_scroll(cx.listener(Self::on_explorer_scroll));
+
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_size(px(12.0))
+                    .text_color(c(t.description_foreground))
+                    .child("No files loaded in folder.")
+                    .child(
+                        div()
+                            .id("empty-open-folder-btn")
+                            .role(Role::Button)
+                            .aria_label("Open Folder")
+                            .px_3()
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(c(t.button_background))
+                            .text_color(c(t.button_foreground))
+                            .hover(|s| s.bg(c(t.button_hover_background)))
+                            .cursor_pointer()
+                            .flex()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workbench.execute_command("file.openFolder");
+                                this.process_effects(cx);
+                                cx.notify();
+                            }))
+                            .child("Open Folder"),
+                    ),
+            );
+        } else {
+            for (i, row) in rows.into_iter().enumerate() {
+                let is_dir = row.entry.kind == FsEntryKind::Directory;
+                let is_selected = !is_dir && active_path.as_deref() == Some(row.entry.path.as_path());
+                let indent = px(10.0 + row.depth as f32 * metrics::TREE_INDENT_PX);
+                let path = row.entry.path.clone();
+                let name = row.entry.name.clone();
+
+                let icon_el = if is_dir {
+                    div()
+                        .w(px(16.0))
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(c(t.description_foreground))
+                        .child(if row.expanded { "▾" } else { "▸" })
+                } else {
+                    let (badge, color) = file_badge(&name);
+                    div()
+                        .w(px(20.0))
+                        .flex_none()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(c(color))
+                        .child(badge)
+                };
+
+                list = list.child(
+                    div()
+                        .id(("explorer-row", start + i))
+                        .role(Role::TreeItem)
+                        .aria_label(SharedString::from(name.clone()))
+                        .h(px(metrics::TREE_ROW_HEIGHT))
+                        .w_full()
+                        .flex_none()
+                        .overflow_hidden()
+                        .pl(indent)
+                        .pr_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(13.0))
+                        .bg(c(if is_selected {
+                            t.list_active_selection_background
+                        } else {
+                            t.side_bar_background
+                        }))
+                        .text_color(c(if is_selected {
+                            t.list_active_selection_foreground
+                        } else {
+                            t.side_bar_foreground
+                        }))
+                        .hover(|s| {
+                            if is_selected {
+                                s
+                            } else {
+                                s.bg(c(t.list_hover_background))
+                            }
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if is_dir {
+                                this.workbench.toggle_explorer_dir(path.clone());
+                            } else {
+                                this.workbench.open_file_async(path.clone());
+                                this.workbench.layout.focus = FocusTarget::Editor;
+                                window.focus(&this.focus_handle, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon_el)
+                        .child(div().flex_1().min_w_0().truncate().child(name)),
+                );
+            }
+        }
+
+        div()
+            .id("primary-sidebar")
+            .role(Role::Region)
+            .aria_label("Explorer Sidebar")
+            .w(px(width_px))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(c(t.side_bar_background))
+            .child(
+                div()
+                    .h(px(metrics::SIDEBAR_HEADER_HEIGHT))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.side_bar_title_foreground))
+                    .child("EXPLORER")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("sidebar-open-file")
+                                    .role(Role::Button)
+                                    .aria_label("Open File")
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workbench.execute_command("file.open");
+                                        this.process_effects(cx);
+                                        cx.notify();
+                                    }))
+                                    .child("+"),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-open-folder")
+                                    .role(Role::Button)
+                                    .aria_label("Open Folder")
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workbench.execute_command("file.openFolder");
+                                        this.process_effects(cx);
+                                        cx.notify();
+                                    }))
+                                    .child("⊞"),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-refresh")
+                                    .role(Role::Button)
+                                    .aria_label("Refresh Explorer")
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let root = this.workbench.workspace_root.clone();
+                                        this.workbench.request_dir_scan(root);
+                                        cx.notify();
+                                    }))
+                                    .child("↻"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(22.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(c(t.border))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c(t.side_bar_title_foreground))
+                    .child(div().flex_none().child("▾"))
+                    .child(div().flex_1().min_w_0().truncate().child(ws_title)),
+            )
+            .child(list)
+    }
+
+    fn render_tabs_bar(
+        &self,
+        active_buf_id: Option<BufferId>,
+        reader_kind: Option<ReaderKind>,
+        view_mode: TabViewMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let sidebar_used = if self.workbench.layout.is_sidebar_docked() {
+            self.workbench.layout.sidebar_width
+        } else {
+            0.0
+        };
+        let act_w = if self.workbench.layout.breakpoint == Breakpoint::Compact {
+            metrics::ACTIVITYBAR_COMPACT_WIDTH
+        } else {
+            metrics::ACTIVITYBAR_WIDTH
+        };
+        let actions_reserve = if reader_kind.is_some_and(ReaderKind::supports_split) {
+            210.0
+        } else {
+            150.0
+        };
+        let avail_w = (self.workbench.layout.window_width - sidebar_used - act_w - actions_reserve)
+            .max(140.0);
+
+        let tab_meta: Vec<(String, bool, f32)> = self
+            .workbench
+            .tabs
+            .iter()
+            .map(|tab| {
+                let info = self.workbench.kernel.buffer_info(tab.buffer_id).ok();
+                let name = info
+                    .as_ref()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "untitled".to_owned());
+                let dirty = info.as_ref().is_some_and(|i| i.is_dirty);
+                let est = (name.len() as f32 * 8.0 + 64.0)
+                    .clamp(metrics::TAB_MIN_WIDTH, metrics::TAB_MAX_WIDTH);
+                (name, dirty, est)
+            })
+            .collect();
+        let widths: Vec<f32> = tab_meta.iter().map(|(_, _, w)| *w).collect();
+        let overflow =
+            self.workbench
+                .layout
+                .compute_tab_overflow(&widths, self.workbench.active_tab, avail_w);
+
+        let mut bar = div()
+            .id("tabs-bar")
+            .role(Role::TabList)
+            .aria_label("Open Editors")
+            .h(px(metrics::TABS_HEIGHT))
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .bg(c(t.tabs_background))
+            .border_b_1()
+            .border_color(c(t.border));
+
+        for idx in overflow.visible_indices {
+            let (name, dirty, _) = &tab_meta[idx];
+            let is_active = idx == self.workbench.active_tab;
+            let (badge, badge_color) = file_badge(name);
+
+            let mut tab_el = div()
+                .id(("editor-tab", idx))
+                .role(Role::Tab)
+                .aria_label(SharedString::from(name.clone()))
+                .h(px(metrics::TABS_HEIGHT))
+                .min_w(px(metrics::TAB_MIN_WIDTH))
+                .max_w(px(metrics::TAB_MAX_WIDTH))
+                .flex_none()
+                .overflow_hidden()
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_size(px(13.0))
+                .cursor_pointer()
+                .border_r_1()
+                .border_color(c(t.border))
+                .bg(c(if is_active {
+                    t.tab_active_background
+                } else {
+                    t.tab_inactive_background
+                }))
+                .text_color(c(if is_active {
+                    t.tab_active_foreground
+                } else {
+                    t.tab_inactive_foreground
+                }))
+                .hover(|s| {
+                    if is_active {
+                        s
+                    } else {
+                        s.bg(c(t.tab_hover_background))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.workbench.active_tab = idx;
+                    this.workbench.layout.focus = FocusTarget::Editor;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }));
+            if is_active {
+                tab_el = tab_el
+                    .border_t(px(metrics::TAB_ACTIVE_TOP_BORDER))
+                    .border_color(c(t.tab_active_border_top));
+            }
+            tab_el = tab_el
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c(badge_color))
+                                .child(badge),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone())),
+                )
+                .child(
+                    div()
+                        .id(("close-tab", idx))
+                        .role(Role::Button)
+                        .aria_label("Close Tab")
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .text_size(px(if *dirty { 11.0 } else { 13.0 }))
+                        .text_color(c(if *dirty {
+                            t.focus_border
+                        } else {
+                            t.description_foreground
+                        }))
+                        .hover(|s| {
+                            s.bg(c(t.list_hover_background))
+                                .text_color(c(t.tab_active_foreground))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.workbench.request_close_tab(idx);
+                            this.prune_reader_states();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(if *dirty { "●" } else { "×" }),
+                );
+            bar = bar.child(tab_el);
+        }
+
+        bar = bar.child(
+            div()
+                .id("add-tab-btn")
+                .role(Role::Button)
+                .aria_label("New Untitled Tab (Ctrl+N)")
+                .w(px(28.0))
+                .h(px(28.0))
+                .ml_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .text_size(px(14.0))
+                .text_color(c(t.tab_inactive_foreground))
+                .hover(|s| {
+                    s.bg(c(t.list_hover_background))
+                        .text_color(c(t.tab_active_foreground))
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workbench.new_untitled_tab();
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child("+"),
+        );
+
+        if !overflow.overflow_indices.is_empty() {
+            let count = overflow.overflow_indices.len();
+            bar = bar.child(
+                div()
+                    .id("tab-overflow-btn")
+                    .role(Role::Button)
+                    .aria_label("Hidden Tabs Overflow Menu")
+                    .h_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .text_color(c(t.tab_inactive_foreground))
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.workbench.layout.overlay == OverlayKind::TabOverflowMenu {
+                            this.workbench.layout.dismiss_overlay();
+                        } else {
+                            this.workbench.layout.overlay = OverlayKind::TabOverflowMenu;
+                        }
+                        cx.notify();
+                    }))
+                    .child(format!("▾ {count}")),
+            );
+        }
+
+        // Right-aligned VS Code Editor Actions strip (Code / Split / Native Pure-Rust Reader)
+        bar = bar.child(div().flex_1());
+        if let Some(buf_id) = active_buf_id {
+            let preview_label = reader_kind
+                .map(ReaderKind::button_label)
+                .unwrap_or("Hex");
+            let show_split = reader_kind.is_some_and(ReaderKind::supports_split);
+            let is_editor = view_mode == TabViewMode::Editor;
+            let is_split = view_mode == TabViewMode::SplitPreview;
+            let is_preview = view_mode == TabViewMode::Preview;
+
+            let mut actions_strip = div()
+                .id("editor-actions-strip")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .px_2()
+                .child(
+                    div()
+                        .id("mode-btn-code")
+                        .role(Role::Button)
+                        .aria_label("Code Editor View")
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.5))
+                        .cursor_pointer()
+                        .bg(c(if is_editor {
+                            t.tab_active_background
+                        } else {
+                            t.tabs_background
+                        }))
+                        .text_color(c(if is_editor {
+                            t.tab_active_foreground
+                        } else {
+                            t.tab_inactive_foreground
+                        }))
+                        .border_1()
+                        .border_color(c(if is_editor {
+                            t.focus_border
+                        } else {
+                            t.tabs_background
+                        }))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reader_state_mut(buf_id).mode = TabViewMode::Editor;
+                            this.workbench.layout.focus = FocusTarget::Editor;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("≡ Code"),
+                );
+
+            if show_split {
+                actions_strip = actions_strip.child(
+                    div()
+                        .id("mode-btn-split")
+                        .role(Role::Button)
+                        .aria_label("Split Live Preview (Ctrl+Alt+V)")
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.5))
+                        .cursor_pointer()
+                        .bg(c(if is_split {
+                            t.tab_active_background
+                        } else {
+                            t.tabs_background
+                        }))
+                        .text_color(c(if is_split {
+                            t.tab_active_foreground
+                        } else {
+                            t.tab_inactive_foreground
+                        }))
+                        .border_1()
+                        .border_color(c(if is_split {
+                            t.focus_border
+                        } else {
+                            t.tabs_background
+                        }))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reader_state_mut(buf_id).mode = TabViewMode::SplitPreview;
+                            this.workbench.layout.focus = FocusTarget::Editor;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("◫ Split"),
+                );
+            }
+
+            actions_strip = actions_strip.child(
+                div()
+                    .id("mode-btn-preview")
+                    .role(Role::Button)
+                    .aria_label("Toggle Native Reader Preview (Ctrl+Shift+V)")
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .bg(c(if is_preview {
+                        t.tab_active_background
+                    } else {
+                        t.tabs_background
+                    }))
+                    .text_color(c(if is_preview {
+                        t.tab_active_foreground
+                    } else {
+                        t.tab_inactive_foreground
+                    }))
+                    .border_1()
+                    .border_color(c(if is_preview {
+                        t.focus_border
+                    } else {
+                        t.tabs_background
+                    }))
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.reader_state_mut(buf_id).mode = TabViewMode::Preview;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(format!("◉ {preview_label}")),
+            );
+
+            bar = bar.child(actions_strip);
+        }
+
+        bar
+    }
+
+    fn render_breadcrumbs(&self) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let crumbs = self.workbench.active_breadcrumbs().join("  ›  ");
+        div()
+            .id("breadcrumbs")
+            .h(px(metrics::BREADCRUMBS_HEIGHT))
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .px_3()
+            .flex()
+            .items_center()
+            .bg(c(t.editor_background))
+            .text_color(c(t.description_foreground))
+            .text_size(px(12.0))
+            .child(div().flex_1().min_w_0().truncate().child(crumbs))
+    }
+
+    fn render_non_modal_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let mut container = div().flex().flex_col().flex_none().w_full();
+        let Some(info) = self.workbench.active_buffer_info() else {
+            return container;
+        };
+
+        if info.editability == Editability::LargeFileReadOnly {
+            container = container.child(
+                div()
+                    .id("large-file-banner")
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(c(t.quick_input_background))
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .text_size(px(12.0))
+                    .text_color(c(t.warning_foreground))
+                    .child("Large file (>64 MiB) opened read-only — press F5 to unlock editing (256 MiB dirty cap)")
+                    .child(
+                        div()
+                            .id("unlock-large-btn")
+                            .role(Role::Button)
+                            .aria_label("Unlock Large File Editing (F5)")
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(c(t.button_background))
+                            .text_color(c(t.button_foreground))
+                            .hover(|s| s.bg(c(t.button_hover_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.allow_large_file_editing_active();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("Unlock Editing (F5)"),
+                    ),
+            );
+        }
+
+        if info.has_disk_conflict {
+            container = container.child(
+                div()
+                    .id("disk-conflict-banner")
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(c(t.quick_input_background))
+                    .border_b_1()
+                    .border_color(c(t.error_foreground))
+                    .text_size(px(12.0))
+                    .text_color(c(t.error_foreground))
+                    .child("File changed on disk externally — reload or keep your in-memory edits")
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("conflict-reload-btn")
+                                    .role(Role::Button)
+                                    .aria_label("Reload from Disk")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(t.button_background))
+                                    .text_color(c(t.button_foreground))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workbench
+                                            .resolve_active_conflict(ConflictResolution::ReloadFromDisk);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Reload"),
+                            )
+                            .child(
+                                div()
+                                    .id("conflict-keep-btn")
+                                    .role(Role::Button)
+                                    .aria_label("Keep In-Memory Edits")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(t.input_background))
+                                    .text_color(c(t.editor_foreground))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workbench
+                                            .resolve_active_conflict(ConflictResolution::KeepInMemory);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Keep Mine"),
+                            ),
+                    ),
+            );
+        }
+
+        container
+    }
+
+    /// Floating VS Code Find & Replace widget anchored top-right inside the editor viewport.
+    fn render_floating_find_widget(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.workbench.find.visible {
+            return None;
+        }
+        let t = self.workbench.theme;
+        let q_disp = if self.workbench.find.query.is_empty() {
+            "Find".to_owned()
+        } else {
+            self.workbench.find.query.clone()
+        };
+        let repl_disp = if self.workbench.find.replace_text.is_empty() {
+            "Replace".to_owned()
+        } else {
+            self.workbench.find.replace_text.clone()
+        };
+        let status_txt = self.workbench.find.status.clone().unwrap_or_default();
+
+        let mut card = div()
+            .id("floating-find-widget")
+            .absolute()
+            .top(px(6.0))
+            .right(px(22.0))
+            .w(px(408.0))
+            .max_w(px((self.workbench.layout.window_width - 80.0).max(240.0)))
+            .p(px(6.0))
+            .rounded(px(6.0))
+            .bg(c(t.quick_input_background))
+            .border_1()
+            .border_color(c(t.border))
+            .shadow(floating_shadow())
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .text_size(px(12.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        // Row 1: Toggle Replace + Find Input + Match Status + Next + Close
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .id("find-toggle-replace")
+                        .role(Role::Button)
+                        .aria_label("Toggle Replace")
+                        .w(px(20.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .cursor_pointer()
+                        .text_color(c(t.description_foreground))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.workbench.find.replace_visible =
+                                !this.workbench.find.replace_visible;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(if self.workbench.find.replace_visible {
+                            "▾"
+                        } else {
+                            "▸"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("find-input-box")
+                        .flex_1()
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(c(t.input_background))
+                        .border_1()
+                        .border_color(c(if self.workbench.layout.focus == FocusTarget::FindInput {
+                            t.focus_border
+                        } else {
+                            t.input_border
+                        }))
+                        .text_color(c(if self.workbench.find.query.is_empty() {
+                            t.input_placeholder_foreground
+                        } else {
+                            t.quick_input_foreground
+                        }))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.workbench.layout.focus = FocusTarget::FindInput;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(q_disp),
+                )
+                .when(!status_txt.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(t.description_foreground))
+                            .child(status_txt),
+                    )
+                })
+                .child(
+                    div()
+                        .id("find-next-btn")
+                        .role(Role::Button)
+                        .aria_label("Next Match (Enter)")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let q = this.workbench.find.query.clone();
+                            let start = this
+                                .workbench
+                                .find
+                                .last_match_offset
+                                .map(|o| o.saturating_add(1))
+                                .unwrap_or(0);
+                            this.workbench.start_find_async(q, start, true);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("↓"),
+                )
+                .child(
+                    div()
+                        .id("find-close-btn")
+                        .role(Role::Button)
+                        .aria_label("Close Find (Esc)")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .cursor_pointer()
+                        .text_color(c(t.description_foreground))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.workbench.find.visible = false;
+                            this.workbench.layout.focus = FocusTarget::Editor;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("×"),
+                ),
+        );
+
+        // Row 2: Replace input + Replace / Replace All buttons
+        if self.workbench.find.replace_visible {
+            card = card.child(
+                div()
+                    .pl(px(25.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .id("replace-input-box")
+                            .flex_1()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(c(t.input_background))
+                            .border_1()
+                            .border_color(c(
+                                if self.workbench.layout.focus == FocusTarget::ReplaceInput {
+                                    t.focus_border
+                                } else {
+                                    t.input_border
+                                },
+                            ))
+                            .text_color(c(if self.workbench.find.replace_text.is_empty() {
+                                t.input_placeholder_foreground
+                            } else {
+                                t.quick_input_foreground
+                            }))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.focus = FocusTarget::ReplaceInput;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(repl_disp),
+                    )
+                    .child(
+                        div()
+                            .id("replace-one-btn")
+                            .role(Role::Button)
+                            .aria_label("Replace Match")
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(c(t.input_background))
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.replace_current_match();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("Rep"),
+                    )
+                    .child(
+                        div()
+                            .id("replace-all-btn")
+                            .role(Role::Button)
+                            .aria_label("Replace All Matches")
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(c(t.button_background))
+                            .text_color(c(t.button_foreground))
+                            .hover(|s| s.bg(c(t.button_hover_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.replace_all_matches();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("All"),
+                    ),
+            );
+        }
+
+        Some(card.into_any_element())
+    }
+
+    /// VS Code-style Empty-Editor Watermark when all tabs are closed.
+    fn render_empty_watermark(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let entries: [(&str, &str, &str); 5] = [
+            ("Show All Commands", "view.palette", "Ctrl+Shift+P"),
+            ("Go to File...", "file.quickOpen", "Ctrl+P"),
+            ("Open File...", "file.open", "Ctrl+O"),
+            ("Open Folder...", "file.openFolder", "Ctrl+Shift+O"),
+            ("New Untitled File", "file.new", "Ctrl+N"),
+        ];
+
+        let mut list = div().w(px(340.0)).flex().flex_col().gap(px(4.0));
+        for (i, (label, cmd, shortcut)) in entries.into_iter().enumerate() {
+            list = list.child(
+                div()
+                    .id(("watermark-row", i))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .h(px(30.0))
+                    .px_3()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if cmd == "view.palette" {
+                            this.workbench.open_command_palette();
+                        } else {
+                            this.workbench.execute_command(cmd);
+                            this.process_effects(cx);
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(c(t.description_foreground))
+                            .child(label),
+                    )
+                    .child(render_keycaps(shortcut, t)),
+            );
+        }
+
+        div()
+            .id("empty-editor-watermark")
+            .flex_1()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_5()
+            .bg(c(t.editor_background))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(32.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c(t.border))
+                            .child("DREAM"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(c(t.description_foreground))
+                            .child("Pure-Rust Editor Microkernel · Drop files or folders anywhere"),
+                    ),
+            )
+            .child(list)
+    }
+
+    fn render_bottom_panel(&self, height_px: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let active_tab = self.workbench.layout.panel_tab;
+        let tab_btn = |id: &'static str, title: &'static str, tab: PanelTab, cx: &mut Context<Self>| {
+            let is_active = active_tab == tab;
+            let mut el = div()
+                .id(id)
+                .role(Role::Tab)
+                .aria_label(title)
+                .px_2()
+                .py_1()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .text_color(c(if is_active {
+                    t.panel_title_active_foreground
+                } else {
+                    t.panel_title_inactive_foreground
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.workbench.layout.panel_tab = tab;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }));
+            if is_active {
+                el = el
+                    .border_b(px(2.0))
+                    .border_color(c(t.panel_title_active_border));
+            }
+            el.child(title)
+        };
+
+        let body_text = match active_tab {
+            PanelTab::Problems => {
+                "No LSP problems reported (marketplace syntax grammars & extensions arrive in v0.6.0 via .vsix)"
+                    .to_owned()
+            }
+            PanelTab::FindResults => self
+                .workbench
+                .find
+                .status
+                .clone()
+                .unwrap_or_else(|| "Press Ctrl+F / Ctrl+H to search or replace asynchronously".to_owned()),
+            PanelTab::Output => format!(
+                "Status: {} | Shape cache: {} entries ({} KiB / {} MiB) | Hits: {} Misses: {}",
+                self.workbench.status_message,
+                self.shape_cache.len(),
+                self.shape_cache.used_bytes() / 1024,
+                self.shape_cache.max_bytes() / (1024 * 1024),
+                self.shape_cache.hits(),
+                self.shape_cache.misses(),
+            ),
+        };
+
+        div()
+            .id("bottom-panel")
+            .role(Role::Region)
+            .aria_label("Bottom Panel")
+            .h(px(height_px))
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(c(t.panel_background))
+            .child(
+                div()
+                    .h(px(32.0))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(tab_btn("panel-problems", "PROBLEMS", PanelTab::Problems, cx))
+                            .child(tab_btn("panel-find", "SEARCH", PanelTab::FindResults, cx))
+                            .child(tab_btn("panel-output", "OUTPUT", PanelTab::Output, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("panel-close-btn")
+                            .role(Role::Button)
+                            .aria_label("Close Panel")
+                            .px_1()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .cursor_pointer()
+                            .text_color(c(t.description_foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.panel_visible = false;
+                                this.workbench.layout.dismiss_overlay();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .text_size(px(12.0))
+                    .text_color(c(t.description_foreground))
+                    .child(body_text),
+            )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.workbench.theme;
+        let items = self.workbench.visible_status_items();
+        let left_items: Vec<_> = items.iter().filter(|i| !i.align_right).collect();
+        let right_items: Vec<_> = items.iter().filter(|i| i.align_right).collect();
+
+        let mut left = div().flex().items_center().gap_2();
+        for item in left_items {
+            left = left.child(
+                div()
+                    .px(px(6.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .child(item.label.clone()),
+            );
+        }
+        if !self.workbench.status_message.is_empty()
+            && self.workbench.layout.breakpoint != Breakpoint::Compact
+        {
+            left = left.child(
+                div()
+                    .px(px(6.0))
+                    .text_color(c(t.description_foreground))
+                    .child(self.workbench.status_message.clone()),
+            );
+        }
+
+        let mut right = div().flex().items_center().gap_1();
+        for (idx, item) in right_items.into_iter().enumerate() {
+            let item_id = item.id;
+            right = right.child(
+                div()
+                    .id(("status-item", idx))
+                    .px(px(6.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        match item_id {
+                            "cursor" => this.workbench.open_go_to_line(),
+                            "editability" => this.workbench.allow_large_file_editing_active(),
+                            "telemetry" => {
+                                this.workbench.layout.show_frame_telemetry =
+                                    !this.workbench.layout.show_frame_telemetry;
+                            }
+                            _ => {}
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(item.label.clone()),
+            );
+        }
+
+        div()
+            .id("status-bar")
+            .role(Role::Status)
+            .aria_label("Status Bar")
+            .h(px(metrics::STATUSBAR_HEIGHT))
+            .w_full()
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(c(t.status_bar_background))
+            .text_color(c(t.status_bar_foreground))
+            .border_t_1()
+            .border_color(c(t.border))
+            .text_size(px(metrics::STATUSBAR_FONT_SIZE))
+            .child(left)
+            .child(right)
+    }
+
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (msg, is_err) = self.toast.as_ref()?;
+        let t = self.workbench.theme;
+        let accent = if *is_err {
+            t.error_foreground
+        } else {
+            t.focus_border
+        };
+        Some(
+            div()
+                .id("toast-notification")
+                .absolute()
+                .right(px(16.0))
+                .bottom(px(metrics::STATUSBAR_HEIGHT + 12.0))
+                .max_w(px(380.0))
+                .px_3()
+                .py_2()
+                .rounded(px(6.0))
+                .bg(c(t.quick_input_background))
+                .border_1()
+                .border_color(c(accent))
+                .shadow(floating_shadow())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .text_size(px(12.0))
+                .text_color(c(t.quick_input_foreground))
+                .child(msg.clone())
+                .child(
+                    div()
+                        .id("toast-dismiss")
+                        .role(Role::Button)
+                        .aria_label("Dismiss Notification")
+                        .px_1()
+                        .rounded(px(3.0))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .cursor_pointer()
+                        .text_color(c(t.description_foreground))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast = None;
+                            cx.notify();
+                        }))
+                        .child("×"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let t = self.workbench.theme;
+        match self.workbench.layout.overlay {
+            OverlayKind::None => None,
+            OverlayKind::ExplorerDrawer => Some(
+                div()
+                    .id("explorer-overlay-scrim")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .bg(c(t.overlay_scrim))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.workbench.layout.dismiss_overlay();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("explorer-overlay-drawer")
+                            .h_full()
+                            .shadow(floating_shadow())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_sidebar_contents(260.0, cx)),
+                    )
+                    .into_any_element(),
+            ),
+            OverlayKind::PanelDrawer => Some(
+                div()
+                    .id("panel-overlay-scrim")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .bg(c(t.overlay_scrim))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.workbench.layout.dismiss_overlay();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("panel-overlay-drawer")
+                            .w_full()
+                            .shadow(floating_shadow())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_bottom_panel(220.0, cx)),
+                    )
+                    .into_any_element(),
+            ),
+            OverlayKind::TabOverflowMenu => {
+                let mut menu = div()
+                    .id("tab-overflow-menu")
+                    .role(Role::Menu)
+                    .aria_label("Open Tabs Menu")
+                    .w(px(260.0))
+                    .p_1()
+                    .rounded(px(8.0))
+                    .bg(c(t.quick_input_background))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .shadow(floating_shadow())
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                for (i, tab) in self.workbench.tabs.iter().enumerate() {
+                    let name = self
+                        .workbench
+                        .kernel
+                        .buffer_info(tab.buffer_id)
+                        .map(|b| b.name)
+                        .unwrap_or_else(|_| "untitled".to_owned());
+                    let (badge, badge_col) = file_badge(&name);
+                    menu = menu.child(
+                        div()
+                            .id(("overflow-tab-item", i))
+                            .role(Role::MenuItem)
+                            .px_2()
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.0))
+                            .text_color(c(t.quick_input_foreground))
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.workbench.active_tab = i;
+                                this.workbench.layout.dismiss_overlay();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c(badge_col))
+                                    .child(badge),
+                            )
+                            .child(name),
+                    );
+                }
+                Some(
+                    div()
+                        .id("tab-overflow-scrim")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_end()
+                        .pt(px(72.0))
+                        .pr_4()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.dismiss_overlay();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(menu)
+                        .into_any_element(),
+                )
+            }
+            OverlayKind::GoToLine => {
+                let total = self
+                    .workbench
+                    .active_buffer_info()
+                    .map(|i| i.line_count)
+                    .unwrap_or(1);
+                let q = if self.workbench.go_to_line_query.is_empty() {
+                    format!(": Type a line number between 1 and {total} (or line:col)...")
+                } else {
+                    format!(":{}", self.workbench.go_to_line_query)
+                };
+                Some(
+                    div()
+                        .id("goto-line-scrim")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_center()
+                        .items_start()
+                        .pt(px(40.0))
+                        .bg(c(t.overlay_scrim))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.dismiss_overlay();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("goto-line-dialog")
+                                .role(Role::Dialog)
+                                .aria_label("Go to Line")
+                                .w(px(520.0))
+                                .max_w(px((self.workbench.layout.window_width - 32.0).max(260.0)))
+                                .p_2()
+                                .rounded(px(8.0))
+                                .bg(c(t.quick_input_background))
+                                .border_1()
+                                .border_color(c(t.border))
+                                .shadow(floating_shadow())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(t.input_background))
+                                        .border_1()
+                                        .border_color(c(t.focus_border))
+                                        .text_size(px(13.0))
+                                        .text_color(c(t.quick_input_foreground))
+                                        .child(q),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .text_size(px(11.0))
+                                        .text_color(c(t.description_foreground))
+                                        .child("Press Enter to jump · Backspace for Quick Open · Esc to cancel"),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            OverlayKind::QuickOpen => {
+                let files = self.workbench.filtered_quick_open_files();
+                let selected = self.workbench.quick_open_selected;
+                let mut rows = div().flex().flex_col().gap(px(2.0)).mt_2();
+                if files.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_size(px(12.0))
+                            .text_color(c(t.description_foreground))
+                            .child("No matching files in workspace"),
+                    );
+                } else {
+                    for (idx, (path, rel)) in files.into_iter().take(12).enumerate() {
+                        let is_sel = idx == selected;
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&rel)
+                            .to_owned();
+                        let dir_hint = Path::new(&rel)
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let (badge, badge_col) = file_badge(&fname);
+
+                        rows = rows.child(
+                            div()
+                                .id(("quick-open-item", idx))
+                                .role(Role::MenuItem)
+                                .aria_label(SharedString::from(rel.clone()))
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_size(px(13.0))
+                                .cursor_pointer()
+                                .bg(c(if is_sel {
+                                    t.list_active_selection_background
+                                } else {
+                                    t.quick_input_background
+                                }))
+                                .text_color(c(if is_sel {
+                                    t.list_active_selection_foreground
+                                } else {
+                                    t.quick_input_foreground
+                                }))
+                                .hover(|s| {
+                                    if is_sel {
+                                        s
+                                    } else {
+                                        s.bg(c(t.list_hover_background))
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.workbench.layout.dismiss_overlay();
+                                    this.workbench.open_file_async(path.clone());
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .w(px(20.0))
+                                                .flex_none()
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(c(badge_col))
+                                                .child(badge),
+                                        )
+                                        .child(div().flex_1().min_w_0().truncate().child(fname)),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(220.0))
+                                        .flex_shrink(1.0)
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(c(t.description_foreground))
+                                        .child(dir_hint),
+                                ),
+                        );
+                    }
+                }
+                let q = if self.workbench.quick_open_query.is_empty() {
+                    "Search files by name  ('>' commands, ':' go to line)".to_owned()
+                } else {
+                    self.workbench.quick_open_query.clone()
+                };
+                Some(
+                    div()
+                        .id("quick-open-scrim")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_center()
+                        .items_start()
+                        .pt(px(40.0))
+                        .bg(c(t.overlay_scrim))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.dismiss_overlay();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("quick-open-dialog")
+                                .role(Role::Dialog)
+                                .aria_label("Go to File")
+                                .w(px(580.0))
+                                .max_w(px((self.workbench.layout.window_width - 32.0).max(260.0)))
+                                .p_2()
+                                .rounded(px(8.0))
+                                .bg(c(t.quick_input_background))
+                                .border_1()
+                                .border_color(c(t.border))
+                                .shadow(floating_shadow())
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(t.input_background))
+                                        .border_1()
+                                        .border_color(c(t.focus_border))
+                                        .text_size(px(13.0))
+                                        .text_color(c(t.quick_input_foreground))
+                                        .child(q),
+                                )
+                                .child(rows),
+                        )
+                        .into_any_element(),
+                )
+            }
+            OverlayKind::CommandPalette => {
+                let cmds = self.workbench.filtered_palette_commands();
+                let selected = self.workbench.palette_selected;
+                let mut rows = div().flex().flex_col().gap(px(2.0)).mt_2();
+                for (idx, cmd) in cmds.iter().take(12).enumerate() {
+                    let is_sel = idx == selected;
+                    let cmd_id = cmd.id;
+                    rows = rows.child(
+                        div()
+                            .id(("palette-cmd", idx))
+                            .role(Role::MenuItem)
+                            .aria_label(cmd.title)
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(13.0))
+                            .cursor_pointer()
+                            .bg(c(if is_sel {
+                                t.list_active_selection_background
+                            } else {
+                                t.quick_input_background
+                            }))
+                            .text_color(c(if is_sel {
+                                t.list_active_selection_foreground
+                            } else {
+                                t.quick_input_foreground
+                            }))
+                            .hover(|s| {
+                                if is_sel {
+                                    s
+                                } else {
+                                    s.bg(c(t.list_hover_background))
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.workbench.execute_command(cmd_id);
+                                this.process_effects(cx);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(cmd.title)
+                            .child(render_keycaps(cmd.shortcut, t)),
+                    );
+                }
+                let q = if self.workbench.palette_query.is_empty() {
+                    "> Type a command...  (Backspace for Go to File, Esc to close)".to_owned()
+                } else {
+                    format!("> {}", self.workbench.palette_query)
+                };
+                Some(
+                    div()
+                        .id("palette-scrim")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_center()
+                        .items_start()
+                        .pt(px(40.0))
+                        .bg(c(t.overlay_scrim))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.workbench.layout.dismiss_overlay();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("command-palette-dialog")
+                                .role(Role::Dialog)
+                                .aria_label("Command Palette")
+                                .w(px(580.0))
+                                .max_w(px((self.workbench.layout.window_width - 32.0).max(260.0)))
+                                .p_2()
+                                .rounded(px(8.0))
+                                .bg(c(t.quick_input_background))
+                                .border_1()
+                                .border_color(c(t.border))
+                                .shadow(floating_shadow())
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(t.input_background))
+                                        .border_1()
+                                        .border_color(c(t.focus_border))
+                                        .text_size(px(13.0))
+                                        .text_color(c(t.quick_input_foreground))
+                                        .child(q),
+                                )
+                                .child(rows),
+                        )
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+}
+
+impl Render for DreamApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        self.workbench
+            .layout
+            .resize(f32::from(vp.width), f32::from(vp.height));
+
+        let t = self.workbench.theme;
+        let show_docked_sidebar = self.workbench.layout.is_sidebar_docked();
+        let sidebar_w = self.workbench.layout.sidebar_width;
+        let show_docked_panel = self.workbench.layout.is_panel_docked();
+        let panel_h = self.workbench.layout.panel_height_px();
+        let dragging_sidebar = self.drag_target == Some(DragTarget::SidebarSash);
+        let dragging_panel = self.drag_target == Some(DragTarget::PanelSash);
+        let dragging_split = self.drag_target == Some(DragTarget::SplitDivider);
+
+        let mut editor_col = div()
+            .id("editor-group")
+            .role(Role::Main)
+            .aria_label("Editor Group")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(c(t.editor_background))
+            .overflow_hidden();
+
+        if self.workbench.tabs.is_empty() {
+            editor_col = editor_col.child(self.render_empty_watermark(cx));
+        } else {
+            let (active_buf_id, reader_kind, view_mode) = self.active_view_mode();
+
+            let build_canvas_host = |this: &Self, cx: &mut Context<Self>| {
+                let mut canvas_host = div()
+                    .id("editor-canvas-host")
+                    .role(Role::TextInput)
+                    .aria_label("Text Editor")
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
+                    .h_full()
+                    .overflow_hidden()
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_editor_mouse_down))
+                    .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_editor_mouse_up))
+                    .on_scroll(cx.listener(Self::on_editor_scroll))
+                    .child(EditorCanvasElement { app: cx.entity() });
+                if let Some(find_widget) = this.render_floating_find_widget(cx) {
+                    canvas_host = canvas_host.child(find_widget);
+                }
+                canvas_host
+            };
+
+            let workspace_body = match (active_buf_id, view_mode) {
+                (Some(buf_id), TabViewMode::Preview) => {
+                    let kind = reader_kind.unwrap_or(ReaderKind::Hex);
+                    render_reader_pane(self, buf_id, kind, cx)
+                }
+                (Some(buf_id), TabViewMode::SplitPreview) => {
+                    let kind = reader_kind.unwrap_or(ReaderKind::Hex);
+                    let act_w = if self.workbench.layout.breakpoint == Breakpoint::Compact {
+                        metrics::ACTIVITYBAR_COMPACT_WIDTH
+                    } else {
+                        metrics::ACTIVITYBAR_WIDTH
+                    };
+                    let sidebar_used = if show_docked_sidebar {
+                        sidebar_w + 4.0
+                    } else {
+                        0.0
+                    };
+                    let editor_w =
+                        (self.workbench.layout.window_width - act_w - sidebar_used).max(320.0);
+                    let left_w = ((editor_w - 4.0) * self.split_ratio).clamp(160.0, editor_w - 160.0);
+                    let canvas_host = build_canvas_host(self, cx);
+                    let preview_pane = render_reader_pane(self, buf_id, kind, cx);
+                    div()
+                        .id("split-editor-preview")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(px(left_w))
+                                .h_full()
+                                .flex_none()
+                                .flex()
+                                .overflow_hidden()
+                                .child(canvas_host),
+                        )
+                        .child(
+                            div()
+                                .id("split-preview-sash")
+                                .w(px(4.0))
+                                .h_full()
+                                .flex_none()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .bg(c(if dragging_split {
+                                    t.focus_border
+                                } else {
+                                    t.border
+                                }))
+                                .hover(|s| s.bg(c(t.focus_border)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.drag_target = Some(DragTarget::SplitDivider);
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(preview_pane)
+                        .into_any_element()
+                }
+                _ => build_canvas_host(self, cx).into_any_element(),
+            };
+
+            editor_col = editor_col
+                .child(self.render_tabs_bar(active_buf_id, reader_kind, view_mode, cx))
+                .child(self.render_breadcrumbs())
+                .child(self.render_non_modal_banners(cx))
+                .child(workspace_body);
+        }
+
+        if show_docked_panel {
+            editor_col = editor_col
+                .child(
+                    div()
+                        .id("panel-resize-sash")
+                        .h(px(4.0))
+                        .w_full()
+                        .flex_none()
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .bg(c(if dragging_panel {
+                            t.focus_border
+                        } else {
+                            t.border
+                        }))
+                        .hover(|s| s.bg(c(t.focus_border)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.drag_target = Some(DragTarget::PanelSash);
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(self.render_bottom_panel(panel_h, cx));
+        }
+
+        let mut body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .overflow_hidden()
+            .child(self.render_activity_bar(cx));
+
+        if show_docked_sidebar {
+            body = body
+                .child(self.render_sidebar_contents(sidebar_w, cx))
+                .child(
+                    div()
+                        .id("sidebar-resize-sash")
+                        .w(px(4.0))
+                        .h_full()
+                        .flex_none()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .bg(c(if dragging_sidebar {
+                            t.focus_border
+                        } else {
+                            t.border
+                        }))
+                        .hover(|s| s.bg(c(t.focus_border)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.drag_target = Some(DragTarget::SidebarSash);
+                                cx.notify();
+                            }),
+                        ),
+                );
+        }
+        body = body.child(editor_col);
+
+        let mut root = div()
+            .id("dream-workbench-root")
+            .role(Role::Application)
+            .aria_label("Dream IDE")
+            .key_context("DreamWorkbench")
+            .track_focus(&self.focus_handle)
+            .on_drop(cx.listener(Self::on_external_drop))
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_save_as))
+            .on_action(cx.listener(Self::on_open_file))
+            .on_action(cx.listener(Self::on_open_folder))
+            .on_action(cx.listener(Self::on_quick_open))
+            .on_action(cx.listener(Self::on_go_to_line))
+            .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_redo))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_cut))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_replace))
+            .on_action(cx.listener(Self::on_select_next_occurrence))
+            .on_action(cx.listener(Self::on_select_line))
+            .on_action(cx.listener(Self::on_delete_line))
+            .on_action(cx.listener(Self::on_duplicate_line))
+            .on_action(cx.listener(Self::on_move_line_up))
+            .on_action(cx.listener(Self::on_move_line_down))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_panel))
+            .on_action(cx.listener(Self::on_toggle_preview))
+            .on_action(cx.listener(Self::on_toggle_split_preview))
+            .on_action(cx.listener(Self::on_command_palette))
+            .on_action(cx.listener(Self::on_toggle_theme))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
+            .on_action(cx.listener(Self::on_allow_large_edit))
+            .on_action(cx.listener(Self::on_toggle_telemetry))
+            .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(Self::on_backspace))
+            .on_action(cx.listener(Self::on_word_backspace))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_word_delete))
+            .on_action(cx.listener(Self::on_enter))
+            .on_action(cx.listener(Self::on_tab_key))
+            .on_action(cx.listener(Self::on_left))
+            .on_action(cx.listener(Self::on_right))
+            .on_action(cx.listener(Self::on_word_left))
+            .on_action(cx.listener(Self::on_word_right))
+            .on_action(cx.listener(Self::on_select_word_left))
+            .on_action(cx.listener(Self::on_select_word_right))
+            .on_action(cx.listener(Self::on_up))
+            .on_action(cx.listener(Self::on_down))
+            .on_action(cx.listener(Self::on_select_left))
+            .on_action(cx.listener(Self::on_select_right))
+            .on_action(cx.listener(Self::on_select_up))
+            .on_action(cx.listener(Self::on_select_down))
+            .on_action(cx.listener(Self::on_home))
+            .on_action(cx.listener(Self::on_end))
+            .on_action(cx.listener(Self::on_select_home))
+            .on_action(cx.listener(Self::on_select_end))
+            .on_action(cx.listener(Self::on_doc_start))
+            .on_action(cx.listener(Self::on_doc_end))
+            .on_action(cx.listener(Self::on_page_up))
+            .on_action(cx.listener(Self::on_page_down))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(c(t.editor_background))
+            .text_color(c(t.editor_foreground))
+            .child(self.render_titlebar(cx))
+            .child(body)
+            .child(self.render_status_bar(cx));
+
+        if let Some(toast) = self.render_toast(cx) {
+            root = root.child(toast);
+        }
+        if let Some(menu_dropdown) = render_menubar_dropdown(self, cx) {
+            root = root.child(menu_dropdown);
+        }
+        if let Some(overlay) = self.render_overlay(cx) {
+            root = root.child(overlay);
+        }
+        root
+    }
+}

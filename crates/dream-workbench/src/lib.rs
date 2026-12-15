@@ -1,0 +1,2415 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust, GUI-agnostic IDE workbench state layer on top of [`dream_sdk`].
+//!
+//! Owns all non-rendering IDE state — multi-caret selections, atomic multi-caret undo
+//! grouping, non-mutating IME preedit overlays, VS Code Modern themes, responsive layout
+//! breakpoints with 40 px hysteresis, Explorer tree, Find bar, Command Palette, async
+//! completion draining, and declarative [`WorkbenchEffect`]s — so `dream-ui` (GPUI)
+//! remains a thin renderer and OS event adapter.
+
+pub mod editor_state;
+pub mod layout;
+pub mod theme;
+
+use dream_sdk::async_api::{
+    AsyncTask, DreamRuntime, LoadedFile, RedrawCoalescer, SaveHandle, SdkError,
+};
+use dream_sdk::buffer::Editability;
+use dream_sdk::kernel::{
+    BufferId, BufferInfo, BufferSource, ConflictResolution, EditOp, FsEntry, FsEntryKind, Kernel,
+    KernelError, LineText, PositionEncoding, TextPosition,
+};
+use editor_state::{EditorViewState, FrameSample, FrameStats, FrameTimeHistogram, Selection, UndoGroupKind};
+use layout::{
+    ActivityView, FocusTarget, OverlayKind, PanelTab, StatusItem, StatusItemPriority,
+    WorkbenchLayout,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use theme::{DreamTheme, ThemeKind};
+
+/// Declarative side-effects emitted by [`Workbench`] for the thin GUI shell (`dream-ui`)
+/// to execute via platform APIs (keeping workbench logic 100% testable without a window).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkbenchEffect {
+    CopyToClipboard(String),
+    OpenFileDialog,
+    OpenFolderDialog,
+    SaveAsDialog(BufferId),
+    ConfirmQuit { dirty_count: usize },
+    QuitApp,
+    ShowNotification { message: String, is_error: bool },
+}
+
+/// One open editor tab bound to a `dream-kernel` buffer.
+#[derive(Debug)]
+pub struct EditorTab {
+    pub buffer_id: BufferId,
+    pub view: EditorViewState,
+    /// Armed dirty-close guard (first close warns, second confirms discard).
+    pub close_confirm_armed: bool,
+}
+
+/// Flattened Folder Explorer tree row ready for virtualized GUI painting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerRow {
+    pub entry: FsEntry,
+    pub depth: usize,
+    pub expanded: bool,
+}
+
+/// Command Palette entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub shortcut: &'static str,
+}
+
+/// Built-in workbench commands exposed in the Command Palette.
+pub const BUILTIN_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand {
+        id: "file.new",
+        title: "File: New Untitled File",
+        shortcut: "Ctrl+N",
+    },
+    PaletteCommand {
+        id: "file.open",
+        title: "File: Open File...",
+        shortcut: "Ctrl+O",
+    },
+    PaletteCommand {
+        id: "file.openFolder",
+        title: "File: Open Folder...",
+        shortcut: "Ctrl+Shift+O",
+    },
+    PaletteCommand {
+        id: "file.quickOpen",
+        title: "Go to File...",
+        shortcut: "Ctrl+P",
+    },
+    PaletteCommand {
+        id: "edit.goToLine",
+        title: "Go to Line/Column...",
+        shortcut: "Ctrl+G",
+    },
+    PaletteCommand {
+        id: "file.save",
+        title: "File: Save",
+        shortcut: "Ctrl+S",
+    },
+    PaletteCommand {
+        id: "file.saveAs",
+        title: "File: Save As...",
+        shortcut: "Ctrl+Shift+S",
+    },
+    PaletteCommand {
+        id: "file.closeTab",
+        title: "View: Close Editor Tab",
+        shortcut: "Ctrl+W",
+    },
+    PaletteCommand {
+        id: "edit.find",
+        title: "Edit: Find in File",
+        shortcut: "Ctrl+F",
+    },
+    PaletteCommand {
+        id: "edit.replace",
+        title: "Edit: Find and Replace",
+        shortcut: "Ctrl+H",
+    },
+    PaletteCommand {
+        id: "edit.selectNextOccurrence",
+        title: "Selection: Add Selection to Next Find Match",
+        shortcut: "Ctrl+D",
+    },
+    PaletteCommand {
+        id: "edit.selectLine",
+        title: "Selection: Expand Line Selection",
+        shortcut: "Ctrl+L",
+    },
+    PaletteCommand {
+        id: "edit.deleteLine",
+        title: "Edit: Delete Line",
+        shortcut: "Ctrl+Shift+K",
+    },
+    PaletteCommand {
+        id: "edit.duplicateLine",
+        title: "Edit: Copy Line Down",
+        shortcut: "Shift+Alt+Down",
+    },
+    PaletteCommand {
+        id: "edit.moveLineUp",
+        title: "Edit: Move Line Up",
+        shortcut: "Alt+Up",
+    },
+    PaletteCommand {
+        id: "edit.moveLineDown",
+        title: "Edit: Move Line Down",
+        shortcut: "Alt+Down",
+    },
+    PaletteCommand {
+        id: "edit.undo",
+        title: "Edit: Undo",
+        shortcut: "Ctrl+Z",
+    },
+    PaletteCommand {
+        id: "edit.redo",
+        title: "Edit: Redo",
+        shortcut: "Ctrl+Y",
+    },
+    PaletteCommand {
+        id: "view.toggleSidebar",
+        title: "View: Toggle Primary Side Bar",
+        shortcut: "Ctrl+B",
+    },
+    PaletteCommand {
+        id: "view.togglePanel",
+        title: "View: Toggle Panel",
+        shortcut: "Ctrl+J",
+    },
+    PaletteCommand {
+        id: "view.toggleTheme",
+        title: "Preferences: Toggle Dark Modern / Light Modern Theme",
+        shortcut: "Ctrl+K Ctrl+T",
+    },
+    PaletteCommand {
+        id: "view.zoomIn",
+        title: "View: Zoom In",
+        shortcut: "Ctrl+=",
+    },
+    PaletteCommand {
+        id: "view.zoomOut",
+        title: "View: Zoom Out",
+        shortcut: "Ctrl+-",
+    },
+    PaletteCommand {
+        id: "view.zoomReset",
+        title: "View: Reset Zoom",
+        shortcut: "Ctrl+0",
+    },
+    PaletteCommand {
+        id: "view.toggleTelemetry",
+        title: "Developer: Toggle 120 Hz Frame Telemetry",
+        shortcut: "F12",
+    },
+    PaletteCommand {
+        id: "buffer.allowLargeEdit",
+        title: "Editor: Unlock Large File Editing (>64 MiB)",
+        shortcut: "F5",
+    },
+];
+
+/// Find & Replace widget state (supports non-blocking `search_buffer_async` up to 1 GiB+).
+#[derive(Debug, Default)]
+pub struct FindState {
+    pub visible: bool,
+    pub replace_visible: bool,
+    pub query: String,
+    pub replace_text: String,
+    pub last_match_offset: Option<usize>,
+    pub searching: bool,
+    pub status: Option<String>,
+}
+
+/// Complete GUI-agnostic Dream IDE workbench state.
+pub struct Workbench {
+    pub kernel: Kernel,
+    pub runtime: DreamRuntime,
+    pub theme: DreamTheme,
+    pub layout: WorkbenchLayout,
+    pub tabs: Vec<EditorTab>,
+    pub active_tab: usize,
+    pub workspace_root: PathBuf,
+    pub recent_files: Vec<PathBuf>,
+    pub recent_folders: Vec<PathBuf>,
+    pub explorer_rows: Vec<ExplorerRow>,
+    pub explorer_scroll_row: usize,
+    pub expanded_dirs: HashSet<PathBuf>,
+    dir_cache: HashMap<PathBuf, Vec<FsEntry>>,
+    pub quick_open_query: String,
+    pub quick_open_selected: usize,
+    pub go_to_line_query: String,
+    pub find: FindState,
+    pub palette_query: String,
+    pub palette_selected: usize,
+    pub status_message: String,
+    pub quit_confirm_armed: bool,
+    pub frame_histogram: FrameTimeHistogram,
+
+    // In-flight async handles drained on RedrawCoalescer wakeups
+    pending_opens: Vec<AsyncTask<LoadedFile>>,
+    pending_saves: HashMap<BufferId, SaveHandle>,
+    pending_search: Option<(BufferId, AsyncTask<Option<usize>>)>,
+    pending_dir_scans: Vec<(PathBuf, AsyncTask<Vec<FsEntry>>)>,
+    pending_effects: Vec<WorkbenchEffect>,
+}
+
+impl Workbench {
+    /// Creates a new workbench anchored at `workspace_root` with an initial scratch buffer.
+    pub fn new(workspace_root: PathBuf, redraw: Option<RedrawCoalescer>) -> Self {
+        let mut kernel = Kernel::new();
+        if let Some(ref coalescer) = redraw {
+            kernel.set_waker(coalescer.as_waker_fn());
+        }
+        let runtime = DreamRuntime::new(redraw);
+        let id = kernel
+            .open_buffer(BufferSource::from_bytes("untitled", b""))
+            .expect("empty scratch buffer must open");
+        let mut expanded_dirs = HashSet::new();
+        expanded_dirs.insert(workspace_root.clone());
+
+        let mut wb = Self {
+            kernel,
+            runtime,
+            theme: DreamTheme::dark_modern(),
+            layout: WorkbenchLayout::default(),
+            tabs: vec![EditorTab {
+                buffer_id: id,
+                view: EditorViewState::new(),
+                close_confirm_armed: false,
+            }],
+            active_tab: 0,
+            workspace_root: workspace_root.clone(),
+            recent_files: Vec::new(),
+            recent_folders: vec![workspace_root.clone()],
+            explorer_rows: Vec::new(),
+            explorer_scroll_row: 0,
+            expanded_dirs,
+            dir_cache: HashMap::new(),
+            quick_open_query: String::new(),
+            quick_open_selected: 0,
+            go_to_line_query: String::new(),
+            find: FindState::default(),
+            palette_query: String::new(),
+            palette_selected: 0,
+            status_message: "Ready".to_owned(),
+            quit_confirm_armed: false,
+            frame_histogram: FrameTimeHistogram::default(),
+            pending_opens: Vec::new(),
+            pending_saves: HashMap::new(),
+            pending_search: None,
+            pending_dir_scans: Vec::new(),
+            pending_effects: Vec::new(),
+        };
+        wb.request_dir_scan(workspace_root);
+        wb
+    }
+
+    /// Drains all declarative [`WorkbenchEffect`]s queued for the GUI shell.
+    pub fn take_effects(&mut self) -> Vec<WorkbenchEffect> {
+        std::mem::take(&mut self.pending_effects)
+    }
+
+    /// Toggles between VS Code Dark Modern and Light Modern themes.
+    pub fn toggle_theme(&mut self) {
+        self.theme = match self.theme.kind {
+            ThemeKind::DarkModern => DreamTheme::light_modern(),
+            ThemeKind::LightModern => DreamTheme::dark_modern(),
+        };
+    }
+
+    /// Returns the active [`EditorTab`], if any.
+    #[must_use]
+    pub fn active_tab(&self) -> Option<&EditorTab> {
+        self.tabs.get(self.active_tab)
+    }
+
+    /// Returns a mutable reference to the active [`EditorTab`], if any.
+    pub fn active_tab_mut(&mut self) -> Option<&mut EditorTab> {
+        self.tabs.get_mut(self.active_tab)
+    }
+
+    /// Active buffer's [`BufferInfo`] (zero syscalls).
+    #[must_use]
+    pub fn active_buffer_info(&self) -> Option<BufferInfo> {
+        let tab = self.active_tab()?;
+        self.kernel.buffer_info(tab.buffer_id).ok()
+    }
+
+    /// Reads visible viewport lines synchronously from `dream-kernel` for the active tab.
+    #[must_use]
+    pub fn read_active_viewport(&self, start_line: usize, count: usize) -> Vec<LineText> {
+        let Some(tab) = self.active_tab() else {
+            return Vec::new();
+        };
+        self.kernel
+            .read_lines(tab.buffer_id, None, start_line, count)
+            .unwrap_or_default()
+    }
+
+    /// Opens a fresh untitled tab and focuses it.
+    pub fn new_untitled_tab(&mut self) -> BufferId {
+        let id = self
+            .kernel
+            .open_buffer(BufferSource::from_bytes("untitled", b""))
+            .expect("empty scratch buffer must open");
+        self.tabs.push(EditorTab {
+            buffer_id: id,
+            view: EditorViewState::new(),
+            close_confirm_armed: false,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.layout.focus = FocusTarget::Editor;
+        self.quit_confirm_armed = false;
+        id
+    }
+
+    fn record_recent_file(&mut self, path: PathBuf) {
+        self.recent_files.retain(|p| p != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(10);
+    }
+
+    fn record_recent_folder(&mut self, path: PathBuf) {
+        self.recent_folders.retain(|p| p != &path);
+        self.recent_folders.insert(0, path);
+        self.recent_folders.truncate(10);
+    }
+
+    /// Returns `true` if any currently open tab has unsaved changes.
+    #[must_use]
+    pub fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| {
+            self.kernel
+                .buffer_info(t.buffer_id)
+                .is_ok_and(|i| i.is_dirty)
+        })
+    }
+
+    /// Dispatches off-thread atomic saves for every dirty open tab that has a path on disk.
+    pub fn save_all_async(&mut self) {
+        let dirty_ids: Vec<BufferId> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let info = self.kernel.buffer_info(t.buffer_id).ok()?;
+                (info.is_dirty && info.path.is_some()).then_some(t.buffer_id)
+            })
+            .collect();
+        let mut count = 0usize;
+        for id in dirty_ids {
+            if let Ok(handle) = self.runtime.save_buffer_async(&mut self.kernel, id) {
+                self.pending_saves.insert(id, handle);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.status_message = format!("Saving {count} file(s)...");
+        }
+    }
+
+    /// Reverts the active buffer back to its on-disk contents (`File > Revert File`).
+    pub fn revert_active_buffer(&mut self) {
+        let Some(id) = self.active_tab().map(|t| t.buffer_id) else {
+            return;
+        };
+        match self.kernel.reload_buffer(id) {
+            Ok(()) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.view.set_caret(0);
+                    tab.view.clear_undo_groups();
+                    tab.view.scroll_line = 0;
+                    tab.close_confirm_armed = false;
+                }
+                self.status_message = "Reverted file from disk".to_owned();
+            }
+            Err(e) => {
+                self.status_message = format!("Revert failed: {e}");
+                self.pending_effects.push(WorkbenchEffect::ShowNotification {
+                    message: self.status_message.clone(),
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    /// Dispatches an off-thread file open via `DreamRuntime::open_file_async`.
+    /// If `path` is already open in a tab, switches directly to that tab without re-reading.
+    pub fn open_file_async(&mut self, path: PathBuf) {
+        self.record_recent_file(path.clone());
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            self.kernel
+                .buffer_info(t.buffer_id)
+                .ok()
+                .and_then(|i| i.path)
+                .as_deref()
+                == Some(path.as_path())
+        }) {
+            self.active_tab = existing_idx;
+            self.layout.dismiss_overlay();
+            self.layout.focus = FocusTarget::Editor;
+            return;
+        }
+        match self.runtime.open_file_async(path.clone()) {
+            Ok(task) => {
+                self.pending_opens.push(task);
+                self.status_message = format!("Opening {}...", path.display());
+            }
+            Err(SdkError::QueueFull) => {
+                self.status_message = "Busy — retry opening file".to_owned();
+            }
+            Err(e) => {
+                self.status_message = format!("Open failed: {e}");
+            }
+        }
+    }
+
+    /// Dispatches an off-thread atomic save for the active tab on `DreamRuntime`'s reserved
+    /// durable lane (works for both `<= 64 MiB` and `> 64 MiB` F5-enabled paged buffers).
+    pub fn save_active_async(&mut self) {
+        let Some(id) = self.active_tab().map(|t| t.buffer_id) else {
+            return;
+        };
+        match self.runtime.save_buffer_async(&mut self.kernel, id) {
+            Ok(handle) => {
+                // Inserting replaces any earlier SaveHandle for `id` (the superseded queued
+                // save resolves Cancelled cleanly and is dropped here without an error toast).
+                self.pending_saves.insert(id, handle);
+                self.status_message = "Saving...".to_owned();
+            }
+            Err(SdkError::Kernel(KernelError::NoPathAssigned)) => {
+                self.pending_effects.push(WorkbenchEffect::SaveAsDialog(id));
+            }
+            Err(SdkError::Kernel(KernelError::NotEditableText)) => {
+                self.status_message =
+                    "Large file is read-only — press F5 to unlock editing".to_owned();
+            }
+            Err(SdkError::Kernel(KernelError::DiskConflict)) => {
+                self.status_message =
+                    "Conflict: file changed on disk — reload or keep edits".to_owned();
+            }
+            Err(e) => {
+                self.status_message = format!("Save failed: {e}");
+                self.pending_effects.push(WorkbenchEffect::ShowNotification {
+                    message: self.status_message.clone(),
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    /// Unlocks editing on a `LargeFileReadOnly` (`>64 MiB`) active buffer (`F5` / button).
+    pub fn allow_large_file_editing_active(&mut self) {
+        let Some(id) = self.active_tab().map(|t| t.buffer_id) else {
+            return;
+        };
+        if self.kernel.allow_large_file_editing(id).is_ok() {
+            self.status_message =
+                "Large-file editing enabled (256 MiB dirty cap, Ctrl+S saves atomically)"
+                    .to_owned();
+        }
+    }
+
+    /// Resolves a flagged `DiskConflict` on the active buffer.
+    pub fn resolve_active_conflict(&mut self, resolution: ConflictResolution) {
+        let Some(id) = self.active_tab().map(|t| t.buffer_id) else {
+            return;
+        };
+        match self.kernel.resolve_conflict(id, resolution) {
+            Ok(()) => {
+                if resolution == ConflictResolution::ReloadFromDisk
+                    && let Some(tab) = self.active_tab_mut()
+                {
+                    tab.view.set_caret(0);
+                    tab.view.clear_undo_groups();
+                    tab.view.scroll_line = 0;
+                }
+                self.status_message = match resolution {
+                    ConflictResolution::ReloadFromDisk => "Reloaded from disk".to_owned(),
+                    ConflictResolution::KeepInMemory => {
+                        "Kept in-memory edits — press Ctrl+S to overwrite".to_owned()
+                    }
+                    _ => "Conflict resolved".to_owned(),
+                };
+            }
+            Err(e) => {
+                self.status_message = format!("Conflict resolution failed: {e}");
+            }
+        }
+    }
+
+    /// Requests closing tab at `index` (arms dirty-close confirmation on first press if dirty).
+    pub fn request_close_tab(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let is_dirty = self
+            .kernel
+            .buffer_info(tab.buffer_id)
+            .map(|i| i.is_dirty)
+            .unwrap_or(false);
+        if is_dirty && !tab.close_confirm_armed {
+            if let Some(t) = self.tabs.get_mut(index) {
+                t.close_confirm_armed = true;
+            }
+            self.status_message = "Unsaved changes — press Ctrl+W again to close".to_owned();
+            return;
+        }
+        let removed = self.tabs.remove(index);
+        self.pending_saves.remove(&removed.buffer_id);
+        let _ = self.kernel.close_buffer(removed.buffer_id);
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    /// Cycles active editor tab by `delta` (`+1` next, `-1` previous).
+    pub fn cycle_tab(&mut self, delta: isize) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let len = self.tabs.len() as isize;
+        self.active_tab = (self.active_tab as isize + delta).rem_euclid(len) as usize;
+        self.layout.focus = FocusTarget::Editor;
+    }
+
+    /// Requests quitting the application (arms dirty guard if any tab has unsaved changes).
+    pub fn request_quit(&mut self) {
+        let dirty_count = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                self.kernel
+                    .buffer_info(t.buffer_id)
+                    .map(|i| i.is_dirty)
+                    .unwrap_or(false)
+            })
+            .count();
+        if dirty_count > 0 && !self.quit_confirm_armed {
+            self.quit_confirm_armed = true;
+            self.status_message = format!(
+                "{dirty_count} unsaved buffer(s) — press Ctrl+Q again to quit without saving"
+            );
+            self.pending_effects
+                .push(WorkbenchEffect::ConfirmQuit { dirty_count });
+            return;
+        }
+        self.runtime.shutdown();
+        self.pending_effects.push(WorkbenchEffect::QuitApp);
+    }
+
+    /// Records a dev frame-time measurement (`shape`, `layout`, `paint` in microseconds).
+    pub fn record_frame_timing(&mut self, sample: FrameSample) {
+        self.frame_histogram.record(sample);
+    }
+
+    #[must_use]
+    pub fn frame_stats(&self) -> FrameStats {
+        self.frame_histogram.stats()
+    }
+
+    // -----------------------------------------------------------------------
+    // Sync Fast-Path Editing (Multi-Caret + Non-Mutating IME + Undo Grouping)
+    // -----------------------------------------------------------------------
+
+    /// Updates the non-mutating IME preedit overlay (ZERO `Kernel::apply_edit`, ZERO dirty).
+    pub fn set_ime_preedit(&mut self, text: String, cursor_in_preedit: usize) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.view.set_preedit(text, cursor_in_preedit);
+        }
+    }
+
+    /// Cancels IME preedit without touching the kernel buffer.
+    pub fn cancel_ime_preedit(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.view.clear_preedit();
+        }
+    }
+
+    /// Commits IME text as a normal atomic edit (clearing the preedit overlay first).
+    pub fn commit_ime_text(&mut self, text: &str) {
+        self.cancel_ime_preedit();
+        if !text.is_empty() {
+            self.insert_text(text, false);
+        }
+    }
+
+    /// Inserts `text` at every active caret (bottom-to-top so earlier offsets never shift),
+    /// recording 1 atomic logical undo group across all carets.
+    pub fn insert_text(&mut self, text: &str, coalesce_typing: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+        self.tabs[tab_idx].view.normalize_selections(len);
+        self.tabs[tab_idx].view.clear_preedit();
+        let sels = self.tabs[tab_idx].view.selections.clone();
+
+        let bytes = text.as_bytes();
+        let is_plain_char = coalesce_typing
+            && text.chars().count() == 1
+            && !text.chars().any(|c| c.is_whitespace());
+
+        // Apply bottom-to-top so higher ranges don't invalidate lower byte offsets
+        let mut applied = 0usize;
+        let mut deltas: Vec<(usize, usize, usize)> = Vec::with_capacity(sels.len());
+        for sel in sels.iter().rev() {
+            let range = sel.start()..sel.end();
+            match self.kernel.apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: range.clone(),
+                    bytes: bytes.to_vec(),
+                },
+            ) {
+                Ok(_) => {
+                    applied += 1;
+                    deltas.push((range.start, range.end, bytes.len()));
+                }
+                Err(e) => {
+                    self.status_message = format!("Edit refused: {e}");
+                    break;
+                }
+            }
+        }
+        if applied == 0 {
+            return;
+        }
+
+        // Recompute new caret positions cleanly in ascending order
+        deltas.reverse();
+        let mut shift: isize = 0;
+        let mut new_sels = Vec::with_capacity(deltas.len());
+        for (start, end, ins_len) in deltas {
+            let new_start = (start as isize + shift).max(0) as usize;
+            let new_pos = new_start + ins_len;
+            new_sels.push(Selection::caret(new_pos));
+            shift += ins_len as isize - (end - start) as isize;
+        }
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.selections = new_sels;
+        tab.view.desired_col_bytes = None;
+        tab.close_confirm_armed = false;
+        tab.view
+            .record_edit_group(applied, UndoGroupKind::InsertText, is_plain_char, Instant::now());
+        self.quit_confirm_armed = false;
+    }
+
+    /// Backspace across all carets using `Kernel::prev_char_boundary` (strict UTF-8/CRLF step).
+    pub fn backspace(&mut self) {
+        self.delete_step(true);
+    }
+
+    /// Forward delete across all carets using `Kernel::next_char_boundary` (strict UTF-8/CRLF step).
+    pub fn delete_forward(&mut self) {
+        self.delete_step(false);
+    }
+
+    fn delete_step(&mut self, backward: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+        self.tabs[tab_idx].view.normalize_selections(len);
+        self.tabs[tab_idx].view.clear_preedit();
+        let sels = self.tabs[tab_idx].view.selections.clone();
+
+        let mut ranges = Vec::with_capacity(sels.len());
+        for sel in &sels {
+            if !sel.is_empty() {
+                ranges.push(sel.start()..sel.end());
+            } else if backward {
+                let prev = self
+                    .kernel
+                    .prev_char_boundary(id, sel.focus)
+                    .unwrap_or(sel.focus);
+                if prev < sel.focus {
+                    ranges.push(prev..sel.focus);
+                }
+            } else {
+                let next = self
+                    .kernel
+                    .next_char_boundary(id, sel.focus)
+                    .unwrap_or(sel.focus);
+                if next > sel.focus {
+                    ranges.push(sel.focus..next);
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return;
+        }
+
+        let mut applied = 0usize;
+        let mut deleted_ranges = Vec::with_capacity(ranges.len());
+        for r in ranges.iter().rev() {
+            match self.kernel.apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: r.clone(),
+                    bytes: Vec::new(),
+                },
+            ) {
+                Ok(_) => {
+                    applied += 1;
+                    deleted_ranges.push(r.clone());
+                }
+                Err(e) => {
+                    self.status_message = format!("Edit refused: {e}");
+                    break;
+                }
+            }
+        }
+        if applied == 0 {
+            return;
+        }
+
+        deleted_ranges.reverse();
+        let mut shift: usize = 0;
+        let mut new_sels = Vec::with_capacity(deleted_ranges.len());
+        for r in deleted_ranges {
+            let new_pos = r.start.saturating_sub(shift);
+            new_sels.push(Selection::caret(new_pos));
+            shift = shift.saturating_add(r.end - r.start);
+        }
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.selections = new_sels;
+        tab.view.desired_col_bytes = None;
+        tab.close_confirm_armed = false;
+        tab.view.record_edit_group(
+            applied,
+            UndoGroupKind::DeleteText,
+            sels.len() == 1 && sels[0].is_empty(),
+            Instant::now(),
+        );
+        self.quit_confirm_armed = false;
+    }
+
+    /// Moves all carets horizontally via `prev_char_boundary` / `next_char_boundary`.
+    pub fn move_horizontal(&mut self, right: bool, extend_selection: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.clear_preedit();
+        tab.view.break_undo_group();
+        tab.view.desired_col_bytes = None;
+
+        for sel in &mut tab.view.selections {
+            if !extend_selection && !sel.is_empty() {
+                let target = if right { sel.end() } else { sel.start() };
+                *sel = Selection::caret(target);
+                continue;
+            }
+            let next_focus = if right {
+                self.kernel
+                    .next_char_boundary(id, sel.focus)
+                    .unwrap_or(sel.focus)
+            } else {
+                self.kernel
+                    .prev_char_boundary(id, sel.focus)
+                    .unwrap_or(sel.focus)
+            };
+            sel.focus = next_focus;
+            if !extend_selection {
+                sel.anchor = next_focus;
+            }
+        }
+        tab.view.normalize_selections(len);
+    }
+
+    /// Moves primary caret vertically by `delta_lines` (preserving `desired_col_bytes`).
+    pub fn move_vertical(&mut self, delta_lines: isize, extend_selection: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let primary = self.tabs[tab_idx].view.primary();
+        let Ok(pos) = self
+            .kernel
+            .byte_to_pos(id, primary.focus, PositionEncoding::Utf8Bytes)
+        else {
+            return;
+        };
+        let desired_col = self.tabs[tab_idx]
+            .view
+            .desired_col_bytes
+            .unwrap_or(pos.col as usize);
+        let target_line = if delta_lines < 0 {
+            (pos.line as usize).saturating_sub(delta_lines.unsigned_abs())
+        } else {
+            (pos.line as usize).saturating_add(delta_lines as usize)
+        };
+        let Ok(target_byte) = self.kernel.pos_to_byte(
+            id,
+            TextPosition {
+                line: target_line as u32,
+                col: desired_col as u32,
+            },
+            PositionEncoding::Utf8Bytes,
+        ) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.clear_preedit();
+        tab.view.break_undo_group();
+        tab.view.desired_col_bytes = Some(desired_col);
+        let new_sel = if extend_selection {
+            Selection {
+                anchor: primary.anchor,
+                focus: target_byte,
+            }
+        } else {
+            Selection::caret(target_byte)
+        };
+        tab.view.selections = vec![new_sel];
+    }
+
+    /// Undoes one logical undo group (all carets + coalesced typing burst together).
+    pub fn undo(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        self.tabs[tab_idx].view.clear_preedit();
+        let count = self.tabs[tab_idx].view.pop_undo_group();
+        let mut last_focus = None;
+        for _ in 0..count {
+            match self.kernel.undo(id) {
+                Ok(Some(caret)) => last_focus = Some(caret.focus),
+                _ => break,
+            }
+        }
+        if let Some(focus) = last_focus {
+            let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+            self.tabs[tab_idx].view.set_caret(focus.min(len));
+        }
+    }
+
+    /// Redoes one logical undo group.
+    pub fn redo(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        self.tabs[tab_idx].view.clear_preedit();
+        let count = self.tabs[tab_idx].view.pop_redo_group();
+        let mut last_focus = None;
+        for _ in 0..count {
+            match self.kernel.redo(id) {
+                Ok(Some(caret)) => last_focus = Some(caret.focus),
+                _ => break,
+            }
+        }
+        if let Some(focus) = last_focus {
+            let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+            self.tabs[tab_idx].view.set_caret(focus.min(len));
+        }
+    }
+
+    /// Emits a [`WorkbenchEffect::CopyToClipboard`] for the active selection(s).
+    pub fn copy_selection(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let id = tab.buffer_id;
+        let mut parts = Vec::new();
+        for sel in &tab.view.selections {
+            if !sel.is_empty()
+                && let Ok(bytes) = self.kernel.read_bytes(id, None, sel.start()..sel.end())
+            {
+                parts.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        if !parts.is_empty() {
+            self.pending_effects
+                .push(WorkbenchEffect::CopyToClipboard(parts.join("\n")));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Explorer, Find Bar, Command Palette, & Status Bar
+    // -----------------------------------------------------------------------
+
+    /// Requests an off-thread directory scan for `dir` (coalesced by `DreamRuntime`).
+    pub fn request_dir_scan(&mut self, dir: PathBuf) {
+        if let Ok(task) = self.runtime.list_directory_async(dir.clone()) {
+            self.pending_dir_scans.push((dir, task));
+        }
+    }
+
+    /// Toggles expand/collapse on an Explorer directory row.
+    pub fn toggle_explorer_dir(&mut self, dir: PathBuf) {
+        if self.expanded_dirs.contains(&dir) {
+            self.expanded_dirs.remove(&dir);
+            self.rebuild_explorer_rows();
+        } else {
+            self.expanded_dirs.insert(dir.clone());
+            if !self.dir_cache.contains_key(&dir) {
+                self.request_dir_scan(dir);
+            } else {
+                self.rebuild_explorer_rows();
+            }
+        }
+    }
+
+    fn rebuild_explorer_rows(&mut self) {
+        let mut out = Vec::new();
+        let root = self.workspace_root.clone();
+        self.collect_explorer_rows(&root, 0, &mut out);
+        self.explorer_rows = out;
+    }
+
+    fn collect_explorer_rows(&self, dir: &Path, depth: usize, out: &mut Vec<ExplorerRow>) {
+        if depth > 16 {
+            return;
+        }
+        let Some(entries) = self.dir_cache.get(dir) else {
+            return;
+        };
+        for entry in entries {
+            let expanded =
+                entry.kind == FsEntryKind::Directory && self.expanded_dirs.contains(&entry.path);
+            out.push(ExplorerRow {
+                entry: entry.clone(),
+                depth,
+                expanded,
+            });
+            if expanded {
+                self.collect_explorer_rows(&entry.path, depth + 1, out);
+            }
+        }
+    }
+
+    /// Triggers an auto-superseding off-thread search (`search_buffer_async`, works on 1 GiB+).
+    pub fn start_find_async(&mut self, query: String, start_offset: usize, wrap: bool) {
+        self.find.visible = true;
+        self.find.query = query.clone();
+        if query.is_empty() {
+            self.find.searching = false;
+            self.find.last_match_offset = None;
+            self.find.status = None;
+            return;
+        }
+        let Some(id) = self.active_tab().map(|t| t.buffer_id) else {
+            return;
+        };
+        match self.runtime.search_buffer_async(
+            &mut self.kernel,
+            id,
+            start_offset,
+            query.into_bytes(),
+            wrap,
+        ) {
+            Ok(task) => {
+                self.pending_search = Some((id, task));
+                self.find.searching = true;
+                self.find.status = Some("Searching...".to_owned());
+            }
+            Err(SdkError::QueueFull) => {
+                self.find.status = Some("Search busy — retry".to_owned());
+            }
+            Err(e) => {
+                self.find.searching = false;
+                self.find.status = Some(format!("Search error: {e}"));
+            }
+        }
+    }
+
+    /// Opens the Command Palette overlay.
+    pub fn open_command_palette(&mut self) {
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.layout.overlay = OverlayKind::CommandPalette;
+        self.layout.focus = FocusTarget::CommandPalette;
+    }
+
+    /// Filters built-in commands case-insensitively by `palette_query`.
+    #[must_use]
+    pub fn filtered_palette_commands(&self) -> Vec<&'static PaletteCommand> {
+        let q = self.palette_query.trim().to_lowercase();
+        if q.is_empty() {
+            return BUILTIN_COMMANDS.iter().collect();
+        }
+        BUILTIN_COMMANDS
+            .iter()
+            .filter(|cmd| cmd.title.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    /// Switches the open workspace folder, resetting the Explorer tree and scanning the new root.
+    pub fn set_workspace_root(&mut self, root: PathBuf) {
+        self.record_recent_folder(root.clone());
+        self.workspace_root = root.clone();
+        self.explorer_rows.clear();
+        self.explorer_scroll_row = 0;
+        self.dir_cache.clear();
+        self.expanded_dirs.clear();
+        self.expanded_dirs.insert(root.clone());
+        self.pending_dir_scans.clear();
+        self.request_dir_scan(root.clone());
+        self.status_message = format!("Opened folder {}", root.display());
+    }
+
+    /// Requests the platform Open File dialog.
+    pub fn request_open_file_dialog(&mut self) {
+        self.pending_effects.push(WorkbenchEffect::OpenFileDialog);
+    }
+
+    /// Requests the platform Open Folder dialog.
+    pub fn request_open_folder_dialog(&mut self) {
+        self.pending_effects.push(WorkbenchEffect::OpenFolderDialog);
+    }
+
+    /// Requests the platform Save As dialog for the active buffer.
+    pub fn request_save_as_active(&mut self) {
+        if let Some(id) = self.active_tab().map(|t| t.buffer_id) {
+            self.pending_effects.push(WorkbenchEffect::SaveAsDialog(id));
+        }
+    }
+
+    /// Saves `id` to a new destination `path` (used after native Save As dialog completes).
+    pub fn save_buffer_as_path(&mut self, id: BufferId, path: PathBuf) {
+        match self.kernel.save_buffer_as(id, path.clone()) {
+            Ok(()) => {
+                self.status_message = format!("Saved {}", path.display());
+                if let Some(parent) = path.parent()
+                    && parent.starts_with(&self.workspace_root)
+                {
+                    self.request_dir_scan(parent.to_path_buf());
+                }
+            }
+            Err(e) => {
+                self.status_message = format!("Save As failed: {e}");
+                self.pending_effects.push(WorkbenchEffect::ShowNotification {
+                    message: self.status_message.clone(),
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    /// Ensures the active tab's vertical `scroll_line` keeps the primary caret visible
+    /// inside a viewport of `visible_rows` lines.
+    pub fn ensure_caret_visible(&mut self, visible_rows: usize) {
+        let rows = visible_rows.max(1);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let id = tab.buffer_id;
+        let focus = tab.view.primary().focus;
+        let Ok(pos) = self
+            .kernel
+            .byte_to_pos(id, focus, PositionEncoding::Utf8Bytes)
+        else {
+            return;
+        };
+        let line = pos.line as usize;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if line < tab.view.scroll_line {
+                tab.view.scroll_line = line;
+            } else if line >= tab.view.scroll_line + rows {
+                tab.view.scroll_line = line.saturating_sub(rows.saturating_sub(1));
+            }
+        }
+    }
+
+    /// Opens VS Code Quick Open (`Ctrl+P`) to jump directly to workspace files.
+    pub fn open_quick_open(&mut self) {
+        self.quick_open_query.clear();
+        self.quick_open_selected = 0;
+        self.layout.overlay = OverlayKind::QuickOpen;
+        self.layout.focus = FocusTarget::QuickOpen;
+    }
+
+    /// Returns matching workspace files `(full_path, relative_display)` for Quick Open (`Ctrl+P`),
+    /// sorted with filename matches ranked before path matches (skips `.git` and `target`).
+    #[must_use]
+    pub fn filtered_quick_open_files(&self) -> Vec<(PathBuf, String)> {
+        let q = self.quick_open_query.trim().to_lowercase();
+        let mut all_files: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+
+        // Include open tab paths first for instant switching
+        for tab in &self.tabs {
+            if let Ok(info) = self.kernel.buffer_info(tab.buffer_id)
+                && let Some(p) = info.path
+                && seen.insert(p.clone())
+            {
+                let rel = p
+                    .strip_prefix(&self.workspace_root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned();
+                all_files.push((p, rel));
+            }
+        }
+
+        // Include discovered files from Explorer cache + bounded 3-level walk of workspace_root
+        let mut stack: Vec<(PathBuf, usize)> = vec![(self.workspace_root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 4 || all_files.len() >= 1_500 {
+                break;
+            }
+            if let Some(entries) = self.dir_cache.get(&dir) {
+                for e in entries {
+                    if e.kind == FsEntryKind::Directory {
+                        if !matches!(e.name.as_str(), ".git" | "target" | "node_modules") {
+                            stack.push((e.path.clone(), depth + 1));
+                        }
+                    } else if seen.insert(e.path.clone()) {
+                        let rel = e
+                            .path
+                            .strip_prefix(&self.workspace_root)
+                            .unwrap_or(&e.path)
+                            .to_string_lossy()
+                            .into_owned();
+                        all_files.push((e.path.clone(), rel));
+                    }
+                }
+            } else if let Ok(rd) = std::fs::read_dir(&dir) {
+                for item in rd.flatten().take(200) {
+                    let path = item.path();
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules") {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        stack.push((path, depth + 1));
+                    } else if seen.insert(path.clone()) {
+                        let rel = path
+                            .strip_prefix(&self.workspace_root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .into_owned();
+                        all_files.push((path, rel));
+                    }
+                }
+            }
+        }
+
+        if q.is_empty() {
+            all_files.truncate(40);
+            return all_files;
+        }
+
+        let mut scored: Vec<(u8, PathBuf, String)> = all_files
+            .into_iter()
+            .filter_map(|(path, rel)| {
+                let rel_low = rel.to_lowercase();
+                let fname_low = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if fname_low.starts_with(&q) {
+                    Some((0, path, rel))
+                } else if fname_low.contains(&q) {
+                    Some((1, path, rel))
+                } else if rel_low.contains(&q) || fuzzy_subseq(&q, &rel_low) {
+                    Some((2, path, rel))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        scored.truncate(40);
+        scored.into_iter().map(|(_, p, r)| (p, r)).collect()
+    }
+
+    /// Opens VS Code Go to Line (`Ctrl+G` or `:` from Quick Open).
+    pub fn open_go_to_line(&mut self) {
+        self.go_to_line_query.clear();
+        self.layout.overlay = OverlayKind::GoToLine;
+        self.layout.focus = FocusTarget::GoToLine;
+    }
+
+    /// Jumps primary caret to 1-based `line_1based` (and optional 1-based `col_1based`),
+    /// centering the viewport cleanly.
+    pub fn jump_to_line(&mut self, line_1based: usize, col_1based: Option<usize>) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let line_idx = line_1based.saturating_sub(1);
+        let col_idx = col_1based.unwrap_or(1).saturating_sub(1);
+        if let Ok(byte_off) = self.kernel.pos_to_byte(
+            id,
+            TextPosition {
+                line: line_idx as u32,
+                col: col_idx as u32,
+            },
+            PositionEncoding::Utf8Bytes,
+        ) {
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.set_caret(byte_off);
+            tab.view.scroll_line = line_idx.saturating_sub(6);
+            self.status_message = format!("Line {}, Column {}", line_idx + 1, col_idx + 1);
+        }
+        self.layout.dismiss_overlay();
+        self.layout.focus = FocusTarget::Editor;
+    }
+
+    /// Returns `(line_start_byte, line_content_end_byte, line_full_end_byte, line_str)` for `line_idx`.
+    fn line_bounds(&self, id: BufferId, line_idx: usize) -> Option<(usize, usize, usize, String)> {
+        let start = self
+            .kernel
+            .pos_to_byte(
+                id,
+                TextPosition {
+                    line: line_idx as u32,
+                    col: 0,
+                },
+                PositionEncoding::Utf8Bytes,
+            )
+            .ok()?;
+        let lines = self.kernel.read_lines(id, None, line_idx, 1).ok()?;
+        let line = lines.into_iter().next()?;
+        let text = match line {
+            LineText::Utf8(s) => s,
+            LineText::Raw(b) => String::from_utf8_lossy(&b).into_owned(),
+            _ => String::new(),
+        };
+        let full_end = start.saturating_add(text.len());
+        let trimmed_len = text.trim_end_matches(['\r', '\n']).len();
+        let content_end = start.saturating_add(trimmed_len);
+        Some((start, content_end, full_end, text))
+    }
+
+    /// Smart VS Code `Home` (toggles between first non-whitespace & col 0) and `End` (line end).
+    pub fn move_to_line_boundary(&mut self, to_end: bool, extend_selection: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let primary = self.tabs[tab_idx].view.primary();
+        let Ok(pos) = self
+            .kernel
+            .byte_to_pos(id, primary.focus, PositionEncoding::Utf8Bytes)
+        else {
+            return;
+        };
+        let Some((start, content_end, _, text)) = self.line_bounds(id, pos.line as usize) else {
+            return;
+        };
+        let target = if to_end {
+            content_end
+        } else {
+            let first_non_ws = text
+                .trim_end_matches(['\r', '\n'])
+                .bytes()
+                .position(|b| !matches!(b, b' ' | b'\t'))
+                .map(|rel| start + rel)
+                .unwrap_or(start);
+            if primary.focus == first_non_ws {
+                start
+            } else {
+                first_non_ws
+            }
+        };
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.clear_preedit();
+        tab.view.break_undo_group();
+        tab.view.desired_col_bytes = None;
+        tab.view.selections = vec![if extend_selection {
+            Selection {
+                anchor: primary.anchor,
+                focus: target,
+            }
+        } else {
+            Selection::caret(target)
+        }];
+    }
+
+    /// Computes word-jump target byte offset from `offset` (VS Code `Ctrl+Left` / `Ctrl+Right`).
+    fn word_step_offset(&self, id: BufferId, offset: usize, right: bool) -> usize {
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+        if !right {
+            if offset == 0 {
+                return 0;
+            }
+            let win_start = offset.saturating_sub(256);
+            let Ok(bytes) = self.kernel.read_bytes(id, None, win_start..offset) else {
+                return self.kernel.prev_char_boundary(id, offset).unwrap_or(0);
+            };
+            let s = String::from_utf8_lossy(&bytes);
+            let mut idx = s.len();
+            // Skip trailing whitespace
+            for (i, ch) in s.char_indices().rev() {
+                if ch == '\n' {
+                    return if idx == s.len() { win_start + i } else { win_start + idx };
+                }
+                if !ch.is_whitespace() {
+                    break;
+                }
+                idx = i;
+            }
+            // Walk across one class (word chars vs punctuation)
+            let target_is_word = s[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(is_word_char);
+            for (i, ch) in s[..idx].char_indices().rev() {
+                if ch.is_whitespace() || is_word_char(ch) != target_is_word {
+                    break;
+                }
+                idx = i;
+            }
+            win_start + idx
+        } else {
+            if offset >= len {
+                return len;
+            }
+            let win_end = offset.saturating_add(256).min(len);
+            let Ok(bytes) = self.kernel.read_bytes(id, None, offset..win_end) else {
+                return self.kernel.next_char_boundary(id, offset).unwrap_or(len);
+            };
+            let s = String::from_utf8_lossy(&bytes);
+            let mut idx = 0usize;
+            // Skip leading horizontal whitespace
+            for (i, ch) in s.char_indices() {
+                if ch == '\n' {
+                    return if i == 0 { offset + 1 } else { offset + i };
+                }
+                if !ch.is_whitespace() {
+                    idx = i;
+                    break;
+                }
+                idx = i + ch.len_utf8();
+            }
+            if idx < s.len() {
+                let first_is_word = s[idx..].chars().next().is_some_and(is_word_char);
+                for (rel, ch) in s[idx..].char_indices() {
+                    if ch.is_whitespace() || is_word_char(ch) != first_is_word {
+                        return offset + idx + rel;
+                    }
+                }
+                return offset + s.len();
+            }
+            offset + idx
+        }
+    }
+
+    /// Moves all carets by one word (`Ctrl+Left` / `Ctrl+Right`, optionally extending selection).
+    pub fn move_word(&mut self, right: bool, extend_selection: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+        let cur_sels = self.tabs[tab_idx].view.selections.clone();
+        let mut next_sels = Vec::with_capacity(cur_sels.len());
+        for mut sel in cur_sels {
+            if !extend_selection && !sel.is_empty() {
+                let target = if right { sel.end() } else { sel.start() };
+                next_sels.push(Selection::caret(target));
+                continue;
+            }
+            let target = self.word_step_offset(id, sel.focus, right);
+            sel.focus = target;
+            if !extend_selection {
+                sel.anchor = target;
+            }
+            next_sels.push(sel);
+        }
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.clear_preedit();
+        tab.view.break_undo_group();
+        tab.view.desired_col_bytes = None;
+        tab.view.selections = next_sels;
+        tab.view.normalize_selections(len);
+    }
+
+    /// Deletes one word backward (`Ctrl+Backspace`) or forward (`Ctrl+Delete`).
+    pub fn delete_word(&mut self, backward: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let cur_sels = self.tabs[tab_idx].view.selections.clone();
+        let mut expanded = Vec::with_capacity(cur_sels.len());
+        for sel in cur_sels {
+            if !sel.is_empty() {
+                expanded.push(sel);
+            } else {
+                let target = self.word_step_offset(id, sel.focus, !backward);
+                expanded.push(Selection {
+                    anchor: sel.focus,
+                    focus: target,
+                });
+            }
+        }
+        self.tabs[tab_idx].view.selections = expanded;
+        self.backspace();
+    }
+
+    /// Double-click word selection at byte `offset`.
+    pub fn select_word_at(&mut self, offset: usize) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+        let win_start = offset.saturating_sub(128);
+        let win_end = offset.saturating_add(128).min(len);
+        let Ok(bytes) = self.kernel.read_bytes(id, None, win_start..win_end) else {
+            return;
+        };
+        let s = String::from_utf8_lossy(&bytes);
+        let rel = offset.saturating_sub(win_start).min(s.len());
+        let mut rel_char = rel;
+        while rel_char > 0 && !s.is_char_boundary(rel_char) {
+            rel_char -= 1;
+        }
+        let target_ch = s[rel_char..]
+            .chars()
+            .next()
+            .or_else(|| s[..rel_char].chars().next_back());
+        let Some(ch) = target_ch else {
+            return;
+        };
+        let want_word = is_word_char(ch);
+        let want_ws = ch.is_whitespace();
+        let mut start = rel_char;
+        for (i, c) in s[..rel_char].char_indices().rev() {
+            if (want_ws && c.is_whitespace()) || (!want_ws && is_word_char(c) == want_word && !c.is_whitespace()) {
+                start = i;
+            } else {
+                break;
+            }
+        }
+        let mut end = rel_char;
+        for (i, c) in s[rel_char..].char_indices() {
+            if (want_ws && c.is_whitespace()) || (!want_ws && is_word_char(c) == want_word && !c.is_whitespace()) {
+                end = rel_char + i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.clear_preedit();
+        tab.view.break_undo_group();
+        tab.view.selections = vec![Selection {
+            anchor: win_start + start,
+            focus: win_start + end,
+        }];
+    }
+
+    /// Selects the entire line `line_idx` (triple-click, gutter click, or `Ctrl+L`).
+    pub fn select_line_at(&mut self, line_idx: usize, extend_from_primary: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let Some((start, _, full_end, _)) = self.line_bounds(id, line_idx) else {
+            return;
+        };
+        let anchor = if extend_from_primary {
+            self.tabs[tab_idx].view.primary().start().min(start)
+        } else {
+            start
+        };
+        let tab = &mut self.tabs[tab_idx];
+        tab.view.clear_preedit();
+        tab.view.break_undo_group();
+        tab.view.selections = vec![Selection {
+            anchor,
+            focus: full_end,
+        }];
+    }
+
+    /// VS Code `Ctrl+L`: expands selection to cover the current (or next) full line.
+    pub fn expand_select_line(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let primary = self.tabs[tab_idx].view.primary();
+        let Ok(pos) = self
+            .kernel
+            .byte_to_pos(id, primary.end(), PositionEncoding::Utf8Bytes)
+        else {
+            return;
+        };
+        self.select_line_at(pos.line as usize, !primary.is_empty());
+    }
+
+    /// VS Code `Ctrl+D`: if caret has no selection, selects the word under cursor; otherwise
+    /// adds a secondary multi-caret on the next occurrence of the selected text!
+    pub fn select_next_occurrence(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let primary = self.tabs[tab_idx].view.primary();
+        if primary.is_empty() {
+            self.select_word_at(primary.focus);
+            return;
+        }
+        let id = self.tabs[tab_idx].buffer_id;
+        let Ok(needle) = self
+            .kernel
+            .read_bytes(id, None, primary.start()..primary.end())
+        else {
+            return;
+        };
+        if needle.is_empty() || needle.len() > 256 {
+            return;
+        }
+        let last_end = self.tabs[tab_idx]
+            .view
+            .selections
+            .iter()
+            .map(|s| s.end())
+            .max()
+            .unwrap_or(primary.end());
+        if let Ok(Some(next_off)) = self.kernel.find_bytes(id, last_end, &needle, true) {
+            let next_sel = Selection {
+                anchor: next_off,
+                focus: next_off + needle.len(),
+            };
+            let tab = &mut self.tabs[tab_idx];
+            if !tab.view.selections.contains(&next_sel) {
+                tab.view.selections.push(next_sel);
+                let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+                tab.view.normalize_selections(len);
+                tab.view.break_undo_group();
+            }
+        }
+    }
+
+    /// VS Code `Ctrl+Shift+K`: deletes the line(s) containing the primary caret.
+    pub fn delete_active_line(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let focus = self.tabs[tab_idx].view.primary().focus;
+        let Ok(pos) = self
+            .kernel
+            .byte_to_pos(id, focus, PositionEncoding::Utf8Bytes)
+        else {
+            return;
+        };
+        let Some((mut start, _, full_end, _)) = self.line_bounds(id, pos.line as usize) else {
+            return;
+        };
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+        if full_end == len && start > 0 {
+            start -= 1; // also consume preceding newline when deleting the last line
+        }
+        if start < full_end
+            && self
+                .kernel
+                .apply_edit(
+                    id,
+                    EditOp::ReplaceBytes {
+                        range: start..full_end,
+                        bytes: Vec::new(),
+                    },
+                )
+                .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.set_caret(start);
+            tab.view
+                .record_edit_group(1, UndoGroupKind::DeleteText, false, Instant::now());
+        }
+    }
+
+    /// VS Code `Shift+Alt+Down`: duplicates the active line below.
+    pub fn duplicate_active_line(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let focus = self.tabs[tab_idx].view.primary().focus;
+        let Ok(pos) = self
+            .kernel
+            .byte_to_pos(id, focus, PositionEncoding::Utf8Bytes)
+        else {
+            return;
+        };
+        let Some((start, content_end, _, text)) = self.line_bounds(id, pos.line as usize) else {
+            return;
+        };
+        let clean = text.trim_end_matches(['\r', '\n']);
+        let insert = format!("\n{clean}");
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: content_end..content_end,
+                    bytes: insert.as_bytes().to_vec(),
+                },
+            )
+            .is_ok()
+        {
+            let rel = focus.saturating_sub(start).min(clean.len());
+            let new_caret = content_end + 1 + rel;
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.set_caret(new_caret);
+            tab.view
+                .record_edit_group(1, UndoGroupKind::InsertText, false, Instant::now());
+        }
+    }
+
+    /// VS Code `Alt+Up` / `Alt+Down`: swaps the active line with the adjacent line.
+    pub fn move_active_line(&mut self, up: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let focus = self.tabs[tab_idx].view.primary().focus;
+        let Ok(pos) = self
+            .kernel
+            .byte_to_pos(id, focus, PositionEncoding::Utf8Bytes)
+        else {
+            return;
+        };
+        let line_idx = pos.line as usize;
+        let total_lines = self
+            .kernel
+            .buffer_info(id)
+            .map(|i| i.line_count)
+            .unwrap_or(0);
+        let (first_idx, second_idx) = if up {
+            if line_idx == 0 {
+                return;
+            }
+            (line_idx - 1, line_idx)
+        } else {
+            if line_idx + 1 >= total_lines {
+                return;
+            }
+            (line_idx, line_idx + 1)
+        };
+        let Some((s1, _, _, t1)) = self.line_bounds(id, first_idx) else {
+            return;
+        };
+        let Some((_, c2, _, t2)) = self.line_bounds(id, second_idx) else {
+            return;
+        };
+        let l1 = t1.trim_end_matches(['\r', '\n']);
+        let l2 = t2.trim_end_matches(['\r', '\n']);
+        let swapped = format!("{l2}\n{l1}");
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: s1..c2,
+                    bytes: swapped.as_bytes().to_vec(),
+                },
+            )
+            .is_ok()
+        {
+            let new_caret = if up { s1 } else { s1 + l2.len() + 1 };
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.set_caret(new_caret);
+            tab.view
+                .record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+        }
+    }
+
+    /// Opens Find (`Ctrl+F`) or Find & Replace (`Ctrl+H`), auto-seeding query from active selection.
+    pub fn open_find(&mut self, with_replace: bool) {
+        self.find.visible = true;
+        self.find.replace_visible = with_replace;
+        self.layout.focus = FocusTarget::FindInput;
+        if let Some(tab) = self.active_tab() {
+            let sel = tab.view.primary();
+            if !sel.is_empty()
+                && sel.end() - sel.start() <= 128
+                && let Ok(bytes) = self
+                    .kernel
+                    .read_bytes(tab.buffer_id, None, sel.start()..sel.end())
+            {
+                let seed = String::from_utf8_lossy(&bytes).into_owned();
+                if !seed.contains('\n') && !seed.is_empty() {
+                    self.start_find_async(seed, sel.start(), true);
+                }
+            }
+        }
+    }
+
+    /// Replaces the currently selected match (if it equals `find.query`) and jumps to next match.
+    pub fn replace_current_match(&mut self) {
+        if self.find.query.is_empty() {
+            return;
+        }
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let sel = self.tabs[tab_idx].view.primary();
+        let query_bytes = self.find.query.as_bytes();
+        let matches_sel = !sel.is_empty()
+            && self
+                .kernel
+                .read_bytes(id, None, sel.start()..sel.end())
+                .is_ok_and(|b| b == query_bytes);
+        if matches_sel {
+            let repl = self.find.replace_text.as_bytes().to_vec();
+            let repl_len = repl.len();
+            if self
+                .kernel
+                .apply_edit(
+                    id,
+                    EditOp::ReplaceBytes {
+                        range: sel.start()..sel.end(),
+                        bytes: repl,
+                    },
+                )
+                .is_ok()
+            {
+                let next_off = sel.start() + repl_len;
+                let tab = &mut self.tabs[tab_idx];
+                tab.view.set_caret(next_off);
+                tab.view
+                    .record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+                let q = self.find.query.clone();
+                self.start_find_async(q, next_off, true);
+            }
+        } else {
+            let q = self.find.query.clone();
+            self.start_find_async(q, sel.focus, true);
+        }
+    }
+
+    /// Replaces all occurrences of `find.query` in the active buffer under 1 atomic undo group.
+    pub fn replace_all_matches(&mut self) {
+        if self.find.query.is_empty() {
+            return;
+        }
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let needle = self.find.query.as_bytes().to_vec();
+        let repl = self.find.replace_text.as_bytes().to_vec();
+
+        // Collect up to 10,000 match offsets safely, then apply bottom-to-top
+        let mut offsets = Vec::new();
+        let mut cursor = 0usize;
+        while offsets.len() < 10_000 {
+            match self.kernel.find_bytes(id, cursor, &needle, false) {
+                Ok(Some(off)) => {
+                    offsets.push(off);
+                    cursor = off.saturating_add(needle.len().max(1));
+                }
+                _ => break,
+            }
+        }
+        if offsets.is_empty() {
+            self.find.status = Some("0 replaced".to_owned());
+            return;
+        }
+        let mut applied = 0usize;
+        for off in offsets.into_iter().rev() {
+            if self
+                .kernel
+                .apply_edit(
+                    id,
+                    EditOp::ReplaceBytes {
+                        range: off..(off + needle.len()),
+                        bytes: repl.clone(),
+                    },
+                )
+                .is_ok()
+            {
+                applied += 1;
+            } else {
+                break;
+            }
+        }
+        if applied > 0 {
+            self.tabs[tab_idx].view.record_edit_group(
+                applied,
+                UndoGroupKind::Other,
+                false,
+                Instant::now(),
+            );
+            self.find.status = Some(format!("Replaced {applied} occurrence(s)"));
+        }
+    }
+
+    /// Executes a command by ID (from Command Palette or keyboard shortcut).
+    pub fn execute_command(&mut self, cmd_id: &str) {
+        self.layout.dismiss_overlay();
+        match cmd_id {
+            "file.new" => {
+                self.new_untitled_tab();
+            }
+            "file.open" => {
+                self.request_open_file_dialog();
+            }
+            "file.openFolder" => {
+                self.request_open_folder_dialog();
+            }
+            "file.quickOpen" => {
+                self.open_quick_open();
+            }
+            "edit.goToLine" => {
+                self.open_go_to_line();
+            }
+            "file.save" => self.save_active_async(),
+            "file.saveAs" => self.request_save_as_active(),
+            "file.saveAll" => self.save_all_async(),
+            "file.revert" => self.revert_active_buffer(),
+            "file.closeTab" => self.request_close_tab(self.active_tab),
+            "edit.find" => self.open_find(false),
+            "edit.replace" => self.open_find(true),
+            "edit.selectNextOccurrence" => self.select_next_occurrence(),
+            "edit.selectLine" => self.expand_select_line(),
+            "edit.deleteLine" => self.delete_active_line(),
+            "edit.duplicateLine" => self.duplicate_active_line(),
+            "edit.moveLineUp" => self.move_active_line(true),
+            "edit.moveLineDown" => self.move_active_line(false),
+            "edit.undo" => self.undo(),
+            "edit.redo" => self.redo(),
+            "view.toggleSidebar" => self.layout.toggle_sidebar(),
+            "view.togglePanel" => self.layout.toggle_panel(),
+            "view.toggleTheme" => self.toggle_theme(),
+            "view.zoomIn" => self.layout.zoom_in(),
+            "view.zoomOut" => self.layout.zoom_out(),
+            "view.zoomReset" => self.layout.zoom_reset(),
+            "view.toggleTelemetry" => {
+                self.layout.show_frame_telemetry = !self.layout.show_frame_telemetry;
+            }
+            "buffer.allowLargeEdit" => self.allow_large_file_editing_active(),
+            _ => {}
+        }
+    }
+
+    /// Builds priority-ranked status bar items for the current window width.
+    #[must_use]
+    pub fn visible_status_items(&self) -> Vec<StatusItem> {
+        let mut items = Vec::new();
+        let Some(info) = self.active_buffer_info() else {
+            return items;
+        };
+        let dirty_mark = if info.is_dirty { " ●" } else { "" };
+        let file_label = format!("{}{dirty_mark}", info.name);
+        items.push(StatusItem {
+            id: "file",
+            estimated_width_px: (file_label.len() as f32 * 7.5 + 16.0).min(240.0),
+            label: file_label,
+            priority: StatusItemPriority::FilenameDirty,
+            align_right: false,
+        });
+
+        if info.has_disk_conflict {
+            items.push(StatusItem {
+                id: "conflict",
+                label: "⚠ Disk Conflict".to_owned(),
+                priority: StatusItemPriority::TrustConflict,
+                estimated_width_px: 115.0,
+                align_right: false,
+            });
+        }
+
+        if let Some(tab) = self.active_tab()
+            && let Ok(pos) = self.kernel.byte_to_pos(
+                tab.buffer_id,
+                tab.view.primary().focus,
+                PositionEncoding::Utf8Bytes,
+            )
+        {
+            let carets = tab.view.selections.len();
+            let pos_label = if carets > 1 {
+                format!("Ln {}, Col {} ({carets} carets)", pos.line + 1, pos.col + 1)
+            } else {
+                format!("Ln {}, Col {}", pos.line + 1, pos.col + 1)
+            };
+            items.push(StatusItem {
+                id: "cursor",
+                estimated_width_px: pos_label.len() as f32 * 7.2 + 14.0,
+                label: pos_label,
+                priority: StatusItemPriority::CursorPos,
+                align_right: true,
+            });
+        }
+
+        let lines_label = if info.line_count_exact {
+            format!("{} lines", info.line_count)
+        } else {
+            format!("{}+ lines", info.line_count)
+        };
+        items.push(StatusItem {
+            id: "lines",
+            estimated_width_px: lines_label.len() as f32 * 7.2 + 14.0,
+            label: lines_label,
+            priority: StatusItemPriority::LineCount,
+            align_right: true,
+        });
+
+        let edit_label = match info.editability {
+            Editability::EditableText => "Editable".to_owned(),
+            Editability::LargeFileReadOnly => "Read-Only (>64MiB · F5)".to_owned(),
+            other => format!("{other:?}"),
+        };
+        items.push(StatusItem {
+            id: "editability",
+            estimated_width_px: edit_label.len() as f32 * 7.2 + 14.0,
+            label: edit_label,
+            priority: StatusItemPriority::Editability,
+            align_right: true,
+        });
+
+        let enc_label = format!("{:?} · {:?}", info.charset, info.line_ending);
+        items.push(StatusItem {
+            id: "encoding",
+            estimated_width_px: enc_label.len() as f32 * 7.2 + 14.0,
+            label: enc_label,
+            priority: StatusItemPriority::EncodingEol,
+            align_right: true,
+        });
+
+        if self.layout.show_frame_telemetry {
+            let st = self.frame_histogram.stats();
+            let tel = format!(
+                "p95 {:.2}ms (s:{:.1} l:{:.1} p:{:.1})",
+                st.p95_total_us as f64 / 1000.0,
+                st.p95_shape_us as f64 / 1000.0,
+                st.p95_layout_us as f64 / 1000.0,
+                st.p95_paint_us as f64 / 1000.0,
+            );
+            items.push(StatusItem {
+                id: "telemetry",
+                estimated_width_px: tel.len() as f32 * 7.0 + 14.0,
+                label: tel,
+                priority: StatusItemPriority::FrameTelemetry,
+                align_right: true,
+            });
+        }
+
+        self.layout.filter_status_items(&items)
+    }
+
+    // -----------------------------------------------------------------------
+    // Async Completion Drain (Called on RedrawCoalescer Wakeup / Frame Start)
+    // -----------------------------------------------------------------------
+
+    /// Pumps `KernelInbox` and drains all completed async tasks (`open`, `save`, `search`,
+    /// `list_directory`). Returns `true` if any state changed and a repaint is warranted.
+    pub fn drain_completions(&mut self) -> bool {
+        let mut changed = self.kernel.pump_inbox() > 0;
+
+        // 1. Drain completed async file opens
+        let mut still_opening = Vec::with_capacity(self.pending_opens.len());
+        for mut task in self.pending_opens.drain(..) {
+            match task.try_take() {
+                Some(Ok(loaded)) => {
+                    let path_disp = loaded.path.display().to_string();
+                    let id = loaded.attach(&mut self.kernel);
+                    // Replace untouched initial empty scratch tab if it's the only tab
+                    if self.tabs.len() == 1
+                        && self
+                            .kernel
+                            .buffer_info(self.tabs[0].buffer_id)
+                            .is_ok_and(|i| i.path.is_none() && !i.is_dirty && i.byte_len == 0)
+                    {
+                        let old = self.tabs.remove(0);
+                        let _ = self.kernel.close_buffer(old.buffer_id);
+                    }
+                    self.tabs.push(EditorTab {
+                        buffer_id: id,
+                        view: EditorViewState::new(),
+                        close_confirm_armed: false,
+                    });
+                    self.active_tab = self.tabs.len() - 1;
+                    self.status_message = format!("Opened {path_disp}");
+                    self.layout.dismiss_overlay();
+                    self.layout.focus = FocusTarget::Editor;
+                    changed = true;
+                }
+                Some(Err(SdkError::Cancelled)) => {}
+                Some(Err(e)) => {
+                    self.status_message = format!("Open failed: {e}");
+                    self.pending_effects.push(WorkbenchEffect::ShowNotification {
+                        message: self.status_message.clone(),
+                        is_error: true,
+                    });
+                    changed = true;
+                }
+                None => still_opening.push(task),
+            }
+        }
+        self.pending_opens = still_opening;
+
+        // 2. Drain completed durable saves (quietly ignore superseded Cancelled handles)
+        let save_ids: Vec<BufferId> = self.pending_saves.keys().copied().collect();
+        for id in save_ids {
+            let done = self
+                .pending_saves
+                .get_mut(&id)
+                .and_then(SaveHandle::try_take);
+            if let Some(res) = done {
+                self.pending_saves.remove(&id);
+                match res {
+                    Ok(outcome) => match outcome.commit(&mut self.kernel) {
+                        Ok(true) => {
+                            self.status_message = format!("Saved {}", outcome.path.display());
+                        }
+                        Ok(false) => {
+                            self.status_message =
+                                format!("Saved {} (newer edits unsaved)", outcome.path.display());
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Save commit error: {e}");
+                        }
+                    },
+                    Err(SdkError::Cancelled) => {
+                        // Superseded by a newer Ctrl+S or explicitly aborted — never flash an error toast.
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Save failed: {e}");
+                        self.pending_effects.push(WorkbenchEffect::ShowNotification {
+                            message: self.status_message.clone(),
+                            is_error: true,
+                        });
+                    }
+                }
+                changed = true;
+            }
+        }
+
+        // 3. Drain active search
+        if let Some((buf_id, mut task)) = self.pending_search.take() {
+            match task.try_take() {
+                Some(Ok(Some(offset))) => {
+                    self.find.searching = false;
+                    self.find.last_match_offset = Some(offset);
+                    self.find.status = Some(format!("Match at byte {offset}"));
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.buffer_id == buf_id) {
+                        let end = offset.saturating_add(self.find.query.len());
+                        tab.view.selections = vec![Selection {
+                            anchor: offset,
+                            focus: end,
+                        }];
+                        if let Ok(pos) =
+                            self.kernel
+                                .byte_to_pos(buf_id, offset, PositionEncoding::Utf8Bytes)
+                        {
+                            tab.view.scroll_line = (pos.line as usize).saturating_sub(4);
+                        }
+                    }
+                    changed = true;
+                }
+                Some(Ok(None)) => {
+                    self.find.searching = false;
+                    self.find.last_match_offset = None;
+                    self.find.status = Some("No matches".to_owned());
+                    changed = true;
+                }
+                Some(Err(SdkError::Cancelled)) => {
+                    self.find.searching = false;
+                }
+                Some(Err(e)) => {
+                    self.find.searching = false;
+                    self.find.status = Some(format!("Search failed: {e}"));
+                    changed = true;
+                }
+                None => {
+                    self.pending_search = Some((buf_id, task));
+                }
+            }
+        }
+
+        // 4. Drain Explorer directory scans
+        let mut still_scanning = Vec::with_capacity(self.pending_dir_scans.len());
+        let mut rebuilt = false;
+        for (dir, mut task) in self.pending_dir_scans.drain(..) {
+            match task.try_take() {
+                Some(Ok(entries)) => {
+                    self.dir_cache.insert(dir, entries);
+                    rebuilt = true;
+                    changed = true;
+                }
+                Some(Err(_)) => {}
+                None => still_scanning.push((dir, task)),
+            }
+        }
+        self.pending_dir_scans = still_scanning;
+        if rebuilt {
+            self.rebuild_explorer_rows();
+        }
+
+        changed
+    }
+
+    /// Returns breadcrumbs path segments for the active tab relative to `workspace_root`.
+    #[must_use]
+    pub fn active_breadcrumbs(&self) -> Vec<String> {
+        let Some(info) = self.active_buffer_info() else {
+            return Vec::new();
+        };
+        let Some(path) = info.path else {
+            return vec![info.name];
+        };
+        let rel = path.strip_prefix(&self.workspace_root).unwrap_or(&path);
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Selects a panel tab and ensures the bottom panel is visible.
+    pub fn show_panel_tab(&mut self, tab: PanelTab) {
+        self.layout.panel_tab = tab;
+        if self.layout.breakpoint == layout::Breakpoint::Compact {
+            self.layout.overlay = OverlayKind::PanelDrawer;
+            self.layout.focus = FocusTarget::Panel;
+        } else {
+            self.layout.panel_visible = true;
+        }
+    }
+
+    /// Activity Bar click helper.
+    pub fn click_activity(&mut self, view: ActivityView) {
+        self.layout.select_activity(view);
+        if view == ActivityView::Problems {
+            self.show_panel_tab(PanelTab::Problems);
+        }
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn fuzzy_subseq(needle: &str, haystack: &str) -> bool {
+    let mut chars = needle.chars();
+    let Some(mut cur) = chars.next() else {
+        return true;
+    };
+    for h in haystack.chars() {
+        if h == cur {
+            if let Some(next) = chars.next() {
+                cur = next;
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_state::{ByteLruCache, ShapeCacheKey, cap_line_for_shaping};
+    use crate::layout::Breakpoint;
+    use std::time::Duration;
+
+    #[test]
+    fn test_breakpoint_hysteresis_and_overlay_dismissal() {
+        let mut layout = WorkbenchLayout::new(1000.0, 700.0);
+        assert_eq!(layout.breakpoint, Breakpoint::Medium);
+
+        // Enter Compact at < 720
+        layout.resize(710.0, 700.0);
+        assert_eq!(layout.breakpoint, Breakpoint::Compact);
+        // Stay Compact inside 720..=760 hysteresis deadband (no flicker!)
+        layout.resize(740.0, 700.0);
+        assert_eq!(layout.breakpoint, Breakpoint::Compact);
+        // Open Explorer as overlay drawer -> Esc dismiss restores focus to Editor
+        layout.toggle_sidebar();
+        assert!(layout.is_sidebar_overlay());
+        assert_eq!(layout.focus, FocusTarget::Sidebar);
+        assert!(layout.dismiss_overlay());
+        assert!(!layout.is_sidebar_overlay());
+        assert_eq!(layout.focus, FocusTarget::Editor);
+
+        // Exit Compact only above 760
+        layout.resize(765.0, 700.0);
+        assert_eq!(layout.breakpoint, Breakpoint::Medium);
+
+        // Enter Wide > 1240, stay Wide down to 1200, exit < 1200
+        layout.resize(1250.0, 700.0);
+        assert_eq!(layout.breakpoint, Breakpoint::Wide);
+        layout.resize(1210.0, 700.0);
+        assert_eq!(layout.breakpoint, Breakpoint::Wide);
+        layout.resize(1190.0, 700.0);
+        assert_eq!(layout.breakpoint, Breakpoint::Medium);
+
+        // Snap-to-collapse sidebar below 170 * 0.75
+        layout.drag_sidebar_width(100.0);
+        assert!(!layout.sidebar_visible);
+        layout.drag_sidebar_width(220.0);
+        assert!(layout.sidebar_visible);
+        assert!((layout.sidebar_width - 220.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_status_bar_priority_and_tab_overflow() {
+        let mut layout = WorkbenchLayout::new(360.0, 600.0);
+        let items = vec![
+            StatusItem {
+                id: "file",
+                label: "main.rs ●".into(),
+                priority: StatusItemPriority::FilenameDirty,
+                estimated_width_px: 100.0,
+                align_right: false,
+            },
+            StatusItem {
+                id: "cursor",
+                label: "Ln 10, Col 4".into(),
+                priority: StatusItemPriority::CursorPos,
+                estimated_width_px: 100.0,
+                align_right: true,
+            },
+            StatusItem {
+                id: "conflict",
+                label: "Conflict".into(),
+                priority: StatusItemPriority::TrustConflict,
+                estimated_width_px: 90.0,
+                align_right: false,
+            },
+            StatusItem {
+                id: "encoding",
+                label: "Utf8 · Lf".into(),
+                priority: StatusItemPriority::EncodingEol,
+                estimated_width_px: 120.0,
+                align_right: true,
+            },
+        ];
+        let kept = layout.filter_status_items(&items);
+        let ids: Vec<&str> = kept.iter().map(|i| i.id).collect();
+        assert!(ids.contains(&"file"));
+        assert!(ids.contains(&"cursor"));
+        assert!(ids.contains(&"conflict"));
+        assert!(!ids.contains(&"encoding"), "lowest priority item must drop first");
+
+        // Tab overflow always keeps active tab visible
+        layout.resize(400.0, 600.0);
+        let widths = [140.0, 140.0, 140.0, 140.0];
+        let tab_layout = layout.compute_tab_overflow(&widths, 3, 350.0);
+        assert!(tab_layout.visible_indices.contains(&3));
+        assert!(!tab_layout.overflow_indices.is_empty());
+    }
+
+    #[test]
+    fn test_ime_preedit_never_mutates_kernel_and_multi_caret_undo_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = Workbench::new(dir.path().to_path_buf(), None);
+        let id = wb.active_tab().unwrap().buffer_id;
+
+        // Seed two lines
+        wb.insert_text("foo\nfoo\n", false);
+        let rev_before_ime = wb.kernel.buffer_rev(id).unwrap();
+        let dirty_before = wb.kernel.buffer_info(id).unwrap().is_dirty;
+
+        // IME preedit MUST NOT touch Kernel (zero rev bump, zero undo entry)
+        wb.set_ime_preedit("にほんご".to_owned(), 6);
+        assert_eq!(wb.kernel.buffer_rev(id).unwrap(), rev_before_ime);
+        assert_eq!(wb.kernel.buffer_info(id).unwrap().is_dirty, dirty_before);
+        assert_eq!(
+            wb.active_tab().unwrap().view.preedit.as_ref().unwrap().text,
+            "にほんご"
+        );
+        wb.cancel_ime_preedit();
+        assert!(wb.active_tab().unwrap().view.preedit.is_none());
+        assert_eq!(wb.kernel.buffer_rev(id).unwrap(), rev_before_ime);
+
+        // Multi-caret edit at offset 0 and offset 4 -> 1 Ctrl+Z undoes BOTH carets!
+        wb.active_tab_mut().unwrap().view.set_caret(0);
+        wb.active_tab_mut().unwrap().view.add_caret(4);
+        wb.insert_text("X", false);
+        assert_eq!(
+            wb.kernel.read_bytes(id, None, 0..10).unwrap(),
+            b"Xfoo\nXfoo\n"
+        );
+        wb.undo();
+        assert_eq!(wb.kernel.read_bytes(id, None, 0..8).unwrap(), b"foo\nfoo\n");
+        wb.redo();
+        assert_eq!(
+            wb.kernel.read_bytes(id, None, 0..10).unwrap(),
+            b"Xfoo\nXfoo\n"
+        );
+    }
+
+    #[test]
+    fn test_byte_bounded_shape_cache_minified_cap_and_frame_histogram() {
+        let mut cache: ByteLruCache<ShapeCacheKey, String> = ByteLruCache::new(64 * 1024);
+        for i in 0..500u32 {
+            let line = format!("line {i}");
+            let key = ShapeCacheKey::for_line(line.as_bytes(), 0, "Mono", 14.0, "", 4, None);
+            cache.insert(key, line, 1024);
+        }
+        assert!(cache.used_bytes() <= cache.max_bytes());
+
+        // Minified 32 KiB line caps cleanly at <= 8 KiB on UTF-8 boundary
+        let long = "🦀".repeat(8_000);
+        let (sliced, start) = cap_line_for_shaping(&long, 5);
+        assert!(sliced.len() <= crate::theme::metrics::MAX_SHAPE_LINE_BYTES);
+        assert!(long.is_char_boundary(start));
+
+        // Frame histogram computes p50/p95/p99 against 8.33 ms budget
+        let mut hist = FrameTimeHistogram::new(64);
+        for i in 1..=20u64 {
+            hist.record(FrameSample {
+                shape_us: i * 100,
+                layout_us: 200,
+                paint_us: 300,
+            });
+        }
+        let st = hist.stats();
+        assert_eq!(st.samples, 20);
+        assert_eq!(st.over_120hz_count, 0);
+        assert!(st.p95_total_us < crate::theme::metrics::TARGET_FRAME_BUDGET_US);
+    }
+
+    #[test]
+    fn test_workbench_async_open_save_and_dirty_quit_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let mut wb = Workbench::new(dir.path().to_path_buf(), None);
+        wb.open_file_async(file.clone());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if wb.drain_completions()
+                && wb
+                    .active_buffer_info()
+                    .and_then(|i| i.path)
+                    .as_deref()
+                    == Some(file.as_path())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            wb.active_buffer_info().and_then(|i| i.path),
+            Some(file.clone())
+        );
+
+        wb.insert_text("!", false);
+        assert!(wb.active_buffer_info().unwrap().is_dirty);
+
+        // First quit emits ConfirmQuit, not QuitApp
+        wb.request_quit();
+        assert_eq!(
+            wb.take_effects(),
+            vec![WorkbenchEffect::ConfirmQuit { dirty_count: 1 }]
+        );
+
+        // Save async clears dirty cleanly
+        wb.save_active_async();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if wb.drain_completions() && !wb.active_buffer_info().unwrap().is_dirty {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!wb.active_buffer_info().unwrap().is_dirty);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "!hello");
+
+        // Clean quit emits QuitApp directly
+        wb.request_quit();
+        assert_eq!(wb.take_effects(), vec![WorkbenchEffect::QuitApp]);
+    }
+}

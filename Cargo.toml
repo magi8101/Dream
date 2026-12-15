@@ -6,7 +6,15 @@ members = [
     "crates/dream-kernel",
     "crates/dream-tui",
     "crates/comp-lsp",
+    "crates/comp-markdown",
+    "crates/comp-csv",
+    "crates/comp-pdf",
+    "crates/comp-data",
     "crates/dream-sdk",
+    "crates/dream-workbench",
+]
+exclude = [
+    "crates/dream-ui",
 ]
 
 [workspace.package]
