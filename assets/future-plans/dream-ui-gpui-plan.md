@@ -65,14 +65,36 @@ Before building the full VS Code-style workbench, run a tight ~500-LOC spike aga
 
 ---
 
-## 4. Milestone 1 — `v0.5.0` Workbench Scope
+## 4. Responsiveness & 120 Hz Performance Contract
+
+### A. Input & Frame Responsiveness (`< 8.33 ms` / 120 Hz Budget)
+- **Apply keystrokes immediately (never delay to vsync):** Apply the first keystroke immediately on arrival via sync `Kernel::apply_edit`, drain any *already-pending* queued input before repainting (true Emacs `input-pending-p` without adding 0–8 ms artificial first-char latency), and coalesce only wheel scroll + redraws (`RedrawCoalescer → cx.notify()`).
+- **Content-hashed line-shaping LRU cache (bounded, e.g. 512 entries):**
+  - **Key:** `(line_content_hash, style_runs_hash, font_family_id, font_size_bits, font_features_hash, tab_width, wrap_width_px)` — **never** buffer-global `BufferRev`, so editing 1 line achieves **59/60 cache hits** across the visible viewport instead of invalidating every line on each keystroke.
+- **Zero-polling redraws:** `RedrawCoalescer` keeps idle CPU at **0%** and collapses 10,000 LSP diagnostics into **1 frame repaint**.
+- **Viewport-only soft wrap & OOM-safe minimap:** Word-wrap reflows only the ~60 visible lines on resize. On `> 64 MiB` (`!line_count_exact`) paged files, the minimap renders strictly from already-scanned checkpoints / viewport (or disables cleanly) so it **never** triggers an accidental full-file scan.
+- **Measured frame-time telemetry (dev builds):** Instrument and expose a frame-time histogram measuring `shape`, `layout`, and `paint` separately (`p50` / `p95` / `p99` against the `8.33 ms` / 120 Hz target line) — prove the `< 8 ms` claim with real numbers, never assumptions.
+
+### B. Adaptive Layout Responsiveness (Any Window Width / HiDPI)
+- **Width breakpoints with hysteresis (no drag-boundary flicker):**
+  - **Compact:** enter at `< 720 px`, exit back to Medium at `> 760 px` (`40 px` deadband). Explorer & bottom panel switch to **overlay drawers** with keyboard focus trap, `Esc` dismiss (restoring editor focus), and click-outside dismiss.
+  - **Medium (`720–1200 px`):** Docked drag-resizable Explorer (`220–260 px`, clamped), 1–2 editor splits, toggleable bottom panel (`Problems` / `Output`).
+  - **Wide:** enter at `> 1240 px`, exit at `< 1200 px`. Docked Explorer + multi-pane splits + optional outline/minimap.
+- **Priority-ranked status bar & tab overflow menu:**
+  - Status bar items drop lowest-priority first at any width: `filename/dirty` > `Ln/Col` > `trust/conflict` > `LSP` > `line_count` (`+` when `!line_count_exact`) > `editability` > `encoding/EOL`.
+  - Tab bar keeps the active tab visible and routes overflow tabs into a keyboard-accessible dropdown (`▾ N`) + Command Palette rather than hidden horizontal scroll.
+- **Proportional splits & live zoom:** Split ratios stored as fractions (`0.15..0.85`) for smooth OS window resize; GPUI logical pixels handle Retina/HiDPI natively; live `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom updates font metrics & gutter width in one frame.
+
+---
+
+## 5. Milestone 1 — `v0.5.0` Workbench Scope
 
 1. **Editor surface:** Virtualized viewport (`read_lines`), line-number gutter, caret + selection + multi-cursor, Unicode & CRLF stepping (`prev_char_boundary` / `next_char_boundary`), mouse click/drag selection, smooth wheel scroll, IME preedit, inline diagnostics squiggles & LSP hover/goto-definition.
-2. **Workbench chrome (VS Code geography):** Activity bar, collapsible Folder Explorer (`list_directory_async` + create/rename/delete), multi-tab bar with dirty `[+]` indicators & close guard, split panes, status bar (`line_count` with `+` when `!line_count_exact`, encoding, EOL, Ln/Col, LSP status, `LargeFileReadOnly` unlock control), non-modal banners (`DiskConflict`, crash `RECOVERY`, update available), and Command Palette.
+2. **Workbench chrome (VS Code geography):** Activity bar, collapsible/overlay Folder Explorer (`list_directory_async` + create/rename/delete), multi-tab bar with dirty `[+]` indicators, overflow menu & close guard, split panes, priority-ranked status bar (`LargeFileReadOnly` unlock control), non-modal banners (`DiskConflict`, crash `RECOVERY`, update available), and Command Palette.
 3. **Zero-block async UX:** Reserved durable save & `flush_journal_async` lane, graceful `DreamRuntime::shutdown()` on app quit, cancellable `search_buffer_async` find bar (works up to 1 GiB+).
 
 ---
 
-## 5. Next After `v0.5.0`
+## 6. Next After `v0.5.0`
 
 - **`v0.6.0+` — `comp-boa` & `comp-vscode`:** See [comp-js-vscode-plan.md](comp-js-vscode-plan.md).
