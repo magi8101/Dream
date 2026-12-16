@@ -168,7 +168,7 @@ pub mod tui {
 }
 
 /// Semantic version of the `dream-sdk` API `(major, minor, patch)`.
-pub const SDK_API_VERSION: (u32, u32, u32) = (0, 4, 1);
+pub const SDK_API_VERSION: (u32, u32, u32) = (0, 5, 0);
 
 /// Everyday imports for building editors, GUIs, and developer tools with `dream-sdk`.
 pub mod prelude {

@@ -1,9 +1,10 @@
 [package]
 name = "comp-csv"
-version = "0.5.0-dev"
+version.workspace = true
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+publish = false
 repository = "https://github.com/magi8101/Dream"
 description = "Pure-Rust, zero-cc, forbid(unsafe_code) streaming RFC 4180 CSV/TSV viewport reader for Dream powered by BurntSushi csv."
 keywords = ["csv", "tsv", "table", "reader", "dream"]

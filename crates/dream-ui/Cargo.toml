@@ -2,10 +2,11 @@
 
 [package]
 name = "dream-ui"
-version = "0.5.0-dev"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
+publish = false
 repository = "https://github.com/magi8101/Dream"
 readme = "README.md"
 description = "Cross-platform GPU desktop IDE workbench for Dream built on GPUI 0.3.0, dream-workbench, and dream-sdk."

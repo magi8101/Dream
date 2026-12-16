@@ -2,6 +2,30 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.0] - 2026-12-16
+
+### Added — Native Cross-Platform GPUI Desktop IDE (`dream-ui`) & Pure-Rust Readers
+- **Native GPU desktop IDE (`dream-ui`, GPUI `0.3.0`, MIT, Linux Wayland+X11 / macOS / Windows):**
+  - Built strictly on `dream-workbench` and `dream-sdk` with zero polling (`RedrawCoalescer -> bounded(1) -> cx.notify()`), non-mutating IME preedit overlays, multi-caret editing with atomic undo grouping, and a 16 MiB content-hashed shaping LRU cache (`8 KiB` horizontal cap for minified lines) + 120 Hz `FrameTimeHistogram` (`F12`).
+  - **VS Code Modern UX:** Custom Menubar (`File`, `Edit`, `Selection`, `View`, `Go`, `Help`, live `Open Recent ▸`, hover-switching, keyboard navigation, `< 920 px` `☰` compact collapse), centered Command Center (`Ctrl+P` fuzzy Quick Open, `>` Command Palette, `:` Go to Line), native OS Open File / Open Folder / Save As dialogs + drag-and-drop, floating Find & Replace (`Ctrl+F` / `Ctrl+H`), `Ctrl+D` multi-caret, line/word operations, draggable Sidebar/Panel/Split sashes, priority status bar overflow, tab overflow, and Compact `< 720 px` focus-trapped overlay drawers with 40 px breakpoint hysteresis.
+  - **Large-file (`> 64 MiB` / 1 GiB+) scrollbar & editing:** Byte-proportional scrollbar on lazily-paged buffers (zero bounce as checkpoints grow), exact grab-offset scrubbing, opaque 14 px track, `F5` unlock banner, and atomic off-thread save.
+  - *Scope note:* `v0.5.0` ships plain-text + LSP semantic tokens; downloadable TextMate syntax highlighting and `.vsix` marketplace extensions are planned for `v0.6.0+`.
+- **GUI-agnostic workbench crate (`dream-workbench`, `#![forbid(unsafe_code)]`, workspace-only):**
+  - Reusable IDE state layer (VS Code Dark/Light Modern themes, layout breakpoint machine, Explorer tree, Quick Open, multi-caret, IME preedit, `Save All`, `Revert File`, recent files/folders).
+- **Four pure-Rust, zero-`cc`, `#![forbid(unsafe_code)]` reader components (workspace-only, built into `dream-ui`):**
+  - `comp-markdown` (`pulldown-cmark 0.13`): CommonMark + GFM tables/task lists/code blocks with pixel-smooth scrolling and live `Ctrl+Alt+V` Split Preview.
+  - `comp-csv` (BurntSushi `csv 1.4`): Streaming RFC 4180 CSV/TSV table viewer (`O(viewport)` RAM on multi-GB CSVs) with delimiter auto-detection and numeric alignment.
+  - `comp-pdf` (`lopdf 0.42`): Paginated PDF metadata & text extraction reader with smooth per-page scrolling.
+  - `comp-data` (`serde_json 1` + `toml 0.8`): Flattened JSON/TOML tree inspector and streaming `O(viewport)` 16-byte Hex viewer, plus native GPUI image preview (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`).
+- **Release binaries & cross-OS CI:**
+  - GitHub Releases now ship Sigstore-attested `dream-ui` (Linux Wayland+X11, macOS arm64/x64, Windows x64) alongside `dream-tui` binaries.
+  - `v0.5.0` is distributed directly via GitHub Releases binaries (crates.io publishing is skipped for `v0.5.0` and gated behind manual `workflow_dispatch`; `dream-ui`, `dream-workbench`, and `comp-{markdown,csv,pdf,data}` are marked `publish = false`).
+
+### Fixed
+- **Windows paged async save handle stat sync (`dream-buffer`):** Atomically refresh `PagedFile::opened_stat` when reopening the renamed file on Windows so a subsequent save after a concurrent mid-save edit never triggers a false `DiskConflict`.
+- **Back-to-back async save race (`dream-sdk`):** Track `last_saved_fp` per buffer inside `DreamRuntime` so rapid `Ctrl+S` saves before UI commit never falsely conflict against the runtime's own preceding write while preserving external `DiskConflict` detection.
+- **Security (`comp-pdf`):** Upgraded `lopdf` from `0.35` to `0.42` to resolve the deeply nested PDF object stack-overflow advisory (0 open Dependabot alerts, 0 `cc` dependencies).
+
 ## [0.4.1] - 2026-12-15
 
 ### Fixed — `dream-sdk` Async GUI Bridge Gaps (Pre-GUI Gate)

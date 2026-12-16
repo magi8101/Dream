@@ -1,9 +1,10 @@
 [package]
 name = "comp-data"
-version = "0.5.0-dev"
+version.workspace = true
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+publish = false
 repository = "https://github.com/magi8101/Dream"
 description = "Pure-Rust, zero-cc, forbid(unsafe_code) JSON/TOML tree inspector and Hex dump viewer component for Dream."
 keywords = ["json", "toml", "hex", "inspector", "dream"]

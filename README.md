@@ -8,7 +8,7 @@
 
 **Dream** is an embeddable, pure-Rust (`#![forbid(unsafe_code)]`) editor core and microkernel that reimagines QEmacs's raw-byte editing model for modern cross-platform applications.
 
-> **Stability:** `v0.4.x` — Core crates (`dream-platform`, `dream-buffer`, `dream-kernel`), `dream-sdk` (unified pure-Rust SDK with sync fast-path + runtime-agnostic async GUI bridge + embeddable TUI), `dream-tui` (with `--update` self-updater), and `comp-lsp` are tested and released on GitHub Releases and crates.io. See [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/magi8101/Dream/releases).
+> **Stability:** `v0.5.0` — Native GPU desktop IDE (`dream-ui` on GPUI `0.3.0`, with pure-Rust Markdown/CSV/PDF/JSON/TOML/Hex/Image readers), terminal editor (`dream-tui` with `--update`), and core SDK crates (`dream-platform`, `dream-buffer`, `dream-kernel`, `comp-lsp`, `dream-sdk`) are tested across Linux, macOS, and Windows. Prebuilt `dream-ui` and `dream-tui` binaries are on [GitHub Releases](https://github.com/magi8101/Dream/releases). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Why In-Process?
 
@@ -23,9 +23,10 @@ Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06
 | `dream-kernel` | Embeddable in-process microkernel (`core` / `workspace` / `extensibility` Cargo features), generational `u64` handles, multi-workspace trust epochs, atomic cross-file edits + verbatim decoration rollback, hardlink `(dev, ino)` alias detection, `ctime` save-hash & parent-dir symlink-swap TOCTOU guards, `KernelInbox`, edit-tracking decorations, `ServiceRegistry`, JSON golden contract, `wasm32` support | **Done** |
 | `dream-tui` | Pure-Rust cross-OS terminal editor (`ratatui` + `crossterm`, 0 OSV advisories) built strictly on `dream-kernel`'s public API: bounded input coalescing, Folder Explorer (`@` symlink markers), Text/Hex views, `F5` `>64 MiB` edit opt-in, `--lsp` / `--lsp-arg` live LSP integration (`didOpen`/`didChange`/`didSave`, `E:<n> W:<n>`, dead-server detach), QEmacs-style bindings, `Ctrl+F` Find, `Ctrl+G` far-jump Goto, workspace-confined Save-As, escape sanitization, clean signal & PTY-EOF shutdown, crash-recovery prompts | **Done** |
 | `comp-lsp` | Pure-Rust, `#![forbid(unsafe_code)]`, zero-`cc` background LSP component (`DreamComponent`): `TrustToken`-gated spawning + proactive 50 ms idle revocation watchdog, `Content-Length` JSON-RPC framing, bounded streaming `publishDiagnostics` parser (`~16 ms / 28 MB` on 100k floods), O(N) `LineOffsetIndex` UTF-16 surrogate-pair mapping, stale-version filtering, and off-thread diagnostics + `semanticTokens/full` delivery into `KernelInbox` | **Done** |
-| `dream-sdk` | Unified pure-Rust facade crate (`#![forbid(unsafe_code)]`, sync fast-path + runtime-agnostic async GUI bridge, default TUI & LSP re-exports, runnable Rustdoc examples) | **Done (`v0.4.0`)** |
-| `dream-ui` (GPUI) | Cross-OS GPU workbench (`GPUI 0.3.0`, Apache-2.0) built strictly on `dream-sdk` | **Next (`v0.5.0`)** |
-| `comp-boa` & `comp-vscode` | Sealed Boa JS sandbox + declarative `.vsix` / sandboxed `vscode.*` compat | Planned (`v0.6.0+`) |
+| `dream-sdk` | Unified pure-Rust facade crate (`#![forbid(unsafe_code)]`, sync fast-path + runtime-agnostic async GUI bridge, default TUI & LSP re-exports, runnable Rustdoc examples) | **Done (`v0.5.0`)** |
+| `dream-workbench` & `comp-{markdown,csv,pdf,data}` | Pure-Rust, zero-`cc`, `#![forbid(unsafe_code)]` GUI-agnostic IDE workbench + library-backed Markdown (`pulldown-cmark`), streaming CSV (`csv`), PDF (`lopdf`), and JSON/TOML/Hex readers | **Done (`v0.5.0`)** |
+| `dream-ui` (GPUI) | Cross-OS native GPU desktop IDE (`GPUI 0.3.0`, Linux Wayland+X11 / macOS / Windows) with VS Code Modern UI, live split readers, and large-file editing | **Done (`v0.5.0`)** |
+| `comp-boa` & `comp-vscode` | Sealed Boa JS sandbox + declarative `.vsix` / TextMate syntax highlighting / sandboxed `vscode.*` compat | Planned (`v0.6.0+`) |
 
 ## Core Design Principles
 

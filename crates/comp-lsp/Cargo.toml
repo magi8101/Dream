@@ -11,8 +11,8 @@ keywords = ["lsp", "editor", "language-server", "dream", "diagnostics"]
 categories = ["development-tools", "text-editors"]
 
 [dependencies]
-dream-kernel = { version = "0.4.1", path = "../dream-kernel" }
-dream-platform = { version = "0.4.1", path = "../dream-platform" }
+dream-kernel = { version = "0.5.0", path = "../dream-kernel" }
+dream-platform = { version = "0.5.0", path = "../dream-platform" }
 serde.workspace = true
 serde_json.workspace = true
 

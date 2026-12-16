@@ -625,7 +625,7 @@ pub fn execute_menu_action(
         }
         MenuAction::AboutDream => {
             app.show_toast(
-                "Dream IDE v0.5.0-dev · Pure-Rust GPUI + zero-cc dream-sdk (MIT)".to_owned(),
+                "Dream IDE v0.5.0 · Pure-Rust GPUI + zero-cc dream-sdk (MIT)".to_owned(),
                 false,
             );
         }
