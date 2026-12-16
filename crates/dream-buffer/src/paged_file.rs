@@ -1455,6 +1455,13 @@ impl PagedAsyncSave {
                 return Err(PagedSaveError::Io(rename_err));
             }
             if let Ok(fresh) = dream_platform::open_shared_read(&resolved_target) {
+                if let Ok(fresh_stat) = fstat_file(&fresh) {
+                    *self
+                        .paged
+                        .opened_stat
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = fresh_stat;
+                }
                 *file_guard = Some(fresh);
             }
         }

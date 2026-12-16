@@ -509,6 +509,10 @@ struct PoolState {
     /// Tracks the active search generation + cancel token per buffer so a newer
     /// search cancels any in-flight search and suppresses stale results.
     active_searches: HashMap<BufferId, (u64, CancelToken)>,
+    /// Last disk fingerprint written by this runtime per buffer, preventing a rapid
+    /// second `save_buffer_async` (before the UI commits the first) from triggering a
+    /// false `DiskConflict` against our own preceding save.
+    last_saved_fp: HashMap<BufferId, DiskFingerprint>,
 }
 
 struct PoolShared {
@@ -568,6 +572,7 @@ impl DreamRuntime {
                 non_durable_shutdown: CancelToken::new(),
                 max_queue,
                 active_searches: HashMap::new(),
+                last_saved_fp: HashMap::new(),
             }),
             cv: Condvar::new(),
         });
@@ -855,27 +860,49 @@ impl DreamRuntime {
                 snapshot,
                 expected_fp,
                 stat_unchanged_and_safe,
-            } => self.submit_durable(
-                Some(CoalesceKey::Save(buffer_id)),
-                Some(buffer_id),
-                move |cancel| {
-                    if !stat_unchanged_and_safe
-                        && let (Some(expected), Ok(on_disk_fp)) =
-                            (expected_fp, DiskFingerprint::from_path(&path))
-                        && on_disk_fp != expected
-                    {
-                        return Err(SdkError::Kernel(KernelError::DiskConflict));
-                    }
-                    let fingerprint =
-                        atomic_write_cancellable_before_rename(&path, &snapshot.bytes, cancel)?;
-                    Ok(SaveOutcome {
-                        buffer_id,
-                        saved_rev,
-                        path,
-                        fingerprint,
-                    })
-                },
-            )?,
+            } => {
+                let shared_for_save = Arc::clone(&self.shared);
+                self.submit_durable(
+                    Some(CoalesceKey::Save(buffer_id)),
+                    Some(buffer_id),
+                    move |cancel| {
+                        if !stat_unchanged_and_safe
+                            && let (Some(expected), Ok(on_disk_fp)) =
+                                (expected_fp, DiskFingerprint::from_path(&path))
+                            && on_disk_fp != expected
+                        {
+                            let matches_own_recent_save = shared_for_save
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .last_saved_fp
+                                .get(&buffer_id)
+                                .copied()
+                                == Some(on_disk_fp);
+                            if !matches_own_recent_save {
+                                return Err(SdkError::Kernel(KernelError::DiskConflict));
+                            }
+                        }
+                        let fingerprint = atomic_write_cancellable_before_rename(
+                            &path,
+                            &snapshot.bytes,
+                            cancel,
+                        )?;
+                        shared_for_save
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_saved_fp
+                            .insert(buffer_id, fingerprint);
+                        Ok(SaveOutcome {
+                            buffer_id,
+                            saved_rev,
+                            path,
+                            fingerprint,
+                        })
+                    },
+                )?
+            }
             AsyncSavePlan::Paged {
                 buffer_id,
                 saved_rev,

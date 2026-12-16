@@ -110,6 +110,8 @@ mod tests {
     /// and tabs under headless `TestAppContext`.
     #[gpui::test]
     async fn test_shaping_hit_test_unicode_cjk_tabs(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
         let dir = std::env::temp_dir().join(format!("dream-ui-shape-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let dir_clone = dir.clone();
@@ -395,6 +397,8 @@ mod tests {
     /// `ByteLruCache` hits across frames, and `FrameTimeHistogram` recording.
     #[gpui::test]
     async fn test_headless_compact_drawer_and_shape_cache_hits(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
         let dir = std::env::temp_dir().join(format!("dream-ui-compact-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let dir_clone = dir.clone();
@@ -481,6 +485,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_simulate_real_keyboard_typing(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
         let dir = std::env::temp_dir().join(format!("dream-ui-keys-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let dir_clone = dir.clone();
@@ -584,6 +590,8 @@ mod tests {
     async fn test_vscode_editing_ergonomics_multicaret_replace_and_watermark(
         cx: &mut TestAppContext,
     ) {
+        cx.executor().allow_parking();
+
         let dir = std::env::temp_dir().join(format!("dream-ui-ux-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let dir_clone = dir.clone();
@@ -873,6 +881,8 @@ mod tests {
     ) {
         use crate::app::{Down, Enter, Left, Right};
         use crate::menubar::{MenuEntry, TopMenu, build_menu_entries};
+
+        cx.executor().allow_parking();
 
         let dir = std::env::temp_dir().join(format!("dream-ui-menubar-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

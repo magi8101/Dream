@@ -130,6 +130,7 @@ mod tests {
         }
         #[cfg(not(unix))]
         {
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
         }
         std::fs::set_permissions(&path, perms).unwrap();
