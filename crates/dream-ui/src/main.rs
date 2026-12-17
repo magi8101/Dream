@@ -1478,49 +1478,55 @@ mod tests {
         });
         cx.refresh().unwrap();
 
-        // 4. VT100 ANSI bold-green + `\r` progress overwrite + deep scrollback (> viewport height!)
-        //    + dynamic resize + GPU paint snapshot + multi-session `+`
+        // 4. Live split terminals (`Ctrl+Shift+5`) + multi-group `+` + dynamic resize
         app.update(&mut cx, |a, cx| {
             a.terminal.active_mut().resize(12, 100);
-            for i in 0..80 {
-                let line = format!("scrollback line {i}\r\n");
-                a.terminal.active_mut().feed_test_bytes(line.as_bytes());
-            }
-            a.terminal
-                .active_mut()
-                .feed_test_bytes(b"progress 10%\r\x1b[1;32mDONE\x1b[0m\r\n");
-            // Scroll 40 lines up (> 12-row viewport height) — must never panic!
-            a.terminal.active_mut().set_scrollback(40);
-            let _scrolled_snap = a.terminal.active().snapshot_for_paint(a.workbench.theme, true);
-            a.terminal.active_mut().set_scrollback(0);
-            // Split active group side-by-side (2 live panes in group 0) + add group 1
             a.terminal.split_active_group();
             a.terminal.new_session();
             cx.notify();
         });
         cx.refresh().unwrap();
 
-        let (groups_len, group0_panes, green_done_ok) = app.read_with(&cx, |a, _| {
-            let snap = a.terminal.groups[0].panes[0].snapshot_for_paint(a.workbench.theme, true);
-            let has_green_bold = snap.rows.iter().any(|row| {
-                if !row.text.trim_end().starts_with("DONE") {
-                    return false;
-                }
-                let mut offset = 0usize;
-                row.runs.iter().any(|run| {
-                    let slice = row.text.get(offset..offset + run.len).unwrap_or("");
-                    offset += run.len;
-                    slice.contains("DONE") && run.bold && ((run.fg.0 >> 16) & 0xFF) > 0xB0
-                })
-            });
+        let (groups_len, group0_panes, theme) = app.read_with(&cx, |a, _| {
             (
                 a.terminal.groups.len(),
                 a.terminal.groups[0].panes.len(),
-                has_green_bold,
+                a.workbench.theme,
             )
         });
         assert_eq!(groups_len, 2);
         assert_eq!(group0_panes, 2);
+
+        // 4b. Deterministic VT100 ANSI bold-green + `\r` overwrite + deep scrollback (> viewport
+        //     height) on an isolated lazy session (immune to Windows ConPTY async resize repaints)
+        let mut vt_sess = crate::terminal::TerminalSession::new_lazy(
+            999,
+            dir.clone(),
+            std::sync::Arc::new(dream_sdk::async_api::RedrawCoalescer::new(|| {})),
+        );
+        vt_sess.resize(12, 100);
+        for i in 0..80 {
+            let line = format!("scrollback line {i}\r\n");
+            vt_sess.feed_test_bytes(line.as_bytes());
+        }
+        vt_sess.feed_test_bytes(b"progress 10%\r\x1b[1;32mDONE\x1b[0m\r\n");
+        // Scroll 40 lines up (> 12-row viewport height) — must never panic!
+        vt_sess.set_scrollback(40);
+        let _scrolled_snap = vt_sess.snapshot_for_paint(theme, true);
+        vt_sess.set_scrollback(0);
+
+        let snap = vt_sess.snapshot_for_paint(theme, true);
+        let green_done_ok = snap.rows.iter().any(|row| {
+            if !row.text.trim_end().starts_with("DONE") {
+                return false;
+            }
+            let mut offset = 0usize;
+            row.runs.iter().any(|run| {
+                let slice = row.text.get(offset..offset + run.len).unwrap_or("");
+                offset += run.len;
+                slice.contains("DONE") && run.bold && ((run.fg.0 >> 16) & 0xFF) > 0xB0
+            })
+        });
         assert!(
             green_done_ok,
             "expected bold green VT100 GPU paint run after \\r overwrite"
