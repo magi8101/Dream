@@ -53,7 +53,7 @@ pub struct TerminalSession {
     parser: Arc<Mutex<vt100::Parser>>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     dims: Arc<Mutex<(u16, u16)>>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     spawned: bool,
     alive: Arc<AtomicBool>,
@@ -84,7 +84,7 @@ impl TerminalSession {
             ))),
             master: Arc::new(Mutex::new(None)),
             dims: Arc::new(Mutex::new((INITIAL_ROWS, INITIAL_COLS))),
-            writer: None,
+            writer: Arc::new(Mutex::new(None)),
             child: None,
             spawned: false,
             alive: Arc::new(AtomicBool::new(false)),
@@ -185,8 +185,17 @@ impl TerminalSession {
             .take_writer()
             .map_err(|e| format!("pty writer: {e}"))?;
 
+        if let Ok(mut w) = self.writer.lock() {
+            *w = Some(writer);
+        }
+        if let Ok(mut m) = self.master.lock() {
+            *m = Some(pair.master);
+        }
+        self.child = Some(child);
+
         self.alive.store(true, Ordering::SeqCst);
         let parser_bg = Arc::clone(&self.parser);
+        let writer_bg = Arc::clone(&self.writer);
         let alive_bg = Arc::clone(&self.alive);
         let dirty_bg = Arc::clone(&self.dirty);
         let redraw_bg = Arc::clone(&self.redraw);
@@ -195,12 +204,28 @@ impl TerminalSession {
             .name(format!("dream-pty-{}", self.id))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                let mut query_tail = Vec::with_capacity(16);
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if let Ok(mut p) = parser_bg.lock() {
-                                p.process(&buf[..n]);
+                            let chunk = &buf[..n];
+                            let cursor_pos = if let Ok(mut p) = parser_bg.lock() {
+                                p.process(chunk);
+                                p.screen().cursor_position()
+                            } else {
+                                (0, 0)
+                            };
+                            // Answer VT100 DSR/CPR (`\x1b[6n`, `\x1b[5n`) and DA1 (`\x1b[c`, `\x1b[0c`)
+                            // queries immediately — Windows ConPTY (`conhost.exe`) blocks waiting
+                            // for a Cursor Position Report reply before flushing shell output!
+                            let replies = collect_vt_query_replies(chunk, &mut query_tail, cursor_pos);
+                            if !replies.is_empty()
+                                && let Ok(mut guard) = writer_bg.lock()
+                                && let Some(ref mut w) = *guard
+                            {
+                                let _ = w.write_all(&replies);
+                                let _ = w.flush();
                             }
                             dirty_bg.store(true, Ordering::SeqCst);
                             redraw_bg.notify();
@@ -215,11 +240,6 @@ impl TerminalSession {
                 redraw_bg.notify();
             });
 
-        if let Ok(mut m) = self.master.lock() {
-            *m = Some(pair.master);
-        }
-        self.writer = Some(writer);
-        self.child = Some(child);
         Ok(())
     }
 
@@ -253,7 +273,9 @@ impl TerminalSession {
         if self.scrollback_offset > 0 {
             self.set_scrollback(0);
         }
-        if let Some(ref mut w) = self.writer {
+        if let Ok(mut guard) = self.writer.lock()
+            && let Some(ref mut w) = *guard
+        {
             let _ = w.write_all(bytes);
             let _ = w.flush();
         }
@@ -464,7 +486,9 @@ impl TerminalSession {
     }
 
     fn kill_child(&mut self) {
-        self.writer = None;
+        if let Ok(mut w) = self.writer.lock() {
+            *w = None;
+        }
         if let Ok(mut m) = self.master.lock() {
             *m = None;
         }
@@ -1019,5 +1043,83 @@ fn ansi_256_cube_or_gray(n: u8) -> u32 {
             (gray << 16) | (gray << 8) | gray
         }
         _ => 0xE5E5E5,
+    }
+}
+
+/// Scans an incoming PTY byte chunk (concatenated with up to 6 trailing bytes from the
+/// previous read) for standard VT100 terminal capability / cursor-position queries that
+/// Windows ConPTY (`conhost.exe`) and interactive shells block on if left unanswered:
+/// - `ESC [ 6 n` (DSR Cursor Position Report) -> `ESC [ <row+1> ; <col+1> R`
+/// - `ESC [ 5 n` (DSR Operating Status)       -> `ESC [ 0 n`
+/// - `ESC [ c` / `ESC [ 0 c` (DA1)            -> `ESC [ ? 1 ; 2 c`
+fn collect_vt_query_replies(
+    chunk: &[u8],
+    tail: &mut Vec<u8>,
+    cursor_pos: (u16, u16),
+) -> Vec<u8> {
+    let prev_len = tail.len();
+    let mut combined = Vec::with_capacity(prev_len + chunk.len());
+    combined.extend_from_slice(tail);
+    combined.extend_from_slice(chunk);
+
+    let mut replies = Vec::new();
+    let mut i = 0usize;
+    while i < combined.len() {
+        if combined[i] == 0x1B && i + 1 < combined.len() && combined[i + 1] == b'[' {
+            let rest = &combined[i + 2..];
+            if rest.starts_with(b"6n") {
+                if i + 4 > prev_len {
+                    let (r, c_col) = cursor_pos;
+                    replies.extend_from_slice(format!("\x1b[{};{}R", r + 1, c_col + 1).as_bytes());
+                }
+                i += 4;
+                continue;
+            }
+            if rest.starts_with(b"5n") {
+                if i + 4 > prev_len {
+                    replies.extend_from_slice(b"\x1b[0n");
+                }
+                i += 4;
+                continue;
+            }
+            if rest.starts_with(b"0c") {
+                if i + 4 > prev_len {
+                    replies.extend_from_slice(b"\x1b[?1;2c");
+                }
+                i += 4;
+                continue;
+            }
+            if rest.starts_with(b"c") {
+                if i + 3 > prev_len {
+                    replies.extend_from_slice(b"\x1b[?1;2c");
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    tail.clear();
+    let keep = combined.len().min(6);
+    tail.extend_from_slice(&combined[combined.len() - keep..]);
+    replies
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_vt_query_replies;
+
+    #[test]
+    fn test_vt_query_replies_handle_conpty_cpr_and_split_chunks() {
+        let mut tail = Vec::new();
+        // Split `\x1b[6n` across two chunks + `\x1b[5n` + `\x1b[c`
+        let r1 = collect_vt_query_replies(b"hello\x1b[6", &mut tail, (2, 5));
+        assert!(r1.is_empty());
+        let r2 = collect_vt_query_replies(b"n world\x1b[5n\x1b[0c", &mut tail, (2, 5));
+        assert_eq!(r2, b"\x1b[3;6R\x1b[0n\x1b[?1;2c");
+        // Subsequent plain text does not re-trigger prior queries in tail
+        let r3 = collect_vt_query_replies(b"ok", &mut tail, (2, 5));
+        assert!(r3.is_empty());
     }
 }

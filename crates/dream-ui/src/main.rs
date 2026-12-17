@@ -1424,7 +1424,24 @@ mod tests {
 
         // 2. Real persistent PTY shell executes commands and streams output via RedrawCoalescer
         #[cfg(windows)]
-        let cmd_bytes: &[u8] = b"cd subdir && echo DREAM_PTY_OK\r";
+        {
+            // Wait briefly for Windows ConPTY + cmd.exe to finish its initial DSR handshake
+            // and render the banner/prompt before sending the command.
+            let ready_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < ready_deadline {
+                cx.run_until_parked();
+                let has_banner = app.read_with(&cx, |a, _| {
+                    !a.terminal.active().screen_contents().trim().is_empty()
+                });
+                if has_banner {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        #[cfg(windows)]
+        let cmd_bytes: &[u8] = b"cd subdir && echo DREAM_PTY_OK\r\n";
         #[cfg(not(windows))]
         let cmd_bytes: &[u8] = b"cd subdir && export DREAM_VAR=DREAM_PTY_OK && echo $DREAM_VAR\r";
 
@@ -1433,7 +1450,8 @@ mod tests {
             cx.notify();
         });
 
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let timeout_secs = if cfg!(windows) { 15 } else { 6 };
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         loop {
             cx.run_until_parked();
             let got_output = app.read_with(&cx, |a, _| {
