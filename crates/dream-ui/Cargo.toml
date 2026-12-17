@@ -2,16 +2,20 @@
 
 [package]
 name = "dream-ui"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 publish = false
 repository = "https://github.com/magi8101/Dream"
 readme = "README.md"
-description = "Cross-platform GPU desktop IDE workbench for Dream built on GPUI 0.3.0, dream-workbench, and dream-sdk."
-keywords = ["editor", "ide", "gui", "gpui", "dream"]
-categories = ["text-editors", "gui"]
+description = "Unified cross-platform Dream IDE binary: native GPUI desktop workbench + embedded dream-tui terminal editor."
+keywords = ["editor", "ide", "gui", "tui", "gpui", "dream"]
+categories = ["text-editors", "gui", "command-line-utilities"]
+
+[[bin]]
+name = "dream"
+path = "src/main.rs"
 
 [features]
 default = ["wayland"]
@@ -24,7 +28,7 @@ comp-csv = { path = "../comp-csv" }
 comp-data = { path = "../comp-data" }
 comp-markdown = { path = "../comp-markdown" }
 comp-pdf = { path = "../comp-pdf" }
-dream-sdk = { path = "../dream-sdk", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp"] }
+dream-sdk = { path = "../dream-sdk", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp", "tui"] }
 dream-workbench = { path = "../dream-workbench" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"

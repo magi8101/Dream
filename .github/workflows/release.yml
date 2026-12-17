@@ -21,7 +21,7 @@ env:
 
 jobs:
   build:
-    name: Build TUI (${{ matrix.artifact }})
+    name: Build Dream (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -30,89 +30,28 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: x86_64-linux
-            bin: dream-tui
-            raw_ext: ""
-            archive: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: aarch64-macos
-            bin: dream-tui
-            raw_ext: ""
-            archive: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: x86_64-macos
-            bin: dream-tui
-            raw_ext: ""
-            archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: x86_64-windows
-            bin: dream-tui.exe
-            raw_ext: ".exe"
-            archive: zip
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Build dream-tui release binary
-        run: cargo build --release -p dream-tui --target ${{ matrix.target }}
-      - name: Package raw binary & archive (Unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: |
-          mkdir -p dist
-          RAW="dream-tui-${GITHUB_REF_NAME}-${{ matrix.artifact }}${{ matrix.raw_ext }}"
-          ASSET="dream-tui-${GITHUB_REF_NAME}-${{ matrix.artifact }}.tar.gz"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${RAW}"
-          tar -czf "dist/${ASSET}" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
-      - name: Package raw binary & archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $raw = "dream-tui-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}${{ matrix.raw_ext }}"
-          $asset = "dream-tui-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}.zip"
-          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\$raw"
-          Compress-Archive -Path "target\${{ matrix.target }}\release\${{ matrix.bin }}" -DestinationPath "dist\$asset"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-tui-${{ matrix.artifact }}
-          path: dist/*
-
-  build-gui:
-    name: Build Desktop IDE (${{ matrix.artifact }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: x86_64-linux
-            bin: dream-ui
+            bin: dream
             raw_ext: ""
             archive: tar.gz
             extra_args: "--features wayland,x11"
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: aarch64-macos
-            bin: dream-ui
+            bin: dream
             raw_ext: ""
             archive: tar.gz
             extra_args: ""
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact: x86_64-macos
-            bin: dream-ui
+            bin: dream
             raw_ext: ""
             archive: tar.gz
             extra_args: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: x86_64-windows
-            bin: dream-ui.exe
+            bin: dream.exe
             raw_ext: ".exe"
             archive: zip
             extra_args: ""
@@ -132,15 +71,15 @@ jobs:
             libwayland-dev \
             libxcb1-dev \
             pkg-config
-      - name: Build dream-ui release binary
+      - name: Build unified dream release binary (Desktop IDE + embedded TUI)
         run: cargo build --release --manifest-path crates/dream-ui/Cargo.toml ${{ matrix.extra_args }} --target ${{ matrix.target }}
       - name: Package raw binary & archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist
-          RAW="dream-ui-${GITHUB_REF_NAME}-${{ matrix.artifact }}${{ matrix.raw_ext }}"
-          ASSET="dream-ui-${GITHUB_REF_NAME}-${{ matrix.artifact }}.tar.gz"
+          RAW="dream-${GITHUB_REF_NAME}-${{ matrix.artifact }}${{ matrix.raw_ext }}"
+          ASSET="dream-${GITHUB_REF_NAME}-${{ matrix.artifact }}.tar.gz"
           cp "crates/dream-ui/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${RAW}"
           tar -czf "dist/${ASSET}" -C "crates/dream-ui/target/${{ matrix.target }}/release" "${{ matrix.bin }}"
       - name: Package raw binary & archive (Windows)
@@ -148,19 +87,19 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $raw = "dream-ui-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}${{ matrix.raw_ext }}"
-          $asset = "dream-ui-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}.zip"
+          $raw = "dream-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}${{ matrix.raw_ext }}"
+          $asset = "dream-$($env:GITHUB_REF_NAME)-${{ matrix.artifact }}.zip"
           Copy-Item "crates\dream-ui\target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\$raw"
           Compress-Archive -Path "crates\dream-ui\target\${{ matrix.target }}\release\${{ matrix.bin }}" -DestinationPath "dist\$asset"
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-ui-${{ matrix.artifact }}
+          name: dist-dream-${{ matrix.artifact }}
           path: dist/*
 
   release:
     name: Attest & Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, build-gui]
+    needs: [build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

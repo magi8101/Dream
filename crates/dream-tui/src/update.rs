@@ -147,7 +147,7 @@ pub fn spawn_background_update_check(prefs_path: PathBuf) -> Option<mpsc::Receiv
 
 const REPO: &str = "magi8101/Dream";
 const MAX_SUMS_BYTES: &str = "1048576"; // 1 MiB cap for SHA256SUMS.txt
-const MAX_BINARY_BYTES: &str = "67108864"; // 64 MiB cap for downloaded binary
+const MAX_BINARY_BYTES: &str = "134217728"; // 128 MiB cap for downloaded binary (covers unified GUI+TUI `dream`)
 
 /// Parses a strict `v<major>.<minor>.<patch>` release tag into `(major, minor, patch)`.
 pub fn parse_semver_tag(tag: &str) -> Option<(u64, u64, u64)> {
@@ -196,18 +196,31 @@ pub fn parse_tag_from_redirect_url(url: &str) -> Option<String> {
     }
 }
 
-/// Returns the release asset filename matching `(os, arch)` for `tag`.
-pub fn asset_name_for_target(tag: &str, os: &str, arch: &str) -> Option<String> {
-    if !is_valid_release_tag(tag) {
+/// Returns the release asset filename matching `(binary_name, os, arch)` for `tag`.
+///
+/// Only the official `"dream"` (unified Desktop IDE + embedded TUI) and `"dream-tui"`
+/// (standalone minimal TUI) release binaries are accepted.
+pub fn asset_name_for_binary(
+    binary_name: &str,
+    tag: &str,
+    os: &str,
+    arch: &str,
+) -> Option<String> {
+    if !is_valid_release_tag(tag) || !matches!(binary_name, "dream" | "dream-tui") {
         return None;
     }
     match (os, arch) {
-        ("linux", "x86_64") => Some(format!("dream-tui-{tag}-x86_64-linux")),
-        ("macos", "aarch64") => Some(format!("dream-tui-{tag}-aarch64-macos")),
-        ("macos", "x86_64") => Some(format!("dream-tui-{tag}-x86_64-macos")),
-        ("windows", "x86_64") => Some(format!("dream-tui-{tag}-x86_64-windows.exe")),
+        ("linux", "x86_64") => Some(format!("{binary_name}-{tag}-x86_64-linux")),
+        ("macos", "aarch64") => Some(format!("{binary_name}-{tag}-aarch64-macos")),
+        ("macos", "x86_64") => Some(format!("{binary_name}-{tag}-x86_64-macos")),
+        ("windows", "x86_64") => Some(format!("{binary_name}-{tag}-x86_64-windows.exe")),
         _ => None,
     }
+}
+
+/// Returns the standalone `dream-tui` release asset filename matching `(os, arch)` for `tag`.
+pub fn asset_name_for_target(tag: &str, os: &str, arch: &str) -> Option<String> {
+    asset_name_for_binary("dream-tui", tag, os, arch)
 }
 
 /// Parses `SHA256SUMS.txt` (`<64-hex>  <filename>`) and returns the 32-byte digest for `asset`.
@@ -418,27 +431,29 @@ fn curl_download_exclusive(url: &str, parent: &Path) -> Result<PathBuf, String> 
     Ok(tmp_path)
 }
 
-/// Executes `dream-tui --update`: resolves the public GitHub `releases/latest` redirect
+/// Executes `<binary_name> --update`: resolves the public GitHub `releases/latest` redirect
 /// (zero auth tokens), refuses downgrades, verifies `SHA256SUMS.txt`, and atomically
-/// replaces the current executable.
-pub fn run_self_update() -> Result<(), String> {
+/// replaces the current executable with the matching release asset for `binary_name`
+/// (`"dream"` or `"dream-tui"`).
+pub fn run_self_update_for(binary_name: &str) -> Result<(), String> {
     let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     eprintln!("Checking for updates (current: {current_tag})...");
 
     let latest_tag = resolve_latest_release_tag()?;
     if !is_newer_tag(&current_tag, &latest_tag) {
-        println!("dream-tui is already up to date ({current_tag}; latest: {latest_tag}).");
+        println!("{binary_name} is already up to date ({current_tag}; latest: {latest_tag}).");
         return Ok(());
     }
 
-    let asset = asset_name_for_target(&latest_tag, std::env::consts::OS, std::env::consts::ARCH)
-        .ok_or_else(|| {
-            format!(
-                "no prebuilt binary for {}/{}; build from source with `cargo build --release -p dream-tui`",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            )
-        })?;
+    let asset =
+        asset_name_for_binary(binary_name, &latest_tag, std::env::consts::OS, std::env::consts::ARCH)
+            .ok_or_else(|| {
+                format!(
+                    "no prebuilt {binary_name} binary for {}/{}; build from source",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )
+            })?;
 
     let sums_url = format!("https://github.com/{REPO}/releases/download/{latest_tag}/SHA256SUMS.txt");
     let sums_txt = curl_get_small_text(&sums_url, MAX_SUMS_BYTES)?;
@@ -458,10 +473,17 @@ pub fn run_self_update() -> Result<(), String> {
 
     replace_executable_verified(&exe_path, &tmp_path, expected_sha)?;
     println!(
-        "Updated dream-tui {current_tag} -> {latest_tag} ({})",
+        "Updated {binary_name} {current_tag} -> {latest_tag} ({})",
         exe_path.display()
     );
     Ok(())
+}
+
+/// Executes `dream-tui --update`: resolves the public GitHub `releases/latest` redirect
+/// (zero auth tokens), refuses downgrades, verifies `SHA256SUMS.txt`, and atomically
+/// replaces the current executable.
+pub fn run_self_update() -> Result<(), String> {
+    run_self_update_for("dream-tui")
 }
 
 #[cfg(test)]
@@ -500,6 +522,15 @@ mod tests {
             asset_name_for_target("v0.3.1", "windows", "x86_64").as_deref(),
             Some("dream-tui-v0.3.1-x86_64-windows.exe")
         );
+        assert_eq!(
+            asset_name_for_binary("dream", "v0.5.1", "linux", "x86_64").as_deref(),
+            Some("dream-v0.5.1-x86_64-linux")
+        );
+        assert_eq!(
+            asset_name_for_binary("dream", "v0.5.1", "windows", "x86_64").as_deref(),
+            Some("dream-v0.5.1-x86_64-windows.exe")
+        );
+        assert_eq!(asset_name_for_binary("../evil", "v0.5.1", "linux", "x86_64"), None);
 
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("dream-tui");

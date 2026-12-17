@@ -144,6 +144,7 @@ pub enum MenuAction {
     Copy,
     Paste,
     SelectAll,
+    FindInFiles,
     CommandPalette,
     QuickOpen,
     GoToLine,
@@ -323,6 +324,14 @@ pub fn build_menu_entries(app: &DreamApp, menu: TopMenu) -> Vec<MenuEntry> {
             },
             MenuEntry::Separator,
             MenuEntry::Item {
+                label: "Find in Files".into(),
+                shortcut: "Ctrl+Shift+F",
+                enabled: true,
+                checked: None,
+                action: MenuAction::FindInFiles,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
                 label: "Delete Line".into(),
                 shortcut: "Ctrl+Shift+K",
                 enabled: has_tab,
@@ -428,6 +437,16 @@ pub fn build_menu_entries(app: &DreamApp, menu: TopMenu) -> Vec<MenuEntry> {
                 enabled: true,
                 checked: Some(panel_visible),
                 action: MenuAction::WorkbenchCmd("view.togglePanel"),
+            },
+            MenuEntry::Item {
+                label: "Terminal".into(),
+                shortcut: "Ctrl+`",
+                enabled: true,
+                checked: Some(
+                    panel_visible
+                        && app.workbench.layout.panel_tab == dream_workbench::layout::PanelTab::Terminal,
+                ),
+                action: MenuAction::WorkbenchCmd("view.toggleTerminal"),
             },
             MenuEntry::Separator,
             MenuEntry::Item {
@@ -595,6 +614,9 @@ pub fn execute_menu_action(
                 }];
             }
         }
+        MenuAction::FindInFiles => {
+            app.workbench.open_workspace_search();
+        }
         MenuAction::CommandPalette => {
             app.workbench.open_command_palette();
         }
@@ -625,7 +647,7 @@ pub fn execute_menu_action(
         }
         MenuAction::AboutDream => {
             app.show_toast(
-                "Dream IDE v0.5.0 · Pure-Rust GPUI + zero-cc dream-sdk (MIT)".to_owned(),
+                "Dream v0.5.1 · Desktop IDE + Embedded TUI (`dream -nw`) · MIT".to_owned(),
                 false,
             );
         }

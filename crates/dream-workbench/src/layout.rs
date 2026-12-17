@@ -68,6 +68,7 @@ pub enum PanelTab {
     Problems,
     FindResults,
     Output,
+    Terminal,
 }
 
 /// Modal / focus-trapped overlay drawer in `Compact` mode (or Command Palette).
@@ -88,8 +89,10 @@ pub enum FocusTarget {
     Editor,
     Sidebar,
     Panel,
+    TerminalInput,
     FindInput,
     ReplaceInput,
+    WorkspaceSearchInput,
     CommandPalette,
     QuickOpen,
     GoToLine,

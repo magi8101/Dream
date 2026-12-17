@@ -15,8 +15,8 @@ use dream_sdk::buffer::Editability;
 use dream_sdk::kernel::{BufferId, LineText};
 use dream_workbench::theme::{DreamTheme, RgbaColor, ThemeKind};
 use gpui::{
-    AnyElement, Context, FontWeight, ObjectFit, Role, ScrollDelta, ScrollEvent, ScrollHandle,
-    SharedString, div, img, point, prelude::*, px,
+    AnyElement, ClipboardItem, Context, FontWeight, ObjectFit, Role, ScrollDelta, ScrollEvent,
+    ScrollHandle, SharedString, div, img, point, prelude::*, px,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,6 +149,37 @@ pub fn detect_reader_kind(
     }
 }
 
+/// Flips the current PDF page by `delta` (`-1` or `+1`) when the active buffer is showing a PDF
+/// in Preview mode, resetting the page scroll offset to top. Returns `true` if handled.
+pub fn flip_pdf_page(app: &mut DreamApp, delta: isize) -> bool {
+    let Some(tab) = app.workbench.active_tab() else {
+        return false;
+    };
+    let buf_id = tab.buffer_id;
+    if app.active_reader_kind() != Some(ReaderKind::Pdf) {
+        return false;
+    }
+    let Some(st) = app.reader_states.get_mut(&buf_id) else {
+        return false;
+    };
+    if st.mode != TabViewMode::Preview {
+        return false;
+    }
+    let total_pages = st
+        .cached_pdf
+        .as_ref()
+        .and_then(|(_, _, res)| res.as_ref().ok())
+        .map(|doc| doc.pages.len().max(1))
+        .unwrap_or(1);
+    let max_idx = total_pages.saturating_sub(1) as isize;
+    let next = (st.pdf_page_idx as isize + delta).clamp(0, max_idx) as usize;
+    if next != st.pdf_page_idx {
+        st.pdf_page_idx = next;
+        st.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+    }
+    true
+}
+
 /// Renders the active reader pane for `buffer_id` according to `kind`.
 pub fn render_reader_pane(
     app: &mut DreamApp,
@@ -191,11 +222,13 @@ fn render_markdown_reader(
     app: &mut DreamApp,
     buffer_id: BufferId,
     t: DreamTheme,
-    _cx: &mut Context<DreamApp>,
+    cx: &mut Context<DreamApp>,
 ) -> AnyElement {
     let raw = read_text_preview(app, buffer_id, comp_markdown::MAX_MARKDOWN_PREVIEW_BYTES);
     let doc = comp_markdown::parse(&raw);
     let scroll_handle = app.reader_state_mut(buffer_id).scroll_handle.clone();
+    let words = raw.split_whitespace().count();
+    let read_mins = (words / 220).max(1);
 
     let mut content = div()
         .w_full()
@@ -222,8 +255,9 @@ fn render_markdown_reader(
     }
 
     const MAX_RENDERED_BLOCKS: usize = 1_500;
+    let mut code_idx = 0usize;
     for block in doc.blocks.iter().take(MAX_RENDERED_BLOCKS) {
-        content = content.child(render_md_block(block, t));
+        content = content.child(render_md_block(block, t, &mut code_idx, cx));
     }
     if doc.blocks.len() > MAX_RENDERED_BLOCKS {
         content = content.child(
@@ -241,24 +275,76 @@ fn render_markdown_reader(
         );
     }
 
+    let top_handle = scroll_handle.clone();
     div()
-        .id("markdown-reader-pane")
+        .id("markdown-reader-wrapper")
         .role(Role::Document)
         .aria_label("Markdown Preview")
         .flex_1()
         .min_w_0()
         .min_h_0()
         .h_full()
-        .overflow_y_scroll()
-        .track_scroll(&scroll_handle)
-        .p_6()
+        .flex()
+        .flex_col()
         .bg(c(t.editor_background))
         .text_color(c(t.editor_foreground))
-        .child(content)
+        .child(
+            div()
+                .h(px(28.0))
+                .flex_none()
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(c(t.quick_input_background))
+                .border_b_1()
+                .border_color(c(t.border))
+                .text_size(px(11.5))
+                .text_color(c(t.description_foreground))
+                .child(format!(
+                    "Markdown Preview · {words} words · ~{read_mins} min read"
+                ))
+                .child(
+                    div()
+                        .id("md-jump-top")
+                        .role(Role::Button)
+                        .aria_label("Scroll to Top")
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .hover(|s| {
+                            s.bg(c(t.list_hover_background))
+                                .text_color(c(t.editor_foreground))
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            top_handle.set_offset(point(px(0.0), px(0.0)));
+                            cx.notify();
+                        }))
+                        .child("↑ Top"),
+                ),
+        )
+        .child(
+            div()
+                .id("markdown-reader-pane")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
+                .p_6()
+                .child(content),
+        )
         .into_any_element()
 }
 
-fn render_md_block(block: &Block, t: DreamTheme) -> AnyElement {
+fn render_md_block(
+    block: &Block,
+    t: DreamTheme,
+    code_idx: &mut usize,
+    cx: &mut Context<DreamApp>,
+) -> AnyElement {
     let link_color = match t.kind {
         ThemeKind::DarkModern => RgbaColor::rgb(0x4DA6FF),
         ThemeKind::LightModern => RgbaColor::rgb(0x005FB8),
@@ -295,7 +381,15 @@ fn render_md_block(block: &Block, t: DreamTheme) -> AnyElement {
             .child(render_md_inlines(spans, t, link_color, code_bg))
             .into_any_element(),
         Block::CodeBlock { language, code } => {
-            let mut card = div()
+            let cid = *code_idx;
+            *code_idx += 1;
+            let code_to_copy = code.clone();
+            let lang_label = if language.is_empty() {
+                "code".to_owned()
+            } else {
+                language.clone()
+            };
+            let card = div()
                 .w_full()
                 .rounded(px(6.0))
                 .bg(c(code_bg))
@@ -303,20 +397,42 @@ fn render_md_block(block: &Block, t: DreamTheme) -> AnyElement {
                 .border_color(c(t.border))
                 .overflow_hidden()
                 .flex()
-                .flex_col();
-            if !language.is_empty() {
-                card = card.child(
+                .flex_col()
+                .child(
                     div()
                         .px_3()
                         .py(px(4.0))
                         .border_b_1()
                         .border_color(c(t.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.description_foreground))
-                        .child(language.clone()),
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(lang_label))
+                        .child(
+                            div()
+                                .id(("md-copy-code", cid))
+                                .role(Role::Button)
+                                .aria_label("Copy Code Block")
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .hover(|s| {
+                                    s.bg(c(t.list_hover_background))
+                                        .text_color(c(t.editor_foreground))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        code_to_copy.clone(),
+                                    ));
+                                    this.show_toast("Copied code block".to_owned(), false);
+                                    cx.notify();
+                                }))
+                                .child("Copy"),
+                        ),
                 );
-            }
             let mut pre = div()
                 .p_3()
                 .font_family("monospace")
@@ -344,7 +460,7 @@ fn render_md_block(block: &Block, t: DreamTheme) -> AnyElement {
                 .flex_col()
                 .gap_2();
             for b in inner {
-                q = q.child(render_md_block(b, t));
+                q = q.child(render_md_block(b, t, code_idx, cx));
             }
             q.into_any_element()
         }
@@ -684,7 +800,55 @@ fn render_csv_reader(
                     "{delim_label} · {} columns · {rows_badge}",
                     vp.headers.len()
                 ))
-                .child(format!("Row {}", scroll_row + 1)),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(format!("Row {}", scroll_row + 1))
+                        .child(
+                            div()
+                                .id("csv-jump-top")
+                                .role(Role::Button)
+                                .aria_label("Scroll to First Row")
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .hover(|s| {
+                                    s.bg(c(t.list_hover_background))
+                                        .text_color(c(t.editor_foreground))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let st = this.reader_state_mut(buffer_id);
+                                    st.scroll_row = 0;
+                                    st.scroll_accum_rows = 0.0;
+                                    cx.notify();
+                                }))
+                                .child("↑ Top"),
+                        )
+                        .child(
+                            div()
+                                .id("csv-jump-down")
+                                .role(Role::Button)
+                                .aria_label("Jump Down 100 Rows")
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .hover(|s| {
+                                    s.bg(c(t.list_hover_background))
+                                        .text_color(c(t.editor_foreground))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let max = total_lines.saturating_sub(2);
+                                    let st = this.reader_state_mut(buffer_id);
+                                    st.scroll_row = st.scroll_row.saturating_add(100).min(max);
+                                    cx.notify();
+                                }))
+                                .child("+100"),
+                        ),
+                ),
         )
         .child(header_row)
         .child(body)

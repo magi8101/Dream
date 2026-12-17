@@ -146,9 +146,11 @@ pub mod lsp {
     };
 }
 
-/// Embeddable headless TUI editor state, folder explorer, and `ratatui` renderer.
+/// Embeddable TUI editor state, folder explorer, `ratatui` renderer, and terminal CLI runner.
 ///
-/// Excludes CLI argument parsing and the standalone `--update` binary logic.
+/// Use [`TuiApp`], [`FolderExplorer`], and [`render`] for custom headless/embedded TUI
+/// integration, or [`run_cli`] / [`run_cli_with_config`] to launch the full interactive
+/// terminal editor directly (as used by the unified `dream -nw` / `dream --tui` binary).
 ///
 /// # Example
 ///
@@ -163,12 +165,13 @@ pub mod lsp {
 /// ```
 #[cfg(all(feature = "tui", not(target_arch = "wasm32")))]
 pub mod tui {
+    pub use dream_tui::cli::{CliRunConfig, default_recovery_dir, run_cli, run_cli_with_config};
     pub use dream_tui::ui::{render, sanitize_for_terminal};
     pub use dream_tui::{FocusPane, FolderExplorer, PromptState, TreeRow, TuiApp, ViewMode};
 }
 
 /// Semantic version of the `dream-sdk` API `(major, minor, patch)`.
-pub const SDK_API_VERSION: (u32, u32, u32) = (0, 5, 0);
+pub const SDK_API_VERSION: (u32, u32, u32) = (0, 5, 1);
 
 /// Everyday imports for building editors, GUIs, and developer tools with `dream-sdk`.
 pub mod prelude {

@@ -20,8 +20,10 @@ use crate::menubar::{
     render_menubar_dropdown,
 };
 use crate::readers::{
-    ReaderKind, ReaderViewState, TabViewMode, detect_reader_kind, render_reader_pane,
+    ReaderKind, ReaderViewState, TabViewMode, detect_reader_kind, flip_pdf_page,
+    render_reader_pane,
 };
+use crate::terminal::{SubmitOutcome, TerminalManager};
 use crate::theme_bridge::c;
 use dream_sdk::async_api::RedrawCoalescer;
 use dream_sdk::buffer::Editability;
@@ -34,8 +36,8 @@ use gpui::{
     App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, EntityInputHandler,
     ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, Role, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Task, UTF16Selection, Window, actions, div, point,
-    prelude::*, px,
+    ScrollEvent, ScrollHandle, ShapedLine, SharedString, Task, UTF16Selection, Window, actions,
+    div, point, prelude::*, px,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -63,6 +65,7 @@ actions!(
         Paste,
         SelectAll,
         Find,
+        FindInFiles,
         Replace,
         SelectNextOccurrence,
         SelectLine,
@@ -72,6 +75,7 @@ actions!(
         MoveLineDown,
         ToggleSidebar,
         TogglePanel,
+        ToggleTerminal,
         TogglePreview,
         ToggleSplitPreview,
         CommandPalette,
@@ -110,6 +114,21 @@ actions!(
         PageDown,
     ]
 );
+
+/// Target for right-click context menus on Tabs and Explorer rows.
+#[derive(Debug, Clone)]
+enum ContextMenuTarget {
+    Tab(usize),
+    Explorer { path: PathBuf, is_dir: bool },
+}
+
+/// Active floating right-click context menu anchored at cursor `(x, y)`.
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    target: ContextMenuTarget,
+}
 
 /// Active interactive drag target (resize sashes or editor scrollbar thumb).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +179,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-a", SelectAll, None),
         KeyBinding::new("ctrl-f", Find, None),
         KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("ctrl-shift-f", FindInFiles, None),
+        KeyBinding::new("cmd-shift-f", FindInFiles, None),
         KeyBinding::new("ctrl-h", Replace, None),
         KeyBinding::new("cmd-alt-f", Replace, None),
         KeyBinding::new("ctrl-d", SelectNextOccurrence, None),
@@ -175,6 +196,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-j", TogglePanel, None),
         KeyBinding::new("cmd-j", TogglePanel, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("cmd-`", ToggleTerminal, None),
         KeyBinding::new("ctrl-shift-v", TogglePreview, None),
         KeyBinding::new("cmd-shift-v", TogglePreview, None),
         KeyBinding::new("ctrl-alt-v", ToggleSplitPreview, None),
@@ -297,12 +320,16 @@ pub struct DreamApp {
     pub last_gutter_width_px: f32,
     pub last_first_visible_byte: usize,
     scrollbar_grab_offset_px: f32,
+    hovering_scrollbar: bool,
     pub is_selecting: bool,
     drag_target: Option<DragTarget>,
     toast: Option<(String, bool)>,
+    context_menu: Option<ContextMenuState>,
     pub reader_states: HashMap<BufferId, ReaderViewState>,
     pub split_ratio: f32,
     pub menubar: MenubarState,
+    pub terminal: TerminalManager,
+    terminal_scroll: ScrollHandle,
     editor_scroll_accum: f32,
     explorer_scroll_accum: f32,
     pub wake_count: usize,
@@ -317,6 +344,7 @@ impl DreamApp {
         let coalescer = RedrawCoalescer::new(move || {
             let _ = tx.try_send(());
         });
+        let terminal = TerminalManager::new(workspace_root.clone(), Arc::new(coalescer.clone()));
         let workbench = Workbench::new(workspace_root, Some(coalescer.clone()));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -335,8 +363,15 @@ impl DreamApp {
                     .update(cx, |app, cx| {
                         app.redraw_coalescer.begin_frame();
                         app.wake_count = app.wake_count.saturating_add(1);
-                        if app.workbench.drain_completions() {
+                        let wb_changed = app.workbench.drain_completions();
+                        let term_changed = app.terminal.drain_events();
+                        if term_changed {
+                            app.scroll_terminal_to_bottom();
+                        }
+                        if wb_changed {
                             app.process_effects(cx);
+                        }
+                        if wb_changed || term_changed {
                             cx.notify();
                         }
                     })
@@ -358,17 +393,25 @@ impl DreamApp {
             last_gutter_width_px: 52.0,
             last_first_visible_byte: 0,
             scrollbar_grab_offset_px: 14.0,
+            hovering_scrollbar: false,
             is_selecting: false,
             drag_target: None,
             toast: None,
+            context_menu: None,
             reader_states: HashMap::new(),
             split_ratio: 0.5,
             menubar: MenubarState::default(),
+            terminal,
+            terminal_scroll: ScrollHandle::new(),
             editor_scroll_accum: 0.0,
             explorer_scroll_accum: 0.0,
             wake_count: 0,
             _wake_task: wake_task,
         }
+    }
+
+    pub fn scroll_terminal_to_bottom(&self) {
+        self.terminal_scroll.set_offset(point(px(0.0), px(-1_000_000.0)));
     }
 
     pub fn reader_state(&self, id: BufferId) -> Option<&ReaderViewState> {
@@ -455,6 +498,10 @@ impl DreamApp {
 
     pub fn is_dragging_scrollbar(&self) -> bool {
         self.drag_target == Some(DragTarget::EditorScrollbar)
+    }
+
+    pub fn is_hovering_scrollbar(&self) -> bool {
+        self.hovering_scrollbar
     }
 
     fn sync_caret_scroll(&mut self) {
@@ -554,6 +601,7 @@ impl DreamApp {
                 && let Some(dir) = paths.pop()
             {
                 let _ = this.update(cx, |app, cx| {
+                    app.terminal.set_default_cwd(dir.clone());
                     app.workbench.set_workspace_root(dir);
                     cx.notify();
                 });
@@ -819,6 +867,13 @@ impl DreamApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now_hovering_sb = self
+            .last_editor_bounds
+            .is_some_and(|b| event.position.x >= b.right() - px(SCROLLBAR_WIDTH_PX));
+        if now_hovering_sb != self.hovering_scrollbar {
+            self.hovering_scrollbar = now_hovering_sb;
+            cx.notify();
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             self.is_selecting = false;
             return;
@@ -1012,6 +1067,19 @@ impl DreamApp {
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            if self.terminal.active_mut().interrupt() {
+                self.scroll_terminal_to_bottom();
+            } else {
+                let out = self.terminal.active().recent_plain_output();
+                if !out.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(out));
+                    self.show_toast("Copied terminal output".to_owned(), false);
+                }
+            }
+            cx.notify();
+            return;
+        }
         self.workbench.copy_selection();
         self.process_effects(cx);
     }
@@ -1051,6 +1119,14 @@ impl DreamApp {
                     .replace_text
                     .push_str(&text.replace('\n', " "));
             }
+            FocusTarget::WorkspaceSearchInput => {
+                self.workbench
+                    .workspace_search_query
+                    .push_str(&text.replace('\n', " "));
+            }
+            FocusTarget::TerminalInput => {
+                self.terminal.active_mut().insert_str(&text);
+            }
             FocusTarget::CommandPalette => {
                 self.workbench
                     .palette_query
@@ -1075,6 +1151,11 @@ impl DreamApp {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().move_home();
+            cx.notify();
+            return;
+        }
         if let Some(info) = self.workbench.active_buffer_info()
             && let Some(tab) = self.workbench.active_tab_mut()
         {
@@ -1089,6 +1170,11 @@ impl DreamApp {
 
     fn on_find(&mut self, _: &Find, _: &mut Window, cx: &mut Context<Self>) {
         self.workbench.open_find(false);
+        cx.notify();
+    }
+
+    fn on_find_in_files(&mut self, _: &FindInFiles, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.open_workspace_search();
         cx.notify();
     }
 
@@ -1111,6 +1197,11 @@ impl DreamApp {
     }
 
     fn on_select_line(&mut self, _: &SelectLine, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().clear();
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             self.workbench.expand_select_line();
             cx.notify();
@@ -1159,6 +1250,15 @@ impl DreamApp {
         cx.notify();
     }
 
+    fn on_toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.toggle_terminal();
+        self.terminal
+            .set_default_cwd(self.workbench.workspace_root.clone());
+        window.focus(&self.focus_handle, cx);
+        self.scroll_terminal_to_bottom();
+        cx.notify();
+    }
+
     fn on_command_palette(&mut self, _: &CommandPalette, _: &mut Window, cx: &mut Context<Self>) {
         self.workbench.open_command_palette();
         cx.notify();
@@ -1196,6 +1296,10 @@ impl DreamApp {
     }
 
     fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.menubar.is_open() {
             self.menubar.close();
             cx.notify();
@@ -1210,6 +1314,11 @@ impl DreamApp {
         }
         if self.workbench.find.visible {
             self.workbench.find.visible = false;
+            self.workbench.layout.focus = FocusTarget::Editor;
+            cx.notify();
+            return;
+        }
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
             self.workbench.layout.focus = FocusTarget::Editor;
             cx.notify();
             return;
@@ -1240,6 +1349,12 @@ impl DreamApp {
             FocusTarget::ReplaceInput => {
                 self.workbench.find.replace_text.pop();
             }
+            FocusTarget::WorkspaceSearchInput => {
+                self.workbench.workspace_search_query.pop();
+            }
+            FocusTarget::TerminalInput => {
+                self.terminal.active_mut().backspace();
+            }
             FocusTarget::CommandPalette => {
                 if self.workbench.palette_query.is_empty() {
                     self.workbench.open_quick_open();
@@ -1268,6 +1383,11 @@ impl DreamApp {
     }
 
     fn on_word_backspace(&mut self, _: &WordBackspace, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().delete_word_back();
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             self.workbench.delete_word(true);
             self.sync_caret_scroll();
@@ -1276,6 +1396,11 @@ impl DreamApp {
     }
 
     fn on_delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().delete_forward();
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             self.workbench.delete_forward();
             self.sync_caret_scroll();
@@ -1341,6 +1466,23 @@ impl DreamApp {
             FocusTarget::ReplaceInput => {
                 self.workbench.replace_current_match();
             }
+            FocusTarget::WorkspaceSearchInput => {
+                self.workbench.run_workspace_search();
+            }
+            FocusTarget::TerminalInput => {
+                let outcome = self.terminal.active_mut().submit();
+                if outcome == SubmitOutcome::ExitSession {
+                    let active = self.terminal.active;
+                    let closed_last = self.terminal.close_session(active);
+                    if closed_last {
+                        self.workbench.layout.panel_visible = false;
+                        self.workbench.layout.dismiss_overlay();
+                        self.workbench.layout.focus = FocusTarget::Editor;
+                    }
+                } else {
+                    self.scroll_terminal_to_bottom();
+                }
+            }
             _ => {
                 self.workbench.insert_text("\n", false);
                 self.sync_caret_scroll();
@@ -1357,6 +1499,11 @@ impl DreamApp {
             }
             FocusTarget::ReplaceInput => {
                 self.workbench.layout.focus = FocusTarget::FindInput;
+                cx.notify();
+            }
+            FocusTarget::TerminalInput => {
+                self.terminal.active_mut().tab_complete();
+                self.scroll_terminal_to_bottom();
                 cx.notify();
             }
             FocusTarget::Editor => {
@@ -1378,6 +1525,15 @@ impl DreamApp {
             cx.notify();
             return;
         }
+        if flip_pdf_page(self, -1) {
+            cx.notify();
+            return;
+        }
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().move_left();
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             self.workbench.move_horizontal(false, false);
             self.sync_caret_scroll();
@@ -1388,6 +1544,15 @@ impl DreamApp {
     fn on_right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.menubar.open_menu {
             self.menubar.open(menu.next());
+            cx.notify();
+            return;
+        }
+        if flip_pdf_page(self, 1) {
+            cx.notify();
+            return;
+        }
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().move_right();
             cx.notify();
             return;
         }
@@ -1467,6 +1632,10 @@ impl DreamApp {
                     self.workbench.quick_open_selected.saturating_sub(1);
                 cx.notify();
             }
+            FocusTarget::TerminalInput => {
+                self.terminal.active_mut().history_prev();
+                cx.notify();
+            }
             FocusTarget::Editor => {
                 self.workbench.move_vertical(-1, false);
                 self.sync_caret_scroll();
@@ -1502,6 +1671,10 @@ impl DreamApp {
                     (self.workbench.quick_open_selected + 1).min(max);
                 cx.notify();
             }
+            FocusTarget::TerminalInput => {
+                self.terminal.active_mut().history_next();
+                cx.notify();
+            }
             FocusTarget::Editor => {
                 self.workbench.move_vertical(1, false);
                 self.sync_caret_scroll();
@@ -1528,6 +1701,11 @@ impl DreamApp {
     }
 
     fn on_home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().move_home();
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             self.workbench.move_to_line_boundary(false, false);
             self.sync_caret_scroll();
@@ -1536,6 +1714,11 @@ impl DreamApp {
     }
 
     fn on_end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().move_end();
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             self.workbench.move_to_line_boundary(true, false);
             self.sync_caret_scroll();
@@ -1578,6 +1761,10 @@ impl DreamApp {
     }
 
     fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if flip_pdf_page(self, -1) {
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             let step = self.last_visible_rows.max(10);
             self.workbench.move_vertical(-(step as isize), false);
@@ -1589,6 +1776,10 @@ impl DreamApp {
     }
 
     fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        if flip_pdf_page(self, 1) {
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             let step = self.last_visible_rows.max(10);
             self.workbench.move_vertical(step as isize, false);
@@ -1677,6 +1868,12 @@ impl EntityInputHandler for DreamApp {
             }
             FocusTarget::ReplaceInput => {
                 self.workbench.find.replace_text.push_str(new_text);
+            }
+            FocusTarget::WorkspaceSearchInput => {
+                self.workbench.workspace_search_query.push_str(new_text);
+            }
+            FocusTarget::TerminalInput => {
+                self.terminal.active_mut().insert_str(new_text);
             }
             FocusTarget::CommandPalette => {
                 self.workbench.palette_query.push_str(new_text);
@@ -2081,22 +2278,76 @@ impl DreamApp {
         let t = self.workbench.theme;
 
         if self.workbench.layout.active_activity == ActivityView::Search {
-            let q = if self.workbench.find.query.is_empty() {
-                "Find in active file...".to_owned()
+            let ws_q = if self.workbench.workspace_search_query.is_empty() {
+                "Search across workspace (Enter)...".to_owned()
             } else {
-                self.workbench.find.query.clone()
+                self.workbench.workspace_search_query.clone()
             };
-            let repl = if self.workbench.find.replace_text.is_empty() {
-                "Replace with...".to_owned()
-            } else {
-                self.workbench.find.replace_text.clone()
-            };
-            let st = self
+            let ws_status = self
                 .workbench
-                .find
-                .status
+                .workspace_search_status
                 .clone()
-                .unwrap_or_else(|| "Async search works up to 1 GiB+ files".to_owned());
+                .unwrap_or_else(|| "Ctrl+Shift+F searches workspace · Ctrl+F searches active file".to_owned());
+
+            let mut results_list = div()
+                .id("workspace-search-results")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px_2()
+                .pb_3();
+
+            for (idx, m) in self
+                .workbench
+                .workspace_search_results
+                .iter()
+                .take(150)
+                .enumerate()
+            {
+                let path = m.path.clone();
+                let line_1based = m.line_1based;
+                let file_lbl = format!("{}:{}", m.rel_path, m.line_1based);
+                let snippet = m.preview.clone();
+                results_list = results_list.child(
+                    div()
+                        .id(("ws-search-hit", idx))
+                        .role(Role::MenuItem)
+                        .aria_label(SharedString::from(file_lbl.clone()))
+                        .px_2()
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.workbench.open_file_at_line(path.clone(), line_1based);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.focus_border))
+                                .child(file_lbl),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family("monospace")
+                                .text_size(px(11.0))
+                                .text_color(c(t.side_bar_foreground))
+                                .child(snippet),
+                        ),
+                );
+            }
 
             return div()
                 .id("primary-sidebar")
@@ -2111,16 +2362,36 @@ impl DreamApp {
                 .child(
                     div()
                         .h(px(metrics::SIDEBAR_HEADER_HEIGHT))
+                        .flex_none()
                         .px_3()
                         .flex()
                         .items_center()
+                        .justify_between()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.side_bar_title_foreground))
-                        .child("SEARCH"),
+                        .child("SEARCH IN FILES")
+                        .child(
+                            div()
+                                .id("sidebar-active-find-btn")
+                                .role(Role::Button)
+                                .aria_label("Find in Active File (Ctrl+F)")
+                                .px_1()
+                                .rounded(px(3.0))
+                                .text_size(px(10.5))
+                                .hover(|s| s.bg(c(t.list_hover_background)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.workbench.open_find(false);
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child("Ctrl+F"),
+                        ),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .px_3()
                         .py_2()
                         .flex()
@@ -2128,104 +2399,75 @@ impl DreamApp {
                         .gap_2()
                         .child(
                             div()
-                                .id("sidebar-search-input")
-                                .px_2()
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .bg(c(t.input_background))
-                                .border_1()
-                                .border_color(c(
-                                    if self.workbench.layout.focus == FocusTarget::FindInput {
-                                        t.focus_border
-                                    } else {
-                                        t.input_border
-                                    },
-                                ))
-                                .text_size(px(12.0))
-                                .text_color(c(t.quick_input_foreground))
-                                .cursor_text()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.workbench.find.visible = true;
-                                    this.workbench.layout.focus = FocusTarget::FindInput;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }))
-                                .child(q),
-                        )
-                        .child(
-                            div()
-                                .id("sidebar-replace-input")
-                                .px_2()
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .bg(c(t.input_background))
-                                .border_1()
-                                .border_color(c(
-                                    if self.workbench.layout.focus == FocusTarget::ReplaceInput {
-                                        t.focus_border
-                                    } else {
-                                        t.input_border
-                                    },
-                                ))
-                                .text_size(px(12.0))
-                                .text_color(c(t.quick_input_foreground))
-                                .cursor_text()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.workbench.find.visible = true;
-                                    this.workbench.find.replace_visible = true;
-                                    this.workbench.layout.focus = FocusTarget::ReplaceInput;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }))
-                                .child(repl),
-                        )
-                        .child(
-                            div()
                                 .flex()
-                                .gap_2()
+                                .items_center()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .id("sidebar-replace-one")
+                                        .id("sidebar-workspace-search-input")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .px_2()
-                                        .py(px(3.0))
+                                        .py(px(5.0))
                                         .rounded(px(4.0))
                                         .bg(c(t.input_background))
-                                        .hover(|s| s.bg(c(t.list_hover_background)))
-                                        .text_size(px(11.0))
-                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(c(
+                                            if self.workbench.layout.focus
+                                                == FocusTarget::WorkspaceSearchInput
+                                            {
+                                                t.focus_border
+                                            } else {
+                                                t.input_border
+                                            },
+                                        ))
+                                        .text_size(px(12.0))
+                                        .text_color(c(
+                                            if self.workbench.workspace_search_query.is_empty() {
+                                                t.input_placeholder_foreground
+                                            } else {
+                                                t.quick_input_foreground
+                                            },
+                                        ))
+                                        .cursor_text()
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.workbench.replace_current_match();
+                                            this.workbench.layout.focus =
+                                                FocusTarget::WorkspaceSearchInput;
                                             window.focus(&this.focus_handle, cx);
                                             cx.notify();
                                         }))
-                                        .child("Replace"),
+                                        .child(ws_q),
                                 )
                                 .child(
                                     div()
-                                        .id("sidebar-replace-all")
+                                        .id("sidebar-workspace-search-go")
+                                        .role(Role::Button)
+                                        .aria_label("Run Workspace Search")
                                         .px_2()
-                                        .py(px(3.0))
+                                        .py(px(5.0))
                                         .rounded(px(4.0))
                                         .bg(c(t.button_background))
                                         .text_color(c(t.button_foreground))
                                         .hover(|s| s.bg(c(t.button_hover_background)))
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.workbench.replace_all_matches();
+                                            this.workbench.run_workspace_search();
                                             window.focus(&this.focus_handle, cx);
                                             cx.notify();
                                         }))
-                                        .child("Replace All"),
+                                        .child("Go"),
                                 ),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(c(t.description_foreground))
-                                .child(st),
+                                .child(ws_status),
                         ),
-                );
+                )
+                .child(results_list);
         }
 
         let active_path = self.workbench.active_buffer_info().and_then(|i| i.path);
@@ -2319,6 +2561,7 @@ impl DreamApp {
                         .child(badge)
                 };
 
+                let path_ctx = path.clone();
                 list = list.child(
                     div()
                         .id(("explorer-row", start + i))
@@ -2352,6 +2595,22 @@ impl DreamApp {
                             }
                         })
                         .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.menubar.close();
+                                this.context_menu = Some(ContextMenuState {
+                                    x: f32::from(ev.position.x),
+                                    y: f32::from(ev.position.y),
+                                    target: ContextMenuTarget::Explorer {
+                                        path: path_ctx.clone(),
+                                        is_dir,
+                                    },
+                                });
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if is_dir {
                                 this.workbench.toggle_explorer_dir(path.clone());
@@ -2567,6 +2826,29 @@ impl DreamApp {
                         s.bg(c(t.tab_hover_background))
                     }
                 })
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.workbench.request_close_tab(idx);
+                        this.prune_reader_states();
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.menubar.close();
+                        this.context_menu = Some(ContextMenuState {
+                            x: f32::from(ev.position.x),
+                            y: f32::from(ev.position.y),
+                            target: ContextMenuTarget::Tab(idx),
+                        });
+                        cx.notify();
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.workbench.active_tab = idx;
                     this.workbench.layout.focus = FocusTarget::Editor;
@@ -3263,6 +3545,7 @@ impl DreamApp {
     fn render_bottom_panel(&self, height_px: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.workbench.theme;
         let active_tab = self.workbench.layout.panel_tab;
+        let any_running = self.terminal.any_running();
         let tab_btn = |id: &'static str, title: &'static str, tab: PanelTab, cx: &mut Context<Self>| {
             let is_active = active_tab == tab;
             let mut el = div()
@@ -3281,6 +3564,12 @@ impl DreamApp {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.workbench.layout.panel_tab = tab;
+                    if tab == PanelTab::Terminal {
+                        this.workbench.layout.focus = FocusTarget::TerminalInput;
+                        this.scroll_terminal_to_bottom();
+                    } else if this.workbench.layout.focus == FocusTarget::TerminalInput {
+                        this.workbench.layout.focus = FocusTarget::Panel;
+                    }
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }));
@@ -3292,26 +3581,305 @@ impl DreamApp {
             el.child(title)
         };
 
-        let body_text = match active_tab {
-            PanelTab::Problems => {
-                "No LSP problems reported (marketplace syntax grammars & extensions arrive in v0.6.0 via .vsix)"
-                    .to_owned()
+        let terminal_label = if any_running { "TERMINAL ●" } else { "TERMINAL" };
+
+        let mut header_right = div().flex().items_center().gap_1();
+        if active_tab == PanelTab::Terminal {
+            // Session switcher pills
+            for (idx, sess) in self.terminal.sessions.iter().enumerate() {
+                let selected = idx == self.terminal.active;
+                let pill_label = if sess.is_running() {
+                    format!("{}: {} ●", idx + 1, sess.title)
+                } else {
+                    format!("{}: {}", idx + 1, sess.title)
+                };
+                header_right = header_right.child(
+                    div()
+                        .id(("term-sess", sess.id as usize))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .bg(c(if selected {
+                            t.list_active_selection_background
+                        } else {
+                            t.input_background
+                        }))
+                        .text_color(c(if selected {
+                            t.list_active_selection_foreground
+                        } else {
+                            t.description_foreground
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.terminal.active = idx;
+                            this.workbench.layout.focus = FocusTarget::TerminalInput;
+                            window.focus(&this.focus_handle, cx);
+                            this.scroll_terminal_to_bottom();
+                            cx.notify();
+                        }))
+                        .child(pill_label),
+                );
             }
-            PanelTab::FindResults => self
-                .workbench
-                .find
-                .status
-                .clone()
-                .unwrap_or_else(|| "Press Ctrl+F / Ctrl+H to search or replace asynchronously".to_owned()),
-            PanelTab::Output => format!(
-                "Status: {} | Shape cache: {} entries ({} KiB / {} MiB) | Hits: {} Misses: {}",
-                self.workbench.status_message,
-                self.shape_cache.len(),
-                self.shape_cache.used_bytes() / 1024,
-                self.shape_cache.max_bytes() / (1024 * 1024),
-                self.shape_cache.hits(),
-                self.shape_cache.misses(),
-            ),
+            if self.terminal.active().is_running() {
+                header_right = header_right.child(
+                    div()
+                        .id("term-stop-btn")
+                        .role(Role::Button)
+                        .aria_label("Stop Running Command")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .bg(c(RgbaColor(0x5A1D1DFF)))
+                        .text_color(c(RgbaColor(0xFFFFFFFF)))
+                        .hover(|s| s.bg(c(RgbaColor(0x7A2424FF))))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal.active_mut().interrupt();
+                            this.scroll_terminal_to_bottom();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("^C Stop"),
+                );
+            }
+            header_right = header_right
+                .child(
+                    div()
+                        .id("term-new-btn")
+                        .role(Role::Button)
+                        .aria_label("New Terminal")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .text_size(px(11.0))
+                        .cursor_pointer()
+                        .text_color(c(t.description_foreground))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal.new_session();
+                            this.workbench.layout.focus = FocusTarget::TerminalInput;
+                            window.focus(&this.focus_handle, cx);
+                            this.scroll_terminal_to_bottom();
+                            cx.notify();
+                        }))
+                        .child("+"),
+                )
+                .child(
+                    div()
+                        .id("term-clear-btn")
+                        .role(Role::Button)
+                        .aria_label("Clear Terminal")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(c(t.description_foreground))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal.active_mut().clear();
+                            this.workbench.layout.focus = FocusTarget::TerminalInput;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("Clear"),
+                );
+            if self.terminal.sessions.len() > 1 {
+                let active_idx = self.terminal.active;
+                header_right = header_right.child(
+                    div()
+                        .id("term-kill-session-btn")
+                        .role(Role::Button)
+                        .aria_label("Kill Terminal Session")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(c(t.description_foreground))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.terminal.close_session(active_idx);
+                            this.workbench.layout.focus = FocusTarget::TerminalInput;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("Kill"),
+                );
+            }
+        }
+        header_right = header_right.child(
+            div()
+                .id("panel-close-btn")
+                .role(Role::Button)
+                .aria_label("Close Panel")
+                .px_1()
+                .rounded(px(4.0))
+                .hover(|s| s.bg(c(t.list_hover_background)))
+                .cursor_pointer()
+                .text_color(c(t.description_foreground))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workbench.layout.panel_visible = false;
+                    this.workbench.layout.dismiss_overlay();
+                    if this.workbench.layout.focus == FocusTarget::TerminalInput {
+                        this.workbench.layout.focus = FocusTarget::Editor;
+                    }
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child("×"),
+        );
+
+        let body_el = if active_tab == PanelTab::Terminal {
+            let sess = self.terminal.active();
+            let term_focused = self.workbench.layout.focus == FocusTarget::TerminalInput;
+            let mono_font = if cfg!(target_os = "macos") {
+                "Menlo"
+            } else if cfg!(windows) {
+                "Consolas"
+            } else {
+                "monospace"
+            };
+
+            let mut scroll_col = div()
+                .id("terminal-scroll-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.terminal_scroll)
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .font_family(mono_font)
+                .text_size(px(12.0))
+                .bg(c(t.editor_background))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.workbench.layout.focus = FocusTarget::TerminalInput;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                );
+
+            for (line_idx, line) in sess.visible_lines().enumerate() {
+                let mut row = div()
+                    .id(("term-line", line_idx))
+                    .w_full()
+                    .min_h(px(16.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline();
+                if line.spans.is_empty() {
+                    row = row.child(" ");
+                } else {
+                    for span in &line.spans {
+                        let color = match span.style.fg {
+                            Some(rgb) => {
+                                let alpha = if span.style.dim { 0xB8 } else { 0xFF };
+                                c(RgbaColor((rgb << 8) | alpha))
+                            }
+                            None => c(if span.style.dim {
+                                t.description_foreground
+                            } else {
+                                t.editor_foreground
+                            }),
+                        };
+                        let mut span_el = div().text_color(color).child(span.text.clone());
+                        if span.style.bold {
+                            span_el = span_el.font_weight(FontWeight::BOLD);
+                        }
+                        row = row.child(span_el);
+                    }
+                }
+                scroll_col = scroll_col.child(row);
+            }
+
+            // Live interactive prompt line at bottom
+            let cur = sess.cursor.min(sess.input.len());
+            let before_cursor = sess.input[..cur].to_owned();
+            let after_cursor = sess.input[cur..].to_owned();
+            let prompt_prefix = if let Some(cmd) = sess.running_command() {
+                format!("[running: {cmd}] stdin › ")
+            } else {
+                format!("{} ❯ ", sess.display_cwd())
+            };
+            let prompt_color = if sess.is_running() {
+                c(RgbaColor(0xE3B341FF))
+            } else {
+                c(RgbaColor(0x4EC9B0FF))
+            };
+
+            let mut prompt_row = div()
+                .id("terminal-prompt-row")
+                .w_full()
+                .min_h(px(20.0))
+                .pt(px(2.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(prompt_color)
+                        .child(prompt_prefix),
+                )
+                .child(div().text_color(c(t.editor_foreground)).child(before_cursor));
+
+            if term_focused {
+                prompt_row = prompt_row.child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(14.0))
+                        .bg(c(t.focus_border))
+                        .rounded(px(1.0)),
+                );
+            }
+            if !after_cursor.is_empty() {
+                prompt_row = prompt_row
+                    .child(div().text_color(c(t.editor_foreground)).child(after_cursor));
+            }
+            if !term_focused && sess.input.is_empty() {
+                prompt_row = prompt_row.child(
+                    div()
+                        .text_color(c(t.description_foreground))
+                        .child("Click or press Ctrl+` to type commands…"),
+                );
+            }
+
+            scroll_col.child(prompt_row).into_any_element()
+        } else {
+            let body_text = match active_tab {
+                PanelTab::Problems => {
+                    "No LSP problems reported (marketplace syntax grammars & extensions arrive in v0.6.0 via .vsix)"
+                        .to_owned()
+                }
+                PanelTab::FindResults => self.workbench.find.status.clone().unwrap_or_else(|| {
+                    "Press Ctrl+F / Ctrl+H to search or replace asynchronously".to_owned()
+                }),
+                PanelTab::Output => format!(
+                    "Status: {} | Shape cache: {} entries ({} KiB / {} MiB) | Hits: {} Misses: {}",
+                    self.workbench.status_message,
+                    self.shape_cache.len(),
+                    self.shape_cache.used_bytes() / 1024,
+                    self.shape_cache.max_bytes() / (1024 * 1024),
+                    self.shape_cache.hits(),
+                    self.shape_cache.misses(),
+                ),
+                PanelTab::Terminal => String::new(),
+            };
+            div()
+                .p_3()
+                .text_size(px(12.0))
+                .text_color(c(t.description_foreground))
+                .child(body_text)
+                .into_any_element()
         };
 
         div()
@@ -3341,34 +3909,17 @@ impl DreamApp {
                             .gap_3()
                             .child(tab_btn("panel-problems", "PROBLEMS", PanelTab::Problems, cx))
                             .child(tab_btn("panel-find", "SEARCH", PanelTab::FindResults, cx))
-                            .child(tab_btn("panel-output", "OUTPUT", PanelTab::Output, cx)),
+                            .child(tab_btn("panel-output", "OUTPUT", PanelTab::Output, cx))
+                            .child(tab_btn(
+                                "panel-terminal",
+                                terminal_label,
+                                PanelTab::Terminal,
+                                cx,
+                            )),
                     )
-                    .child(
-                        div()
-                            .id("panel-close-btn")
-                            .role(Role::Button)
-                            .aria_label("Close Panel")
-                            .px_1()
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(c(t.list_hover_background)))
-                            .cursor_pointer()
-                            .text_color(c(t.description_foreground))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.workbench.layout.panel_visible = false;
-                                this.workbench.layout.dismiss_overlay();
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    ),
+                    .child(header_right),
             )
-            .child(
-                div()
-                    .p_3()
-                    .text_size(px(12.0))
-                    .text_color(c(t.description_foreground))
-                    .child(body_text),
-            )
+            .child(body_el)
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3377,10 +3928,18 @@ impl DreamApp {
         let left_items: Vec<_> = items.iter().filter(|i| !i.align_right).collect();
         let right_items: Vec<_> = items.iter().filter(|i| i.align_right).collect();
 
-        let mut left = div().flex().items_center().gap_2();
+        let mut left = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_2();
         for item in left_items {
             left = left.child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .px(px(6.0))
                     .h_full()
                     .flex()
@@ -3394,18 +3953,23 @@ impl DreamApp {
         {
             left = left.child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .px(px(6.0))
                     .text_color(c(t.description_foreground))
                     .child(self.workbench.status_message.clone()),
             );
         }
 
-        let mut right = div().flex().items_center().gap_1();
+        let mut right = div().flex_none().flex().items_center().gap_1();
         for (idx, item) in right_items.into_iter().enumerate() {
             let item_id = item.id;
             right = right.child(
                 div()
                     .id(("status-item", idx))
+                    .flex_none()
+                    .whitespace_nowrap()
                     .px(px(6.0))
                     .h_full()
                     .flex()
@@ -3447,6 +4011,268 @@ impl DreamApp {
             .text_size(px(metrics::STATUSBAR_FONT_SIZE))
             .child(left)
             .child(right)
+    }
+
+    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let t = self.workbench.theme;
+        let menu_w = 210.0_f32;
+        let est_h = 200.0_f32;
+        let left = menu
+            .x
+            .min((self.workbench.layout.window_width - menu_w - 8.0).max(8.0));
+        let top = menu
+            .y
+            .min((self.workbench.layout.window_height - est_h - 8.0).max(8.0));
+
+        let mut panel = div()
+            .id("context-menu-panel")
+            .role(Role::Menu)
+            .aria_label("Context Menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .py_1()
+            .rounded(px(6.0))
+            .bg(c(t.quick_input_background))
+            .border_1()
+            .border_color(c(t.border))
+            .shadow(floating_shadow())
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        let sep = || div().h(px(1.0)).my(px(4.0)).mx_2().bg(c(t.border));
+
+        match &menu.target {
+            ContextMenuTarget::Tab(tab_idx) => {
+                let idx = *tab_idx;
+                let path_opt = self
+                    .workbench
+                    .tabs
+                    .get(idx)
+                    .and_then(|tab| self.workbench.kernel.buffer_info(tab.buffer_id).ok())
+                    .and_then(|i| i.path);
+                let full_path = path_opt.as_ref().map(|p| p.display().to_string());
+                let rel_path = path_opt.as_ref().map(|p| {
+                    p.strip_prefix(&self.workbench.workspace_root)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                });
+
+                let row_style = |id: &'static str, label: &'static str, shortcut: &'static str| {
+                    div()
+                        .id(id)
+                        .role(Role::MenuItem)
+                        .aria_label(label)
+                        .h(px(26.0))
+                        .mx_1()
+                        .px_3()
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.5))
+                        .text_color(c(t.quick_input_foreground))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(c(t.list_active_selection_background))
+                                .text_color(c(t.list_active_selection_foreground))
+                        })
+                        .child(label)
+                        .when(!shortcut.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c(t.description_foreground))
+                                    .child(shortcut),
+                            )
+                        })
+                };
+
+                panel = panel
+                    .child(row_style("ctx-tab-close", "Close", "Ctrl+W").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.workbench.request_close_tab(idx);
+                            this.prune_reader_states();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(row_style("ctx-tab-close-others", "Close Others", "").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.workbench.close_other_tabs(idx);
+                            this.prune_reader_states();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(row_style("ctx-tab-close-all", "Close All", "").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.workbench.close_all_tabs();
+                            this.prune_reader_states();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(sep());
+
+                if let Some(fp) = full_path {
+                    panel = panel.child(row_style("ctx-tab-copy-path", "Copy Path", "").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(fp.clone()));
+                            this.show_toast("Copied file path".to_owned(), false);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                if let Some(rp) = rel_path {
+                    panel = panel.child(
+                        row_style("ctx-tab-copy-rel", "Copy Relative Path", "").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.context_menu = None;
+                                cx.write_to_clipboard(ClipboardItem::new_string(rp.clone()));
+                                this.show_toast("Copied relative path".to_owned(), false);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                panel = panel.child(sep()).child(
+                    row_style("ctx-tab-preview", "Toggle Reader Preview", "Ctrl+Shift+V").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            if idx < this.workbench.tabs.len() {
+                                this.workbench.active_tab = idx;
+                                this.toggle_active_preview_mode();
+                            }
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            ContextMenuTarget::Explorer { path, is_dir } => {
+                let p_open = path.clone();
+                let is_dir_val = *is_dir;
+                let fp = path.display().to_string();
+                let rp = path
+                    .strip_prefix(&self.workbench.workspace_root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string();
+
+                let row_style = |id: &'static str, label: &'static str| {
+                    div()
+                        .id(id)
+                        .role(Role::MenuItem)
+                        .aria_label(label)
+                        .h(px(26.0))
+                        .mx_1()
+                        .px_3()
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .text_color(c(t.quick_input_foreground))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(c(t.list_active_selection_background))
+                                .text_color(c(t.list_active_selection_foreground))
+                        })
+                        .child(label)
+                };
+
+                panel = panel
+                    .child(
+                        row_style(
+                            "ctx-exp-open",
+                            if is_dir_val {
+                                "Expand / Collapse Folder"
+                            } else {
+                                "Open File"
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            if is_dir_val {
+                                this.workbench.toggle_explorer_dir(p_open.clone());
+                            } else {
+                                this.workbench.open_file_async(p_open.clone());
+                                this.workbench.layout.focus = FocusTarget::Editor;
+                            }
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        })),
+                    )
+                    .child(sep())
+                    .child(row_style("ctx-exp-copy-path", "Copy Path").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.context_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(fp.clone()));
+                            this.show_toast("Copied path".to_owned(), false);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        row_style("ctx-exp-copy-rel", "Copy Relative Path").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.context_menu = None;
+                                cx.write_to_clipboard(ClipboardItem::new_string(rp.clone()));
+                                this.show_toast("Copied relative path".to_owned(), false);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(sep())
+                    .child(
+                        row_style("ctx-exp-refresh", "Refresh Explorer").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.context_menu = None;
+                                let root = this.workbench.workspace_root.clone();
+                                this.workbench.request_dir_scan(root);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            },
+                        )),
+                    );
+            }
+        }
+
+        Some(
+            div()
+                .id("context-menu-scrim")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -4174,6 +5000,7 @@ impl Render for DreamApp {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_find_in_files))
             .on_action(cx.listener(Self::on_replace))
             .on_action(cx.listener(Self::on_select_next_occurrence))
             .on_action(cx.listener(Self::on_select_line))
@@ -4183,6 +5010,7 @@ impl Render for DreamApp {
             .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_panel))
+            .on_action(cx.listener(Self::on_toggle_terminal))
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_toggle_split_preview))
             .on_action(cx.listener(Self::on_command_palette))
@@ -4234,6 +5062,9 @@ impl Render for DreamApp {
         }
         if let Some(menu_dropdown) = render_menubar_dropdown(self, cx) {
             root = root.child(menu_dropdown);
+        }
+        if let Some(ctx_menu) = self.render_context_menu(cx) {
+            root = root.child(ctx_menu);
         }
         if let Some(overlay) = self.render_overlay(cx) {
             root = root.child(overlay);

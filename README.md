@@ -8,7 +8,7 @@
 
 **Dream** is an embeddable, pure-Rust (`#![forbid(unsafe_code)]`) editor core and microkernel that reimagines QEmacs's raw-byte editing model for modern cross-platform applications.
 
-> **Stability:** `v0.5.0` — Native GPU desktop IDE (`dream-ui` on GPUI `0.3.0`, with pure-Rust Markdown/CSV/PDF/JSON/TOML/Hex/Image readers), terminal editor (`dream-tui` with `--update`), and core SDK crates (`dream-platform`, `dream-buffer`, `dream-kernel`, `comp-lsp`, `dream-sdk`) are tested across Linux, macOS, and Windows. Prebuilt `dream-ui` and `dream-tui` binaries are on [GitHub Releases](https://github.com/magi8101/Dream/releases). See [CHANGELOG.md](CHANGELOG.md).
+> **Stability:** `v0.5.1` — **One unified `dream` binary** shipping **both** the native GPUI Desktop IDE (pure-Rust Markdown/CSV/PDF/JSON/TOML/Hex/Image readers, integrated multi-session ANSI terminal via `Ctrl+\``, live Find/bracket highlights, `Ctrl+Shift+F` Workspace Search, and right-click context menus) **and** the full embedded `dream-tui` terminal editor (`dream -nw` / `dream --tui`, with automatic headless/SSH TUI fallback on Linux/Unix) — no separate TUI vs UI downloads. Prebuilt `dream` binaries for Linux, macOS, and Windows are on [GitHub Releases](https://github.com/magi8101/Dream/releases). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Why In-Process?
 
@@ -23,9 +23,9 @@ Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06
 | `dream-kernel` | Embeddable in-process microkernel (`core` / `workspace` / `extensibility` Cargo features), generational `u64` handles, multi-workspace trust epochs, atomic cross-file edits + verbatim decoration rollback, hardlink `(dev, ino)` alias detection, `ctime` save-hash & parent-dir symlink-swap TOCTOU guards, `KernelInbox`, edit-tracking decorations, `ServiceRegistry`, JSON golden contract, `wasm32` support | **Done** |
 | `dream-tui` | Pure-Rust cross-OS terminal editor (`ratatui` + `crossterm`, 0 OSV advisories) built strictly on `dream-kernel`'s public API: bounded input coalescing, Folder Explorer (`@` symlink markers), Text/Hex views, `F5` `>64 MiB` edit opt-in, `--lsp` / `--lsp-arg` live LSP integration (`didOpen`/`didChange`/`didSave`, `E:<n> W:<n>`, dead-server detach), QEmacs-style bindings, `Ctrl+F` Find, `Ctrl+G` far-jump Goto, workspace-confined Save-As, escape sanitization, clean signal & PTY-EOF shutdown, crash-recovery prompts | **Done** |
 | `comp-lsp` | Pure-Rust, `#![forbid(unsafe_code)]`, zero-`cc` background LSP component (`DreamComponent`): `TrustToken`-gated spawning + proactive 50 ms idle revocation watchdog, `Content-Length` JSON-RPC framing, bounded streaming `publishDiagnostics` parser (`~16 ms / 28 MB` on 100k floods), O(N) `LineOffsetIndex` UTF-16 surrogate-pair mapping, stale-version filtering, and off-thread diagnostics + `semanticTokens/full` delivery into `KernelInbox` | **Done** |
-| `dream-sdk` | Unified pure-Rust facade crate (`#![forbid(unsafe_code)]`, sync fast-path + runtime-agnostic async GUI bridge, default TUI & LSP re-exports, runnable Rustdoc examples) | **Done (`v0.5.0`)** |
-| `dream-workbench` & `comp-{markdown,csv,pdf,data}` | Pure-Rust, zero-`cc`, `#![forbid(unsafe_code)]` GUI-agnostic IDE workbench + library-backed Markdown (`pulldown-cmark`), streaming CSV (`csv`), PDF (`lopdf`), and JSON/TOML/Hex readers | **Done (`v0.5.0`)** |
-| `dream-ui` (GPUI) | Cross-OS native GPU desktop IDE (`GPUI 0.3.0`, Linux Wayland+X11 / macOS / Windows) with VS Code Modern UI, live split readers, and large-file editing | **Done (`v0.5.0`)** |
+| `dream-sdk` | Unified pure-Rust facade crate (`#![forbid(unsafe_code)]`, sync fast-path + runtime-agnostic async GUI bridge, default TUI & CLI runner + LSP re-exports, runnable Rustdoc examples) | **Done (`v0.5.1`)** |
+| `dream-workbench` & `comp-{markdown,csv,pdf,data}` | Pure-Rust, zero-`cc`, `#![forbid(unsafe_code)]` GUI-agnostic IDE workbench + library-backed Markdown (`pulldown-cmark`), streaming CSV (`csv`), PDF (`lopdf`), and JSON/TOML/Hex readers | **Done (`v0.5.1`)** |
+| `dream-ui` (`dream` unified binary) | Cross-OS unified binary (`GPUI 0.3.0` + embedded `dream-tui`, Linux Wayland+X11 / macOS / Windows) with VS Code Modern UI, live split readers, `-nw`/`--tui` terminal mode, and headless SSH auto-fallback | **Done (`v0.5.1`)** |
 | `comp-boa` & `comp-vscode` | Sealed Boa JS sandbox + declarative `.vsix` / TextMate syntax highlighting / sandboxed `vscode.*` compat | Planned (`v0.6.0+`) |
 
 ## Core Design Principles
@@ -81,10 +81,15 @@ Measured on Linux x86_64 with `pyperf` (`--processes 3 --values 5 --warmups 1 --
 
 ## Building & Testing
 
-Requires Rust `1.88+` (Edition 2024).
+Requires Rust `1.88+` for core crates / TUI, and Rust `1.100+` for the unified GPUI+TUI `dream` binary (Edition 2024).
 
 ```bash
-# Run the minimal TUI editor on any file or folder
+# Build & run the unified `dream` binary (Desktop IDE + embedded TUI)
+cargo run --release --manifest-path crates/dream-ui/Cargo.toml -- path/to/workspace
+# Or launch the embedded terminal editor from the same binary:
+cargo run --release --manifest-path crates/dream-ui/Cargo.toml -- -nw path/to/file
+
+# Run the standalone minimal TUI editor (~1.8 MB) on any file or folder
 cargo run --release -p dream-tui -- path/to/file
 
 # Run all unit, property, crash-recovery, LSP, and headless TUI tests

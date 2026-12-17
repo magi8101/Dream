@@ -69,6 +69,57 @@ pub fn scrollbar_geometry(
     }
 }
 
+/// Finds a matching `()`, `[]`, or `{}` bracket pair around `caret` inside a bounded
+/// byte slice `window_bytes` starting at document offset `window_start`.
+fn find_matching_bracket(
+    window_bytes: &[u8],
+    window_start: usize,
+    caret: usize,
+) -> Option<(usize, usize)> {
+    let rel = caret.checked_sub(window_start)?;
+    let probe = |idx: usize| -> Option<(usize, u8, u8, bool)> {
+        let b = *window_bytes.get(idx)?;
+        match b {
+            b'(' => Some((idx, b'(', b')', true)),
+            b'[' => Some((idx, b'[', b']', true)),
+            b'{' => Some((idx, b'{', b'}', true)),
+            b')' => Some((idx, b')', b'(', false)),
+            b']' => Some((idx, b']', b'[', false)),
+            b'}' => Some((idx, b'}', b'{', false)),
+            _ => None,
+        }
+    };
+    let (start_idx, open_b, close_b, forward) = probe(rel)
+        .or_else(|| rel.checked_sub(1).and_then(probe))?;
+
+    let mut depth = 0usize;
+    if forward {
+        for (i, &b) in window_bytes.iter().enumerate().skip(start_idx) {
+            if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((window_start + start_idx, window_start + i));
+                }
+            }
+        }
+    } else {
+        for i in (0..=start_idx).rev() {
+            let b = window_bytes[i];
+            if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((window_start + i, window_start + start_idx));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Cached per-row paint geometry retained on [`DreamApp`] for exact mouse hit-testing.
 #[derive(Clone)]
 pub struct PaintedLineLayout {
@@ -181,6 +232,10 @@ impl Element for EditorCanvasElement {
         let line_count_exact;
         let is_focused;
         let is_dragging_scrollbar;
+        let is_hovering_scrollbar;
+        let find_query: String;
+        let find_active_offset: Option<usize>;
+        let bracket_pair: Option<(usize, usize)>;
 
         {
             let app = self.app.read(cx);
@@ -190,6 +245,14 @@ impl Element for EditorCanvasElement {
             is_focused = app.focus_handle.is_focused(window)
                 && app.workbench.layout.focus == dream_workbench::layout::FocusTarget::Editor;
             is_dragging_scrollbar = app.is_dragging_scrollbar();
+            is_hovering_scrollbar = app.is_hovering_scrollbar();
+            if app.workbench.find.visible && !app.workbench.find.query.is_empty() {
+                find_query = app.workbench.find.query.clone();
+                find_active_offset = app.workbench.find.last_match_offset;
+            } else {
+                find_query = String::new();
+                find_active_offset = None;
+            }
 
             if let Some(tab) = app.workbench.active_tab() {
                 scroll_x_px = tab.view.scroll_x_px;
@@ -239,6 +302,18 @@ impl Element for EditorCanvasElement {
                     .byte_to_pos(tab.buffer_id, primary.focus, PositionEncoding::Utf8Bytes)
                     .map(|p| p.line as usize)
                     .unwrap_or(0);
+                // Bounded ±8 KiB bracket-match scan around primary caret (O(1) even on 1 GiB files)
+                let win_start = primary.focus.saturating_sub(8 * 1024);
+                let win_end = primary.focus.saturating_add(8 * 1024).min(total_byte_len);
+                bracket_pair = if win_end > win_start {
+                    app.workbench
+                        .kernel
+                        .read_bytes(tab.buffer_id, None, win_start..win_end)
+                        .ok()
+                        .and_then(|bytes| find_matching_bracket(&bytes, win_start, primary.focus))
+                } else {
+                    None
+                };
             } else {
                 scroll_line = 0;
                 scroll_x_px = 0.0;
@@ -250,6 +325,7 @@ impl Element for EditorCanvasElement {
                 total_line_count = 1;
                 total_byte_len = 0;
                 line_count_exact = true;
+                bracket_pair = None;
             }
         }
 
@@ -351,7 +427,15 @@ impl Element for EditorCanvasElement {
                 let content_end = line_start + clean_text.len();
 
                 // Active line highlight (clipped before the 14 px right-edge scrollbar track)
+                // plus subtle 2 px VS Code left-gutter focus accent bar.
                 if doc_line_idx == active_line_idx {
+                    bg_quads.push(fill(
+                        Bounds::new(
+                            point(bounds.left(), row_y),
+                            size(px(2.0), line_height),
+                        ),
+                        c(theme.focus_border),
+                    ));
                     let highlight_w = (bounds.size.width
                         - gutter_width
                         - px(SCROLLBAR_WIDTH_PX + 1.0))
@@ -509,6 +593,67 @@ impl Element for EditorCanvasElement {
                     }
                 };
 
+                // Live Find-match highlighting on visible lines (O(viewport), zero full-buffer alloc)
+                if !find_query.is_empty() && sliced.len() >= find_query.len() {
+                    let match_bg = match theme.kind {
+                        dream_workbench::theme::ThemeKind::DarkModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0xEA5C0055)
+                        }
+                        dream_workbench::theme::ThemeKind::LightModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0xEA5C0033)
+                        }
+                    };
+                    let active_match_bg = match theme.kind {
+                        dream_workbench::theme::ThemeKind::DarkModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0xF8A54B88)
+                        }
+                        dream_workbench::theme::ThemeKind::LightModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0xE8820066)
+                        }
+                    };
+                    let mut scan_from = 0usize;
+                    while let Some(rel) = sliced[scan_from..].find(&find_query) {
+                        let abs_in_slice = scan_from + rel;
+                        let doc_off = line_start + slice_offset + abs_in_slice;
+                        let doc_end = doc_off + find_query.len();
+                        let x0 = text_origin_x + shaped_line.x_for_index(doc_to_visual(doc_off));
+                        let x1 = text_origin_x + shaped_line.x_for_index(doc_to_visual(doc_end));
+                        if x1 > x0 {
+                            let is_cur = find_active_offset == Some(doc_off);
+                            bg_quads.push(fill(
+                                Bounds::new(point(x0, row_y), size(x1 - x0, line_height)),
+                                c(if is_cur { active_match_bg } else { match_bg }),
+                            ));
+                        }
+                        scan_from = abs_in_slice + find_query.len().max(1);
+                    }
+                }
+
+                // Matching bracket pair highlight (`()`, `[]`, `{}`)
+                if let Some((b_open, b_close)) = bracket_pair {
+                    let bracket_bg = match theme.kind {
+                        dream_workbench::theme::ThemeKind::DarkModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0x0078D455)
+                        }
+                        dream_workbench::theme::ThemeKind::LightModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0x005FB833)
+                        }
+                    };
+                    for b_off in [b_open, b_close] {
+                        if b_off >= line_start + slice_offset && b_off < content_end {
+                            let x0 = text_origin_x + shaped_line.x_for_index(doc_to_visual(b_off));
+                            let x1 = text_origin_x
+                                + shaped_line.x_for_index(doc_to_visual(b_off + 1));
+                            if x1 > x0 {
+                                bg_quads.push(fill(
+                                    Bounds::new(point(x0, row_y), size(x1 - x0, line_height)),
+                                    c(bracket_bg),
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 // Selection highlight quads
                 for sel in &selections {
                     if !sel.is_empty() && sel.end() > line_start && sel.start() <= line_end_raw {
@@ -594,17 +739,23 @@ impl Element for EditorCanvasElement {
                 ),
                 c(theme.border),
             ));
-            let thumb_color = match (theme.kind, is_dragging_scrollbar) {
-                (dream_workbench::theme::ThemeKind::DarkModern, true) => {
-                    dream_workbench::theme::RgbaColor::rgba(0xBFBFBF88)
+            let thumb_color = match (theme.kind, is_dragging_scrollbar, is_hovering_scrollbar) {
+                (dream_workbench::theme::ThemeKind::DarkModern, true, _) => {
+                    dream_workbench::theme::RgbaColor::rgba(0xBFBFBF99)
                 }
-                (dream_workbench::theme::ThemeKind::DarkModern, false) => {
+                (dream_workbench::theme::ThemeKind::DarkModern, false, true) => {
+                    dream_workbench::theme::RgbaColor::rgba(0x9E9E9E80)
+                }
+                (dream_workbench::theme::ThemeKind::DarkModern, false, false) => {
                     dream_workbench::theme::RgbaColor::rgba(0x79797966)
                 }
-                (dream_workbench::theme::ThemeKind::LightModern, true) => {
-                    dream_workbench::theme::RgbaColor::rgba(0x44444488)
+                (dream_workbench::theme::ThemeKind::LightModern, true, _) => {
+                    dream_workbench::theme::RgbaColor::rgba(0x44444499)
                 }
-                (dream_workbench::theme::ThemeKind::LightModern, false) => {
+                (dream_workbench::theme::ThemeKind::LightModern, false, true) => {
+                    dream_workbench::theme::RgbaColor::rgba(0x55555577)
+                }
+                (dream_workbench::theme::ThemeKind::LightModern, false, false) => {
                     dream_workbench::theme::RgbaColor::rgba(0x64646455)
                 }
             };

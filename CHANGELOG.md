@@ -2,6 +2,28 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.1] - 2026-12-17
+
+### Added — Unified `dream` Binary (Desktop IDE + Embedded TUI) & UI/UX Refinements
+- **Single Unified `dream` Binary (`crates/dream-ui`, `dream-sdk` `tui` feature):**
+  - `crates/dream-ui` now builds the unified **`dream`** executable embedding **both** the native GPUI Desktop IDE and the full `dream-tui` terminal editor with zero duplicated event-loop code.
+  - **Seamless mode switching:**
+    - `dream [DIR] [FILES...]` launches the native GPUI Desktop IDE.
+    - `dream -nw` / `dream --tui` / `dream --no-window-system` (or any TUI-specific flag: `--hex`, `--no-explorer`, `--lsp`, `--lsp-arg`, `--update`, `--no-update-check`) launches the embedded terminal editor directly.
+    - **Headless / SSH auto-fallback:** On Linux/Unix without `WAYLAND_DISPLAY` or `DISPLAY`, running `dream` automatically falls back to the embedded terminal editor instead of failing on a missing compositor (override with `--gui`).
+    - Self-updater (`dream --update`) updates the unified `dream` binary directly from GitHub Releases with SHA-256 verification.
+  - Extracted `dream_tui::cli::{CliRunConfig, run_cli, run_cli_with_config}` and re-exported it under `dream_sdk::tui` for embedders.
+- **Desktop IDE Integrated Terminal & UI/UX Refinements (`dream-workbench`, `dream-ui`):**
+  - **Integrated Pure-Rust Terminal (`Ctrl+\`` / `View > Terminal` / `TERMINAL` panel tab):** Multi-session shell tabs (`+` new session, `^C` stop, `Clear`, `Kill`) with live background `stdout`/`stderr` streaming waking GPUI via `RedrawCoalescer` (zero polling), live interactive `stdin` forwarding, ANSI SGR color rendering (16/256/truecolor, bold, dim, `\r` progress overwrites), persistent `cd`/`pwd`/`clear`/`exit`, `Up`/`Down` command history, `Tab` path completion, and bounded 4,000-line OOM-safe scrollback.
+  - **Live Find & Bracket Highlights:** In-canvas `O(viewport)` amber highlights for all visible Find matches (with brighter active match highlight), bounded `±8 KiB` matching `()` / `[]` / `{}` bracket highlights around the caret, `2 px` left-gutter active-line accent bar, and scrollbar thumb hover feedback.
+  - **Workspace Search in Files (`Ctrl+Shift+F` / `Edit > Find in Files`):** Fast bounded pure-Rust workspace search (skips `.git`, `target`, `node_modules`, binaries, and `>2 MiB` files; capped at 250 hits) in the Search sidebar with scrollable clickable `file:line` results that open the target file and jump straight to the matching line.
+  - **Tab & Explorer Context Menus + Middle-Click Close:** Middle-clicking any editor tab closes it cleanly; right-clicking editor tabs opens a floating context menu (`Close`, `Close Others`, `Close All`, `Copy Path`, `Reveal in Explorer`), and right-clicking Explorer rows opens a context menu (`Open`, `Open to Side`, `Copy Path`, `Reveal in OS`, `Refresh`).
+  - **Reader Ergonomics:** Markdown preview gains a `28 px` document bar (`words`, `~min read`, `↑ Top`) and a `Copy` button on every fenced code block; CSV viewer adds `↑ Top` / `+100` quick-jump controls; PDF reader supports keyboard page flipping (`Left`/`Right`/`PageUp`/`PageDown`).
+- **Single-binary release distribution:** GitHub Releases now build and ship **one unified, Sigstore-attested `dream` binary** per platform (Linux Wayland+X11, macOS arm64/x64, Windows x64) containing both the Desktop IDE and the embedded TUI — no separate `dream-tui` vs `dream-ui` builds. Crates.io publishing remains manual-only (`workflow_dispatch`).
+
+### Fixed
+- **Desktop CLI flag handling (`dream-ui`):** Fixed `v0.5.0` CLI argument parsing that silently swallowed `-h`/`--help`, `-V`/`--version`, and unknown flags into opening a GUI window; `dream --help` and `dream --version` now print and exit `0` immediately before GPUI starts, unknown flags exit `2` cleanly, `--` ends option parsing for dash-prefixed filenames, and macOS Finder `-psn_*` launch flags are ignored.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added — Native Cross-Platform GPUI Desktop IDE (`dream-ui`) & Pure-Rust Readers

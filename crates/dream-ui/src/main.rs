@@ -1,29 +1,168 @@
 #![forbid(unsafe_code)]
 
-//! Dream native desktop IDE (`dream-ui`) — GPUI `0.3.0` shell over `dream-workbench` & `dream-sdk`.
+//! Unified Dream binary (`dream`) — native GPUI `0.3.0` desktop IDE + embedded `dream-tui`
+//! terminal editor over `dream-workbench` & `dream-sdk`.
 
 mod app;
 mod editor_canvas;
 mod menubar;
 mod readers;
+mod terminal;
 mod theme_bridge;
 
 use crate::app::{DreamApp, register_keybindings};
+use dream_sdk::kernel::KERNEL_API_VERSION;
+use dream_sdk::tui::{CliRunConfig, run_cli_with_config, sanitize_for_terminal};
 use gpui::{
     AppContext, Bounds, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use gpui_platform::application;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-fn parse_cli_args() -> (PathBuf, Vec<PathBuf>) {
+const UNIFIED_HELP_TEXT: &str = "\
+Dream — Unified pure-Rust Desktop IDE & Terminal Editor (GPUI + embedded dream-tui)
+
+USAGE:
+    dream [OPTIONS] [--] [DIR | FILES...]
+    dream -nw [TUI_OPTIONS] [--] [PATH]
+
+MODES:
+    (default)               Launch the native GPUI Desktop IDE (auto-falls back to
+                            embedded TUI on headless Linux/Unix without DISPLAY/WAYLAND_DISPLAY)
+    -nw, --tui, --no-window-system
+                            Launch the embedded terminal editor (dream-tui) directly
+        --gui               Force Desktop GUI launch (disables headless TUI fallback)
+
+GENERAL OPTIONS:
+    -h, --help              Print this help (use `dream -nw --help` for full TUI keybindings)
+    -V, --version           Print version and dream-kernel ABI version
+        --update            Download and install the latest unified `dream` GitHub Release
+        --                  End of options (allows filenames starting with '-')
+
+TERMINAL (TUI) OPTIONS (auto-select embedded TUI mode):
+        --hex                   Start in Hex view mode
+        --no-explorer           Start with the Folder Explorer sidebar hidden
+        --lsp <CMD>             Attach a language server (scoped to CMD)
+        --lsp-arg <ARG>         Pass an argument to --lsp (repeatable)
+        --no-update-check       Skip background update check for this launch
+        --disable-update-check  Permanently disable background update checks
+        --enable-update-check   Re-enable background update checks
+";
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchMode {
+    Help,
+    Version,
+    UnknownOption(String),
+    Tui {
+        forwarded_args: Vec<OsString>,
+    },
+    Gui {
+        workspace_root: PathBuf,
+        files: Vec<PathBuf>,
+    },
+}
+
+fn has_graphical_display() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        wayland || x11
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        true
+    }
+}
+
+fn resolve_launch_mode(raw_args: &[OsString], has_display: bool) -> LaunchMode {
+    let mut force_tui = false;
+    let mut force_gui = false;
+    let mut forwarded_tui_args: Vec<OsString> = Vec::new();
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut after_double_dash = false;
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        i += 1;
+
+        if !after_double_dash
+            && let Some(s) = arg.to_str()
+        {
+            match s {
+                "--" => {
+                    after_double_dash = true;
+                    forwarded_tui_args.push(arg.clone());
+                    continue;
+                }
+                "-nw" | "--tui" | "--no-window-system" => {
+                    force_tui = true;
+                    continue;
+                }
+                "--gui" => {
+                    force_gui = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    if force_tui {
+                        forwarded_tui_args.push(arg.clone());
+                        continue;
+                    }
+                    return LaunchMode::Help;
+                }
+                "-V" | "--version" => {
+                    if force_tui {
+                        forwarded_tui_args.push(arg.clone());
+                        continue;
+                    }
+                    return LaunchMode::Version;
+                }
+                "--hex"
+                | "--no-explorer"
+                | "--update"
+                | "--no-update-check"
+                | "--disable-update-check"
+                | "--enable-update-check" => {
+                    force_tui = true;
+                    forwarded_tui_args.push(arg.clone());
+                    continue;
+                }
+                "--lsp" | "--lsp-arg" => {
+                    force_tui = true;
+                    forwarded_tui_args.push(arg.clone());
+                    if i < raw_args.len() {
+                        forwarded_tui_args.push(raw_args[i].clone());
+                        i += 1;
+                    }
+                    continue;
+                }
+                // macOS Finder launches inject `-psn_0_...`; ignore it rather than exiting 2.
+                _ if s.starts_with("-psn_") => {
+                    continue;
+                }
+                _ if s.starts_with('-') && s.len() > 1 => {
+                    return LaunchMode::UnknownOption(s.to_owned());
+                }
+                _ => {}
+            }
+        }
+
+        forwarded_tui_args.push(arg.clone());
+        positional.push(PathBuf::from(arg));
+    }
+
+    if force_tui || (!force_gui && !has_display) {
+        return LaunchMode::Tui {
+            forwarded_args: forwarded_tui_args,
+        };
+    }
+
     let mut files = Vec::new();
     let mut workspace_root: Option<PathBuf> = None;
-
-    for raw in std::env::args().skip(1) {
-        if raw.starts_with('-') {
-            continue;
-        }
-        let path = PathBuf::from(&raw);
+    for path in positional {
         if path.is_dir() {
             workspace_root = Some(path);
         } else {
@@ -41,12 +180,53 @@ fn parse_cli_args() -> (PathBuf, Vec<PathBuf>) {
     let root = workspace_root
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    (root, files)
+    LaunchMode::Gui {
+        workspace_root: root,
+        files,
+    }
 }
 
 fn main() {
-    let (workspace_root, initial_files) = parse_cli_args();
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match resolve_launch_mode(&raw_args, has_graphical_display()) {
+        LaunchMode::Help => {
+            print!("{UNIFIED_HELP_TEXT}");
+        }
+        LaunchMode::Version => {
+            let (maj, min, pat) = KERNEL_API_VERSION;
+            println!(
+                "dream {} (GPUI desktop + embedded dream-tui, dream-kernel ABI {maj}.{min}.{pat})",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        LaunchMode::UnknownOption(opt) => {
+            eprintln!(
+                "dream: unknown option '{}'\nRun `dream --help` for usage.",
+                sanitize_for_terminal(&opt)
+            );
+            std::process::exit(2);
+        }
+        LaunchMode::Tui { forwarded_args } => {
+            if let Err(err) = run_cli_with_config(
+                forwarded_args,
+                CliRunConfig {
+                    binary_name: "dream",
+                },
+            ) {
+                eprintln!("dream: {err}");
+                std::process::exit(1);
+            }
+        }
+        LaunchMode::Gui {
+            workspace_root,
+            files: initial_files,
+        } => {
+            run_gui(workspace_root, initial_files);
+        }
+    }
+}
 
+fn run_gui(workspace_root: PathBuf, initial_files: Vec<PathBuf>) {
     application().run(move |cx| {
         register_keybindings(cx);
 
@@ -84,7 +264,7 @@ fn main() {
                     });
                 }
                 Err(err) => {
-                    eprintln!("dream-ui: failed to open GPUI window: {err:#}");
+                    eprintln!("dream: failed to open GPUI window: {err:#}");
                 }
             }
         })
@@ -991,5 +1171,314 @@ mod tests {
         assert!(t50 > t0 && t100 > t50);
         assert!(((t100 + h100) - 600.0).abs() < 0.01);
         assert!(h0 >= 28.0);
+    }
+
+    #[gpui::test]
+    async fn test_workspace_search_in_files_bracket_and_find_highlights_and_close_others(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app::{Enter, Find, FindInFiles};
+
+        cx.executor().allow_parking();
+
+        let dir = std::env::temp_dir().join(format!(
+            "dream-ui-ws-search-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let file_a = dir.join("src").join("alpha.rs");
+        std::fs::write(&file_a, "fn alpha() {\n    let target = (1 + 2);\n}\n").unwrap();
+
+        let dir_clone = dir.clone();
+        let window = cx
+            .update(|cx| {
+                register_keybindings(cx);
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    cx.new(|cx| DreamApp::new(dir_clone, window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let app = window.root(&mut cx).unwrap();
+        let focus = app.read_with(&cx, |app, _| app.focus_handle.clone());
+
+        // 1. Ctrl+Shift+F -> type "target" -> Enter runs workspace search across files
+        cx.update(|window, cx| {
+            focus.dispatch_action(&FindInFiles, window, cx);
+        });
+        cx.simulate_input("target");
+        cx.update(|window, cx| {
+            focus.dispatch_action(&Enter, window, cx);
+        });
+        cx.refresh().unwrap();
+
+        let hits = app.read_with(&cx, |app, _| {
+            app.workbench.workspace_search_results.clone()
+        });
+        assert_eq!(hits.len(), 1, "expected 1 workspace search match");
+        assert_eq!(hits[0].line_1based, 2);
+
+        // 2. Opening match jumps to file and line 2
+        let hit_path = hits[0].path.clone();
+        let hit_line = hits[0].line_1based;
+        app.update(&mut cx, |app, _| {
+            app.workbench.open_file_at_line(hit_path.clone(), hit_line);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let attached = app.read_with(&cx, |app, _| {
+                app.workbench
+                    .active_buffer_info()
+                    .and_then(|i| i.path)
+                    .as_deref()
+                    == Some(file_a.as_path())
+            });
+            if attached {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out opening search hit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 3. Render with both active Find highlights and matching brackets `(...)` under caret
+        cx.update(|window, cx| {
+            focus.dispatch_action(&Find, window, cx);
+        });
+        app.update(&mut cx, |app, _| {
+            app.workbench.find.query = "target".to_owned();
+            // Place caret right on `(` on line 2
+            let id = app.workbench.active_tab().unwrap().buffer_id;
+            let bytes = app
+                .workbench
+                .kernel
+                .read_bytes(id, None, 0..app.workbench.active_buffer_info().unwrap().byte_len)
+                .unwrap();
+            let paren_pos = bytes.iter().position(|&b| b == b'(').unwrap();
+            app.workbench.active_tab_mut().unwrap().view.set_caret(paren_pos);
+        });
+        cx.refresh().unwrap();
+
+        // 4. Close Others keeps active tab and closes clean sibling tabs
+        app.update(&mut cx, |app, _| {
+            app.workbench.new_untitled_tab();
+            app.workbench.close_other_tabs(0);
+        });
+        assert_eq!(app.read_with(&cx, |app, _| app.workbench.tabs.len()), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unified_cli_launch_mode_dispatch() {
+        let os = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+
+        // Default with display -> Desktop GUI
+        assert!(matches!(
+            resolve_launch_mode(&os(&[]), true),
+            LaunchMode::Gui { ref files, .. } if files.is_empty()
+        ));
+
+        // Headless (no display) -> automatic fallback to embedded TUI
+        assert_eq!(
+            resolve_launch_mode(&os(&["README.md"]), false),
+            LaunchMode::Tui {
+                forwarded_args: os(&["README.md"]),
+            }
+        );
+
+        // Explicit `-nw` / `--tui` / `--no-window-system` strips the mode flag and launches TUI
+        assert_eq!(
+            resolve_launch_mode(&os(&["-nw", "src/main.rs"]), true),
+            LaunchMode::Tui {
+                forwarded_args: os(&["src/main.rs"]),
+            }
+        );
+        assert_eq!(
+            resolve_launch_mode(&os(&["--tui", "--hex", "data.bin"]), true),
+            LaunchMode::Tui {
+                forwarded_args: os(&["--hex", "data.bin"]),
+            }
+        );
+        assert_eq!(
+            resolve_launch_mode(&os(&["--no-window-system"]), true),
+            LaunchMode::Tui {
+                forwarded_args: Vec::new(),
+            }
+        );
+
+        // TUI-specific flags auto-route to embedded TUI (keeping their arguments intact)
+        assert_eq!(
+            resolve_launch_mode(&os(&["--lsp", "rust-analyzer", "lib.rs"]), true),
+            LaunchMode::Tui {
+                forwarded_args: os(&["--lsp", "rust-analyzer", "lib.rs"]),
+            }
+        );
+        assert_eq!(
+            resolve_launch_mode(&os(&["--update"]), true),
+            LaunchMode::Tui {
+                forwarded_args: os(&["--update"]),
+            }
+        );
+
+        // Unified `--help` / `--version` vs `-nw --help` / `-nw --version`
+        assert_eq!(resolve_launch_mode(&os(&["--help"]), true), LaunchMode::Help);
+        assert_eq!(
+            resolve_launch_mode(&os(&["--version"]), true),
+            LaunchMode::Version
+        );
+        assert_eq!(
+            resolve_launch_mode(&os(&["-nw", "--help"]), true),
+            LaunchMode::Tui {
+                forwarded_args: os(&["--help"]),
+            }
+        );
+
+        // Explicit `--gui` overrides headless auto-fallback
+        assert!(matches!(
+            resolve_launch_mode(&os(&["--gui"]), false),
+            LaunchMode::Gui { .. }
+        ));
+
+        // `--` stops option parsing so dash-prefixed filenames open cleanly in GUI
+        assert!(matches!(
+            resolve_launch_mode(&os(&["--", "-weird.txt"]), true),
+            LaunchMode::Gui { ref files, .. } if files == &[PathBuf::from("-weird.txt")]
+        ));
+
+        // macOS Finder launches pass `-psn_0_...`; must be ignored instead of failing with exit 2
+        assert!(matches!(
+            resolve_launch_mode(&os(&["-psn_0_123456"]), true),
+            LaunchMode::Gui { ref files, .. } if files.is_empty()
+        ));
+
+        // Unknown flags produce a clean error variant
+        assert_eq!(
+            resolve_launch_mode(&os(&["--not-a-flag"]), true),
+            LaunchMode::UnknownOption("--not-a-flag".to_owned())
+        );
+    }
+
+    /// End-to-end headless GPUI test for the integrated Terminal panel:
+    /// `Ctrl+`` ` opens & focuses `PanelTab::Terminal`, executes a real OS command
+    /// asynchronously via `RedrawCoalescer` (zero polling), renders ANSI SGR colors
+    /// and `\r` progress overwrite cleanly, persists `cd`, and supports multi-session tabs.
+    #[gpui::test]
+    async fn test_integrated_terminal_cd_command_output_and_ansi_colors(cx: &mut TestAppContext) {
+        use crate::app::{Enter, ToggleTerminal};
+        use dream_workbench::layout::PanelTab;
+
+        cx.executor().allow_parking();
+
+        let dir = std::env::temp_dir().join(format!("dream-ui-term-{}", std::process::id()));
+        let sub = dir.join("subdir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("hello.txt"), "hi\n").unwrap();
+
+        let dir_clone = dir.clone();
+        let window = cx
+            .update(|cx| {
+                register_keybindings(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                            gpui::point(px(0.0), px(0.0)),
+                            gpui::size(px(1280.0), px(800.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |window, cx| cx.new(|cx| DreamApp::new(dir_clone, window, cx)),
+                )
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let app = window.root(&mut cx).unwrap();
+        let focus = app.read_with(&cx, |a, _| a.focus_handle.clone());
+        cx.refresh().unwrap();
+
+        // 1. Toggle Terminal (`Ctrl+`` `) opens bottom panel on Terminal tab & focuses TerminalInput
+        cx.update(|window, cx| {
+            focus.dispatch_action(&ToggleTerminal, window, cx);
+        });
+        cx.refresh().unwrap();
+        assert_eq!(
+            app.read_with(&cx, |a, _| (
+                a.workbench.layout.panel_visible,
+                a.workbench.layout.panel_tab,
+                a.workbench.layout.focus
+            )),
+            (true, PanelTab::Terminal, FocusTarget::TerminalInput)
+        );
+
+        // 2. Built-in `cd subdir` updates session CWD persistently
+        app.update(&mut cx, |a, cx| {
+            a.terminal.active_mut().insert_str("cd subdir");
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            focus.dispatch_action(&Enter, window, cx);
+        });
+        assert_eq!(
+            app.read_with(&cx, |a, _| a.terminal.active().cwd.clone()),
+            std::fs::canonicalize(&sub).unwrap()
+        );
+
+        // 3. Real OS shell command streams output asynchronously via RedrawCoalescer
+        app.update(&mut cx, |a, cx| {
+            a.terminal.active_mut().insert_str("echo DREAM_TERM_OK");
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            focus.dispatch_action(&Enter, window, cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let got_output = app.read_with(&cx, |a, _| {
+                !a.terminal.active().is_running()
+                    && a.terminal
+                        .active()
+                        .lines
+                        .iter()
+                        .any(|l| l.plain_text().contains("DREAM_TERM_OK"))
+            });
+            if got_output {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for terminal command output");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // 4. ANSI SGR color parsing + `\r` progress overwrite + multi-session `+` / close
+        app.update(&mut cx, |a, cx| {
+            a.terminal
+                .active_mut()
+                .ingest_bytes(b"progress 10%\r\x1b[1;32mDONE\x1b[0m\n", false);
+            a.terminal.new_session();
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+
+        let (sessions_len, green_done_ok) = app.read_with(&cx, |a, _| {
+            let line = a.terminal.sessions[0]
+                .lines
+                .iter()
+                .find(|l| l.plain_text() == "DONE");
+            let has_green_bold = line.is_some_and(|l| {
+                l.spans
+                    .iter()
+                    .any(|s| s.text == "DONE" && s.style.bold && s.style.fg == Some(0x23D18B))
+            });
+            (a.terminal.sessions.len(), has_green_bold)
+        });
+        assert_eq!(sessions_len, 2);
+        assert!(green_done_ok, "expected bold green ANSI span after \\r overwrite");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

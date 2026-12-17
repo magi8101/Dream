@@ -171,6 +171,11 @@ pub const BUILTIN_COMMANDS: &[PaletteCommand] = &[
         shortcut: "Ctrl+J",
     },
     PaletteCommand {
+        id: "view.toggleTerminal",
+        title: "View: Toggle Terminal",
+        shortcut: "Ctrl+`",
+    },
+    PaletteCommand {
         id: "view.toggleTheme",
         title: "Preferences: Toggle Dark Modern / Light Modern Theme",
         shortcut: "Ctrl+K Ctrl+T",
@@ -214,6 +219,16 @@ pub struct FindState {
     pub status: Option<String>,
 }
 
+/// A single match returned by workspace-wide Search in Files (`Ctrl+Shift+F`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSearchMatch {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub line_1based: usize,
+    pub col_byte: usize,
+    pub preview: String,
+}
+
 /// Complete GUI-agnostic Dream IDE workbench state.
 pub struct Workbench {
     pub kernel: Kernel,
@@ -233,6 +248,10 @@ pub struct Workbench {
     pub quick_open_selected: usize,
     pub go_to_line_query: String,
     pub find: FindState,
+    pub workspace_search_query: String,
+    pub workspace_search_results: Vec<WorkspaceSearchMatch>,
+    pub workspace_search_status: Option<String>,
+    pending_jump_on_open: Option<(PathBuf, usize)>,
     pub palette_query: String,
     pub palette_selected: usize,
     pub status_message: String,
@@ -283,6 +302,10 @@ impl Workbench {
             quick_open_selected: 0,
             go_to_line_query: String::new(),
             find: FindState::default(),
+            workspace_search_query: String::new(),
+            workspace_search_results: Vec::new(),
+            workspace_search_status: None,
+            pending_jump_on_open: None,
             palette_query: String::new(),
             palette_selected: 0,
             status_message: "Ready".to_owned(),
@@ -398,6 +421,200 @@ impl Workbench {
         }
         if count > 0 {
             self.status_message = format!("Saving {count} file(s)...");
+        }
+    }
+
+    /// Opens the Search sidebar focused on Workspace Search in Files (`Ctrl+Shift+F`).
+    pub fn open_workspace_search(&mut self) {
+        self.layout.active_activity = ActivityView::Search;
+        self.layout.sidebar_visible = true;
+        if self.layout.breakpoint == layout::Breakpoint::Compact {
+            self.layout.overlay = OverlayKind::ExplorerDrawer;
+        }
+        self.layout.focus = FocusTarget::WorkspaceSearchInput;
+    }
+
+    /// Runs a fast, bounded case-insensitive text search across workspace files (skipping
+    /// `.git`, `target`, `node_modules`, binary files, and files > 2 MiB; capped at 250 matches).
+    pub fn run_workspace_search(&mut self) {
+        let query = self.workspace_search_query.trim().to_owned();
+        self.workspace_search_results.clear();
+        if query.is_empty() {
+            self.workspace_search_status = None;
+            return;
+        }
+        let needle = query.to_ascii_lowercase();
+        let root = self.workspace_root.clone();
+        let mut stack = vec![root.clone()];
+        let mut files_scanned = 0usize;
+        let mut matches = Vec::new();
+        const MAX_FILES: usize = 2_000;
+        const MAX_MATCHES: usize = 250;
+        const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+        'walk: while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if name_s == ".git" || name_s == "target" || name_s == "node_modules" {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                if files_scanned >= MAX_FILES {
+                    break 'walk;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                // Skip binary files quickly (NUL byte in first 4 KiB)
+                if bytes.iter().take(4096).any(|&b| b == 0) {
+                    continue;
+                }
+                files_scanned += 1;
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                let rel_path = path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                for (line_idx, line) in text.lines().enumerate() {
+                    if let Some(col_byte) = line.to_ascii_lowercase().find(&needle) {
+                        let trimmed = line.trim();
+                        let preview = if trimmed.len() > 110 {
+                            let mut end = 110;
+                            while !trimmed.is_char_boundary(end) && end > 0 {
+                                end -= 1;
+                            }
+                            format!("{}…", &trimmed[..end])
+                        } else {
+                            trimmed.to_owned()
+                        };
+                        matches.push(WorkspaceSearchMatch {
+                            path: path.clone(),
+                            rel_path: rel_path.clone(),
+                            line_1based: line_idx + 1,
+                            col_byte,
+                            preview,
+                        });
+                        if matches.len() >= MAX_MATCHES {
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+        }
+
+        let count = matches.len();
+        self.workspace_search_results = matches;
+        self.workspace_search_status = Some(if count >= MAX_MATCHES {
+            format!("{count}+ matches across {files_scanned} files (capped)")
+        } else if count == 0 {
+            format!("0 matches across {files_scanned} files")
+        } else {
+            format!("{count} matches across {files_scanned} files")
+        });
+    }
+
+    /// Opens `path` asynchronously (or switches to its existing tab) and jumps straight to
+    /// `line_1based` once attached.
+    pub fn open_file_at_line(&mut self, path: PathBuf, line_1based: usize) {
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            self.kernel
+                .buffer_info(t.buffer_id)
+                .ok()
+                .and_then(|i| i.path)
+                .as_deref()
+                == Some(path.as_path())
+        }) {
+            self.active_tab = existing_idx;
+            self.jump_to_line(line_1based, None);
+            return;
+        }
+        self.pending_jump_on_open = Some((path.clone(), line_1based));
+        self.open_file_async(path);
+    }
+
+    /// Closes all clean tabs except `keep_index` (dirty tabs are kept safe unless clicked individually).
+    pub fn close_other_tabs(&mut self, keep_index: usize) {
+        if keep_index >= self.tabs.len() {
+            return;
+        }
+        let keep_id = self.tabs[keep_index].buffer_id;
+        let mut kept = Vec::with_capacity(self.tabs.len());
+        let mut skipped_dirty = 0usize;
+        for tab in self.tabs.drain(..) {
+            if tab.buffer_id == keep_id {
+                kept.push(tab);
+            } else {
+                let dirty = self
+                    .kernel
+                    .buffer_info(tab.buffer_id)
+                    .is_ok_and(|i| i.is_dirty);
+                if dirty {
+                    skipped_dirty += 1;
+                    kept.push(tab);
+                } else {
+                    let _ = self.kernel.close_buffer(tab.buffer_id);
+                }
+            }
+        }
+        self.tabs = kept;
+        self.active_tab = self
+            .tabs
+            .iter()
+            .position(|t| t.buffer_id == keep_id)
+            .unwrap_or(0);
+        if skipped_dirty > 0 {
+            self.status_message = format!("Kept {skipped_dirty} unsaved tab(s)");
+        }
+    }
+
+    /// Closes all clean open tabs (dirty tabs are preserved to avoid data loss).
+    pub fn close_all_tabs(&mut self) {
+        let mut kept = Vec::new();
+        let mut skipped_dirty = 0usize;
+        for tab in self.tabs.drain(..) {
+            let dirty = self
+                .kernel
+                .buffer_info(tab.buffer_id)
+                .is_ok_and(|i| i.is_dirty);
+            if dirty {
+                skipped_dirty += 1;
+                kept.push(tab);
+            } else {
+                let _ = self.kernel.close_buffer(tab.buffer_id);
+            }
+        }
+        self.tabs = kept;
+        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        if skipped_dirty > 0 {
+            self.status_message = format!("Kept {skipped_dirty} unsaved tab(s)");
         }
     }
 
@@ -1870,6 +2087,7 @@ impl Workbench {
             "edit.redo" => self.redo(),
             "view.toggleSidebar" => self.layout.toggle_sidebar(),
             "view.togglePanel" => self.layout.toggle_panel(),
+            "view.toggleTerminal" => self.toggle_terminal(),
             "view.toggleTheme" => self.toggle_theme(),
             "view.zoomIn" => self.layout.zoom_in(),
             "view.zoomOut" => self.layout.zoom_out(),
@@ -1998,9 +2216,11 @@ impl Workbench {
 
         // 1. Drain completed async file opens
         let mut still_opening = Vec::with_capacity(self.pending_opens.len());
+        let mut jump_after_open: Option<usize> = None;
         for mut task in self.pending_opens.drain(..) {
             match task.try_take() {
                 Some(Ok(loaded)) => {
+                    let opened_path = loaded.path.clone();
                     let path_disp = loaded.path.display().to_string();
                     let id = loaded.attach(&mut self.kernel);
                     // Replace untouched initial empty scratch tab if it's the only tab
@@ -2022,6 +2242,13 @@ impl Workbench {
                     self.status_message = format!("Opened {path_disp}");
                     self.layout.dismiss_overlay();
                     self.layout.focus = FocusTarget::Editor;
+                    if let Some((jump_path, jump_line)) = self.pending_jump_on_open.take() {
+                        if jump_path == opened_path {
+                            jump_after_open = Some(jump_line);
+                        } else {
+                            self.pending_jump_on_open = Some((jump_path, jump_line));
+                        }
+                    }
                     changed = true;
                 }
                 Some(Err(SdkError::Cancelled)) => {}
@@ -2037,6 +2264,9 @@ impl Workbench {
             }
         }
         self.pending_opens = still_opening;
+        if let Some(ln) = jump_after_open {
+            self.jump_to_line(ln, None);
+        }
 
         // 2. Drain completed durable saves (quietly ignore superseded Cancelled handles)
         let save_ids: Vec<BufferId> = self.pending_saves.keys().copied().collect();
@@ -2159,9 +2389,39 @@ impl Workbench {
         self.layout.panel_tab = tab;
         if self.layout.breakpoint == layout::Breakpoint::Compact {
             self.layout.overlay = OverlayKind::PanelDrawer;
-            self.layout.focus = FocusTarget::Panel;
+            self.layout.focus = if tab == PanelTab::Terminal {
+                FocusTarget::TerminalInput
+            } else {
+                FocusTarget::Panel
+            };
         } else {
             self.layout.panel_visible = true;
+            if tab == PanelTab::Terminal {
+                self.layout.focus = FocusTarget::TerminalInput;
+            }
+        }
+    }
+
+    /// Toggles the integrated Terminal bottom panel (`Ctrl+\``).
+    ///
+    /// If the Terminal tab is already open and focused, hides the bottom panel and returns
+    /// focus to the editor; otherwise opens directly to `PanelTab::Terminal` and focuses input.
+    pub fn toggle_terminal(&mut self) {
+        let terminal_open = if self.layout.breakpoint == layout::Breakpoint::Compact {
+            self.layout.overlay == OverlayKind::PanelDrawer
+                && self.layout.panel_tab == PanelTab::Terminal
+        } else {
+            self.layout.panel_visible && self.layout.panel_tab == PanelTab::Terminal
+        };
+        if terminal_open && self.layout.focus == FocusTarget::TerminalInput {
+            if self.layout.breakpoint == layout::Breakpoint::Compact {
+                self.layout.dismiss_overlay();
+            } else {
+                self.layout.panel_visible = false;
+                self.layout.focus = FocusTarget::Editor;
+            }
+        } else {
+            self.show_panel_tab(PanelTab::Terminal);
         }
     }
 

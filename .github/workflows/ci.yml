@@ -71,12 +71,33 @@ jobs:
             libwayland-dev \
             libxcb1-dev \
             pkg-config
-      - name: Build dream-ui (default backend)
+      - name: Build unified dream binary (default backend)
         run: cargo build --manifest-path crates/dream-ui/Cargo.toml
-      - name: Build dream-ui (Linux Wayland + X11)
+      - name: Build unified dream binary (Linux Wayland + X11)
         if: runner.os == 'Linux'
         run: cargo build --manifest-path crates/dream-ui/Cargo.toml --features wayland,x11
-      - name: Run headless GPUI tests
+      - name: Smoke-test unified dream CLI (GUI + embedded TUI flags)
+        shell: bash
+        run: |
+          BIN="crates/dream-ui/target/debug/dream"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BIN="crates/dream-ui/target/debug/dream.exe"
+          fi
+          "${BIN}" --version
+          "${BIN}" --help >/dev/null
+          "${BIN}" -nw --version
+          "${BIN}" -nw --help >/dev/null
+          if "${BIN}" --bogus >/dev/null 2>&1; then
+            echo "ERROR: expected non-zero exit for unknown option"
+            exit 1
+          else
+            rc=$?
+            if [ "${rc}" -ne 2 ]; then
+              echo "ERROR: expected exit code 2 for unknown option, got ${rc}"
+              exit 1
+            fi
+          fi
+      - name: Run headless GPUI & CLI tests
         run: cargo test --manifest-path crates/dream-ui/Cargo.toml
       - name: Clippy dream-ui (-D warnings)
         run: cargo clippy --manifest-path crates/dream-ui/Cargo.toml --all-targets -- -D warnings
