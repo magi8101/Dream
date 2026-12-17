@@ -148,9 +148,9 @@ pub mod lsp {
 
 /// Embeddable TUI editor state, folder explorer, `ratatui` renderer, and terminal CLI runner.
 ///
-/// Use [`TuiApp`], [`FolderExplorer`], and [`render`] for custom headless/embedded TUI
-/// integration, or [`run_cli`] / [`run_cli_with_config`] to launch the full interactive
-/// terminal editor directly (as used by the unified `dream -nw` / `dream --tui` binary).
+/// Use [`tui::TuiApp`], [`tui::FolderExplorer`], and [`tui::render`] for custom headless/embedded
+/// TUI integration, or [`tui::run_cli`] / [`tui::run_cli_with_config`] to launch the full
+/// interactive terminal editor directly (as used by the unified `dream -nw` / `dream --tui` binary).
 ///
 /// # Example
 ///

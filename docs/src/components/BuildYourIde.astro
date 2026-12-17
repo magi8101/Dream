@@ -1,0 +1,176 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<section class="section" id="build-your-ide">
+  <div class="container">
+    <div class="sdk-split">
+      <div class="sdk-prose">
+        <h2>Take the kernel, remodel the IDE.</h2>
+        <p>
+          VS Code and Zed ship one fixed UI. Dream separates the editing kernel, the workbench state, and the
+          renderer into independent pure-Rust crates. If you want a SQL studio, a notebook app, a GPUI/Iced/Slint
+          editor, or a browser buffer on <code>wasm32</code>, you can keep your own UI and inherit the hard parts:
+        </p>
+
+        <dl class="layer-list">
+          <div>
+            <dt><code>dream-sdk</code></dt>
+            <dd>
+              Single curated entry point. Keystrokes run synchronously on the UI thread in microseconds; disk I/O,
+              large-file search, and detach-to-completion atomic saves run off-thread and wake your UI via
+              <code>RedrawCoalescer</code>.
+            </dd>
+          </div>
+          <div>
+            <dt><code>dream-workbench</code></dt>
+            <dd>
+              GUI-agnostic IDE state: tabs, Explorer tree, multi-caret, IME preedit overlays, workspace search,
+              themes, and responsive breakpoints.
+            </dd>
+          </div>
+          <div>
+            <dt><code>comp-*</code></dt>
+            <dd>
+              Zero-<code>cc</code> components: <code>comp-lsp</code>, <code>comp-markdown</code>,
+              <code>comp-csv</code>, <code>comp-pdf</code>, and <code>comp-data</code> (JSON/TOML/Hex).
+            </dd>
+          </div>
+        </dl>
+
+        <div class="sdk-links">
+          <a class="btn-primary" href={`${base}/sdk/build-your-ide/`}>Build Your Own IDE Guide →</a>
+          <a class="btn-secondary" href={`${base}/sdk/overview/`}>SDK Docs</a>
+          <a class="btn-secondary" href={`${base}/api/dream_sdk/`}>cargo doc</a>
+        </div>
+      </div>
+
+      <div class="install-card sdk-showcase">
+        <div class="install-tabs" role="tablist" aria-label="SDK starter recipes">
+          <button type="button" class="install-tab sdk-tab" role="tab" data-sdk="gui" aria-selected="true">
+            dream-sdk
+          </button>
+          <button type="button" class="install-tab sdk-tab" role="tab" data-sdk="workbench" aria-selected="false">
+            dream-workbench
+          </button>
+          <button type="button" class="install-tab sdk-tab" role="tab" data-sdk="tui" aria-selected="false">
+            dream-sdk::tui
+          </button>
+          <button type="button" class="install-tab sdk-tab" role="tab" data-sdk="wasm" aria-selected="false">
+            wasm32
+          </button>
+        </div>
+
+        <div class="install-body">
+          <div class="sdk-code-head">
+            <span id="sdk-code-title">Compiles directly against dream-sdk v0.5.1</span>
+            <button type="button" class="mini-pill" id="sdk-copy-btn">Copy</button>
+          </div>
+          <pre class="sdk-pre"><code id="sdk-code-block"></code></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  import { animate } from 'motion';
+
+  const recipes: Record<string, { title: string; code: string }> = {
+    gui: {
+      title: 'Verified doctest from crates/dream-sdk/src/lib.rs',
+      code: `use dream_sdk::prelude::*;
+
+let mut kernel = Kernel::new();
+let runtime = DreamRuntime::new(None);
+
+// 1. Open off-thread (never blocks the UI frame)
+let loaded = block_on(runtime.open_file_async(path.clone())?)?;
+let id = loaded.attach(&mut kernel);
+
+// 2. Edit synchronously on the UI thread (zero .await)
+kernel.apply_edit(id, EditOp::ReplaceBytes {
+    range: 0..5,
+    bytes: b"ALPHA".to_vec(),
+})?;
+
+// 3. Atomic save off-thread (detach-to-completion; never leaves a torn file)
+let outcome = block_on(runtime.save_buffer_async(&mut kernel, id)?)?;
+let clean = outcome.commit(&mut kernel)?;
+assert!(clean);`,
+    },
+    workbench: {
+      title: 'Plug any renderer (GPUI, Iced, Slint, egui) onto dream-workbench',
+      code: `use dream_sdk::async_api::RedrawCoalescer;
+use dream_workbench::Workbench;
+
+let coalescer = RedrawCoalescer::new(move || ui_waker.wake());
+let mut wb = Workbench::new(workspace_root, Some(coalescer));
+
+wb.open_file_async("src/main.rs".into());
+wb.open_workspace_search();
+wb.select_next_occurrence();
+wb.toggle_terminal();
+
+// On each coalesced UI wake:
+if wb.drain_completions() {
+    repaint(&wb);
+}`,
+    },
+    tui: {
+      title: 'Embed the terminal editor or reuse the complete CLI runner',
+      code: `use dream_sdk::tui::{CliRunConfig, FocusPane, TuiApp, run_cli_with_config};
+
+// Run the full terminal editor (Explorer, Hex, LSP, crash recovery)
+run_cli_with_config(std::env::args_os().skip(1), CliRunConfig {
+    binary_name: "my-ide",
+})?;
+
+// Or embed TuiApp state directly inside your own ratatui app
+let app = TuiApp::open(None, recovery_dir)?;
+assert_eq!(app.focus, FocusPane::Editor);`,
+    },
+    wasm: {
+      title: 'Zero-cc wasm32-unknown-unknown build',
+      code: `# Cargo.toml
+[dependencies]
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1", default-features = false, features = [
+    "core", "workspace", "extensibility"
+] }
+
+# Rust
+let mut kernel = Kernel::new();
+let id = kernel.open_buffer(BufferSource::from_bytes("doc.md", b"# Hello\\n"))?;
+let snap = kernel.snapshot_buffer(id)?;`,
+    },
+  };
+
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const titleEl = document.getElementById('sdk-code-title')!;
+  const codeEl = document.getElementById('sdk-code-block')!;
+  const copyBtn = document.getElementById('sdk-copy-btn')!;
+
+  function setRecipe(key: string) {
+    const r = recipes[key] || recipes.gui;
+    document.querySelectorAll('.sdk-tab').forEach((el) => {
+      el.setAttribute('aria-selected', String(el.getAttribute('data-sdk') === key));
+    });
+    titleEl.textContent = r.title;
+    codeEl.textContent = r.code;
+    if (!reduced) {
+      animate(codeEl, { opacity: [0, 1], y: [4, 0] }, { duration: 0.16, ease: 'easeOut' });
+    }
+  }
+
+  document.querySelectorAll('.sdk-tab').forEach((btn) => {
+    btn.addEventListener('click', () => setRecipe(btn.getAttribute('data-sdk')!));
+  });
+
+  copyBtn.addEventListener('click', () => {
+    navigator.clipboard?.writeText(codeEl.textContent || '');
+    copyBtn.textContent = 'Copied';
+    setTimeout(() => (copyBtn.textContent = 'Copy'), 1200);
+  });
+
+  setRecipe('gui');
+</script>

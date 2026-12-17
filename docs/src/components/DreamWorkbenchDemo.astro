@@ -1,0 +1,727 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<!-- Full Live WebAssembly Workbench (>= 720px) -->
+<section class="workbench-stage" id="dream-demo" data-base={base} aria-label="Live Dream WebAssembly Kernel Workbench">
+  <div class="demo-honesty-bar">
+    <div class="demo-honesty-badge">
+      <span class="demo-dot" aria-hidden="true"></span>
+      <span id="wasm-banner-label">LOADING WEBASSEMBLY · dream-kernel (wasm32-unknown-unknown)…</span>
+    </div>
+    <div class="mode-switch" role="group" aria-label="Switch Dream Mode">
+      <button type="button" id="mode-btn-ide" aria-pressed="true">Desktop Layout</button>
+      <button type="button" id="mode-btn-tui" aria-pressed="false">Terminal (-nw)</button>
+    </div>
+  </div>
+
+  <!-- DESKTOP LAYOUT SHELL -->
+  <div class="ide-shell" id="ide-shell">
+    <div class="ide-titlebar">
+      <div class="ide-left-bar">
+        <div class="window-dots" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <div class="ide-menus">
+          <button type="button" class="mini-pill" id="wasm-undo-btn" title="Kernel::undo(id)">Undo</button>
+          <button type="button" class="mini-pill" id="wasm-redo-btn" title="Kernel::redo(id)">Redo</button>
+          <button type="button" class="mini-pill" id="wasm-snap-btn" title="Kernel::snapshot_buffer(id) — O(1) Arc::clone">O(1) Snapshot</button>
+        </div>
+      </div>
+
+      <button type="button" class="ide-command-center" id="open-palette-btn">
+        <span>⌕</span>
+        <span>Search buffers or run command</span>
+        <span style="opacity:0.65">Ctrl+P</span>
+      </button>
+
+      <div class="ide-right-controls">
+        <button type="button" class="mini-pill active" id="toggle-term-btn" title="Toggle Kernel Console">
+          Console
+        </button>
+        <button type="button" class="mini-pill" id="demo-theme-btn" title="Toggle Light/Dark Modern">
+          Theme
+        </button>
+      </div>
+    </div>
+
+    <div class="ide-main">
+      <aside class="ide-sidebar" aria-label="WASM Kernel Buffers">
+        <div class="sidebar-heading">KERNEL BUFFERS (WASM)</div>
+        <button type="button" class="explorer-item" data-file="readme" aria-current="true">
+          <span>README.md</span>
+          <span class="explorer-tag">MD</span>
+        </button>
+        <button type="button" class="explorer-item" data-file="large">
+          <span>large_8mb.log</span>
+          <span class="explorer-tag amber">8 MiB</span>
+        </button>
+        <button type="button" class="explorer-item" data-file="csv">
+          <span>metrics.csv</span>
+          <span class="explorer-tag">CSV</span>
+        </button>
+        <button type="button" class="explorer-item" data-file="hex">
+          <span>binary.bin</span>
+          <span class="explorer-tag">HEX</span>
+        </button>
+        <button type="button" class="explorer-item" data-file="code">
+          <span>main.rs</span>
+          <span class="explorer-tag">RS</span>
+        </button>
+      </aside>
+
+      <div class="ide-workspace-col">
+        <div class="ide-tabs" role="tablist">
+          <button type="button" class="ide-tab" role="tab" data-tab="readme" aria-selected="true">README.md</button>
+          <button type="button" class="ide-tab" role="tab" data-tab="large" aria-selected="false">large_8mb.log</button>
+          <button type="button" class="ide-tab" role="tab" data-tab="csv" aria-selected="false">metrics.csv</button>
+          <button type="button" class="ide-tab" role="tab" data-tab="hex" aria-selected="false">binary.bin</button>
+          <button type="button" class="ide-tab" role="tab" data-tab="code" aria-selected="false">main.rs</button>
+        </div>
+
+        <div class="ide-editor-area">
+          <!-- 1. Live ByteRope + comp-markdown Split -->
+          <div class="md-split" data-pane="readme">
+            <div class="md-editor-pane">
+              <div class="pane-subbar">
+                <span>Kernel::apply_edit (ByteRope in WASM)</span>
+                <span id="md-lines-meta">loading…</span>
+              </div>
+              <textarea class="live-textarea" id="md-source" spellcheck="false" aria-label="Live WASM Markdown Editor"></textarea>
+            </div>
+            <div class="md-preview-pane">
+              <div class="pane-subbar">
+                <span>comp-markdown (pulldown-cmark in WASM)</span>
+                <span id="md-words-meta">—</span>
+              </div>
+              <div class="md-rendered" id="md-preview"></div>
+            </div>
+          </div>
+
+          <!-- 2. Real 8 MiB ByteRope Stress Test in WASM -->
+          <div class="large-body" data-pane="large" hidden>
+            <div class="large-banner" id="large-banner">
+              <span id="large-banner-text">
+                Click "Generate 8 MiB in WASM" to build a real 8 MiB ByteRope inside dream-kernel (edit + O(1) snapshot + EOF find_bytes).
+              </span>
+              <button type="button" class="mini-pill" id="gen-large-btn">Generate 8 MiB in WASM</button>
+            </div>
+            <div class="large-viewport" id="large-viewport"></div>
+            <div class="large-scrubber">
+              <span id="large-scrub-caption">Kernel::read_lines(ByteRope)</span>
+              <input type="range" id="large-range" min="0" max="1" value="0" aria-label="Scrub real ByteRope lines" />
+              <span id="large-pos-label">Line 1</span>
+            </div>
+          </div>
+
+          <!-- 3. Real comp-csv Streaming Viewport -->
+          <div class="large-body" data-pane="csv" hidden>
+            <div class="pane-subbar">
+              <span>comp-csv::build_viewport (BurntSushi csv crate in WASM)</span>
+              <span id="csv-meta">delim: ,</span>
+            </div>
+            <div class="csv-table-wrap">
+              <table class="csv-table">
+                <thead id="csv-thead"></thead>
+                <tbody id="csv-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 4. Real comp-data 16-Byte Hex Inspector -->
+          <div class="large-body" data-pane="hex" hidden>
+            <div class="pane-subbar">
+              <span>comp-data::format_hex_rows (raw bytes from Kernel::read_bytes)</span>
+              <span id="hex-editability-meta">Editability: HexOnly</span>
+            </div>
+            <div class="hex-view" id="hex-view"></div>
+          </div>
+
+          <!-- 5. Rust Source + Real Kernel::find_bytes -->
+          <div class="large-body" data-pane="code" hidden>
+            <div class="find-bar">
+              <span>Kernel::find_bytes:</span>
+              <input type="text" id="code-find-input" value="kernel" placeholder="Search ByteRope..." aria-label="Find in main.rs via WASM Kernel" />
+              <span id="code-find-count" class="term-amber"></span>
+            </div>
+            <div class="code-view" id="code-view"></div>
+          </div>
+        </div>
+
+        <!-- Live Kernel Console -->
+        <div class="ide-bottom-panel" id="ide-bottom-panel">
+          <div class="panel-header">
+            <div class="panel-tabs">
+              <span>PROBLEMS</span>
+              <span>SEARCH</span>
+              <span>OUTPUT</span>
+              <span class="active">WASM CONSOLE ●</span>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="mini-pill" id="term-clear-btn">Clear</button>
+              <button type="button" class="mini-pill" id="term-close-btn">×</button>
+            </div>
+          </div>
+          <div class="term-body" id="term-body">
+            <div class="term-line term-green">Connected to real dream-kernel in WebAssembly · try: info, undo, redo, snap, find kernel, stress 8, dream --version, dream -nw, clear, help</div>
+            <div id="term-history"></div>
+            <div class="term-prompt-row">
+              <span class="term-prompt-label">dream-wasm ❯</span>
+              <input
+                type="text"
+                class="term-input"
+                id="term-input"
+                placeholder="Run a live dream-kernel command..."
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Dream WASM kernel console input"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="ide-statusbar">
+      <div id="status-left">Initializing dream-kernel.wasm…</div>
+      <div id="status-right">wasm32-unknown-unknown · 0 unsafe core · 0 cc</div>
+    </div>
+  </div>
+
+  <!-- TERMINAL (-nw) VIEW (backed by same live WASM buffers) -->
+  <div class="tui-shell" id="tui-shell" hidden>
+    <div class="tui-frame">
+      <div class="tui-box">
+        <span class="tui-box-title"> Explorer (live WASM Kernel) </span>
+        <div class="tui-box-content" id="tui-explorer">
+          <button type="button" class="tui-file-btn selected" data-tui-file="readme">  README.md</button>
+          <button type="button" class="tui-file-btn" data-tui-file="large">  large_8mb.log</button>
+          <button type="button" class="tui-file-btn" data-tui-file="csv">  metrics.csv</button>
+          <button type="button" class="tui-file-btn" data-tui-file="hex">  binary.bin [HEX]</button>
+          <button type="button" class="tui-file-btn" data-tui-file="code">  main.rs</button>
+        </div>
+      </div>
+      <div class="tui-box">
+        <span class="tui-box-title" id="tui-editor-title"> Dream TUI View — README.md </span>
+        <div class="tui-box-content" id="tui-editor-body"></div>
+      </div>
+    </div>
+    <div class="tui-status">
+      <span><strong>WASM KERNEL</strong> · <span id="tui-status-file">README.md</span></span>
+      <span>Live buffer reads via Kernel::read_lines · Switch back to Desktop Layout above</span>
+    </div>
+  </div>
+
+  <!-- COMMAND CENTER / PALETTE OVERLAY -->
+  <div class="palette-backdrop" id="palette-backdrop" hidden>
+    <div class="palette-modal" role="dialog" aria-label="Dream Command Center">
+      <input type="text" id="palette-input" placeholder="Switch buffer or run > WASM kernel command (Esc to close)..." autocomplete="off" />
+      <div class="palette-list" id="palette-list"></div>
+    </div>
+  </div>
+</section>
+
+<!-- Mobile Compact Fallback (< 720px, matching dream-ui's Compact threshold) -->
+<section class="mobile-preview-card" aria-label="Dream Mobile Preview">
+  <div class="mobile-preview-head">
+    <span>DREAM v0.5.1 · WASM KERNEL</span>
+    <div class="mode-switch" role="group" aria-label="Mobile Preview Mode">
+      <button type="button" id="mob-btn-ide" aria-pressed="true">Desktop</button>
+      <button type="button" id="mob-btn-tui" aria-pressed="false">-nw TUI</button>
+    </div>
+  </div>
+  <div class="mobile-preview-body">
+    <div class="mobile-snapshot-box" id="mob-snapshot">DREAM DESKTOP IDE (GPUI 0.3.0)
+• Menubar, Command Center (Ctrl+P), Multi-caret
+• Six pure-Rust viewers: Markdown, CSV, PDF, JSON/TOML, Hex, Images
+• Multi-session ANSI Terminal (Ctrl+`)
+• Open on desktop (>= 720px) to drive live dream-kernel.wasm interactively</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <a class="btn-primary" href="#install">Get v0.5.1</a>
+      <a class="btn-secondary" href={`${base}/sdk/build-your-ide/`}>Build with SDK</a>
+    </div>
+  </div>
+</section>
+
+<script>
+  import { animate, spring } from 'motion';
+
+  const demoRoot = document.getElementById('dream-demo')!;
+  const basePath = demoRoot.dataset.base || '';
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const bannerLabel = document.getElementById('wasm-banner-label')!;
+  const ideShell = document.getElementById('ide-shell')!;
+  const tuiShell = document.getElementById('tui-shell')!;
+  const modeBtnIde = document.getElementById('mode-btn-ide')!;
+  const modeBtnTui = document.getElementById('mode-btn-tui')!;
+  const statusLeft = document.getElementById('status-left')!;
+  const statusRight = document.getElementById('status-right')!;
+
+  const mdSource = document.getElementById('md-source') as HTMLTextAreaElement;
+  const mdPreview = document.getElementById('md-preview')!;
+  const mdLinesMeta = document.getElementById('md-lines-meta')!;
+  const mdWordsMeta = document.getElementById('md-words-meta')!;
+
+  const largeViewport = document.getElementById('large-viewport')!;
+  const largeRange = document.getElementById('large-range') as HTMLInputElement;
+  const largePosLabel = document.getElementById('large-pos-label')!;
+  const largeBanner = document.getElementById('large-banner')!;
+  const largeBannerText = document.getElementById('large-banner-text')!;
+  const genLargeBtn = document.getElementById('gen-large-btn')!;
+
+  const csvThead = document.getElementById('csv-thead')!;
+  const csvTbody = document.getElementById('csv-tbody')!;
+  const csvMeta = document.getElementById('csv-meta')!;
+  const hexView = document.getElementById('hex-view')!;
+  const hexEditMeta = document.getElementById('hex-editability-meta')!;
+  const codeView = document.getElementById('code-view')!;
+  const codeFindInput = document.getElementById('code-find-input') as HTMLInputElement;
+  const codeFindCount = document.getElementById('code-find-count')!;
+
+  const bottomPanel = document.getElementById('ide-bottom-panel')!;
+  const toggleTermBtn = document.getElementById('toggle-term-btn')!;
+  const termHistory = document.getElementById('term-history')!;
+  const termInput = document.getElementById('term-input') as HTMLInputElement;
+  const termBody = document.getElementById('term-body')!;
+
+  interface BufferInfo {
+    name: string;
+    rev: number;
+    byte_len: number;
+    line_count: number;
+    is_dirty: boolean;
+    editability: string;
+    line_ending: string;
+    snapshot_count: number;
+  }
+
+  // Loaded dynamically from /Dream/wasm/dream_wasm_demo.js (compiled from crates/dream-sdk)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let wasm: any = null;
+  let activeFile = 'readme';
+  let activeMode: 'ide' | 'tui' = 'ide';
+  const cmdHistory: string[] = [];
+  let cmdHistIdx = -1;
+
+  function escapeHtml(s: string) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function pushTermLine(text: string, cls = '') {
+    const d = document.createElement('div');
+    d.className = `term-line ${cls}`;
+    d.textContent = text;
+    termHistory.appendChild(d);
+    termBody.scrollTop = termBody.scrollHeight;
+  }
+
+  function updateStatusBar() {
+    if (!wasm) return;
+    const info: BufferInfo = JSON.parse(wasm.get_info_json(activeFile));
+    const dirty = info.is_dirty ? ' · Modified' : '';
+    statusLeft.textContent = `${info.name}${dirty} · rev ${info.rev} · ${info.byte_len.toLocaleString()} B · ${info.line_count.toLocaleString()} lines · ${info.editability} · ${info.line_ending}`;
+    statusRight.textContent = `Snapshots: ${info.snapshot_count} · wasm32-unknown-unknown`;
+  }
+
+  function renderMarkdownFromWasm(syncTextarea = false) {
+    if (!wasm) return;
+    if (syncTextarea) {
+      mdSource.value = wasm.get_text('readme');
+    }
+    const info: BufferInfo = JSON.parse(wasm.get_info_json('readme'));
+    mdLinesMeta.textContent = `${info.line_count} lines · rev ${info.rev}${info.is_dirty ? ' · dirty' : ''}`;
+    const words = mdSource.value.trim() ? mdSource.value.trim().split(/\s+/).length : 0;
+    mdWordsMeta.textContent = `${words} words · ~${Math.max(1, Math.ceil(words / 200))} min read`;
+    mdPreview.innerHTML = wasm.render_markdown_html('readme');
+    mdPreview.querySelectorAll('.copy-md-code').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pre = btn.closest('.md-code-block')?.querySelector('pre');
+        navigator.clipboard?.writeText(pre?.textContent || '');
+        btn.textContent = 'Copied';
+        setTimeout(() => (btn.textContent = 'Copy'), 1200);
+      });
+    });
+    updateStatusBar();
+    if (activeMode === 'tui' && activeFile === 'readme') renderTuiBody();
+  }
+
+  function renderLargeFromWasm() {
+    if (!wasm) return;
+    const info: BufferInfo = JSON.parse(wasm.get_info_json('large'));
+    const maxStart = Math.max(0, info.line_count - 11);
+    largeRange.max = String(maxStart);
+    const start = Math.min(Number(largeRange.value), maxStart);
+    largeRange.value = String(start);
+    const pct = maxStart > 0 ? ((start / maxStart) * 100).toFixed(1) : '0.0';
+    largePosLabel.textContent = `Line ${(start + 1).toLocaleString()} / ${info.line_count.toLocaleString()} (${pct}%)`;
+    const rows: { line_no: number; text: string }[] = JSON.parse(wasm.read_lines_json('large', start, 11));
+    largeViewport.innerHTML = rows
+      .map((r) => `<div class="code-line"><span class="line-no">${r.line_no.toLocaleString()}</span><span>${escapeHtml(r.text)}</span></div>`)
+      .join('');
+    updateStatusBar();
+  }
+
+  function runWasmLargeStress(mb = 8) {
+    if (!wasm) return;
+    const t0 = performance.now();
+    const res: { byte_len: number; line_count: number; snapshot_rev: number; eof_needle_offset: number | null } =
+      JSON.parse(wasm.generate_large_buffer(mb));
+    const dt = (performance.now() - t0).toFixed(1);
+    largeBanner.classList.add('unlocked');
+    largeBannerText.textContent =
+      `Real ${(res.byte_len / (1024 * 1024)).toFixed(2)} MiB ByteRope built + mid-file edit + O(1) snapshot (rev ${res.snapshot_rev}) + EOF find_bytes @ byte ${(res.eof_needle_offset ?? 0).toLocaleString()} in ${dt} ms (WASM)`;
+    genLargeBtn.textContent = 'Regenerate 8 MiB';
+    if (!reducedMotion) {
+      animate(largeBanner, { scale: [0.985, 1] }, { duration: 0.18, ease: 'easeOut' });
+    }
+    largeRange.value = '0';
+    renderLargeFromWasm();
+    pushTermLine(
+      `[wasm] generated ${(res.byte_len / (1024 * 1024)).toFixed(2)} MiB (${res.line_count.toLocaleString()} lines), mid-edit + O(1) snap + EOF find in ${dt} ms`,
+      'term-green',
+    );
+  }
+
+  function renderCsvFromWasm() {
+    if (!wasm) return;
+    const vp: { delimiter: string; headers: string[]; rows: [number, string[]][]; numeric_cols: boolean[] } =
+      JSON.parse(wasm.render_csv_json('csv', 0, 20));
+    csvMeta.textContent = `delim: '${vp.delimiter}' · ${vp.rows.length} rows`;
+    csvThead.innerHTML = `<tr><th>#</th>${vp.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr>`;
+    csvTbody.innerHTML = vp.rows
+      .map(
+        ([rowNo, cells]) =>
+          `<tr><td>${rowNo}</td>${cells
+            .map((cell, idx) => `<td class="${vp.numeric_cols[idx] ? 'num' : ''}">${escapeHtml(cell)}</td>`)
+            .join('')}</tr>`,
+      )
+      .join('');
+  }
+
+  function renderHexFromWasm() {
+    if (!wasm) return;
+    const info: BufferInfo = JSON.parse(wasm.get_info_json('hex'));
+    hexEditMeta.textContent = `Kernel editability: ${info.editability} · ${info.byte_len} bytes`;
+    const rows: { offset: string; hex_bytes: string; ascii: string }[] = JSON.parse(wasm.render_hex_json('hex'));
+    hexView.innerHTML = rows
+      .map(
+        (r) =>
+          `<div><span class="hex-off">${r.offset}</span>  <span class="hex-bytes">${escapeHtml(r.hex_bytes.padEnd(49, ' '))}</span>  <span class="hex-ascii">|${escapeHtml(r.ascii)}|</span></div>`,
+      )
+      .join('');
+  }
+
+  function renderCodeFromWasm() {
+    if (!wasm) return;
+    const q = codeFindInput.value;
+    const t0 = performance.now();
+    const res: { count: number; first_offset: number | null; first_line: number | null; match_lines: number[] } =
+      JSON.parse(wasm.find_all_json('code', q));
+    const us = ((performance.now() - t0) * 1000).toFixed(0);
+    const lines: { line_no: number; text: string }[] = JSON.parse(wasm.read_lines_json('code', 0, 40));
+    const re = q ? new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g') : null;
+    codeView.innerHTML = lines
+      .map((l) => {
+        let txt = escapeHtml(l.text);
+        if (re) txt = txt.replace(re, (m) => `<mark class="find-hit">${m}</mark>`);
+        return `<div class="code-line"><span class="line-no">${l.line_no}</span><span>${txt}</span></div>`;
+      })
+      .join('');
+    codeFindCount.textContent = q
+      ? `${res.count} match${res.count === 1 ? '' : 'es'} via Kernel::find_bytes (${us} µs)`
+      : '';
+  }
+
+  function renderTuiBody() {
+    if (!wasm) return;
+    const info: BufferInfo = JSON.parse(wasm.get_info_json(activeFile));
+    document.getElementById('tui-editor-title')!.textContent =
+      ` Dream TUI View — ${info.name} (rev ${info.rev}, ${info.byte_len.toLocaleString()} B) `;
+    document.getElementById('tui-status-file')!.textContent =
+      `${info.name} · ${info.line_count.toLocaleString()} lines · ${info.editability}`;
+    const bodyEl = document.getElementById('tui-editor-body')!;
+    if (activeFile === 'hex') {
+      const rows: { offset: string; hex_bytes: string; ascii: string }[] = JSON.parse(wasm.render_hex_json('hex'));
+      bodyEl.textContent = rows.map((r) => `${r.offset}  ${r.hex_bytes.padEnd(49, ' ')}  |${r.ascii}|`).join('\n');
+    } else {
+      const start = activeFile === 'large' ? Number(largeRange.value) : 0;
+      const lines: { line_no: number; text: string }[] = JSON.parse(wasm.read_lines_json(activeFile, start, 22));
+      bodyEl.textContent = lines
+        .map((l) => `${String(l.line_no).padStart(5, ' ')} │ ${l.text}`)
+        .join('\n');
+    }
+  }
+
+  function selectFile(fileKey: string) {
+    activeFile = fileKey;
+    document.querySelectorAll('[data-file]').forEach((el) => {
+      el.setAttribute('aria-current', el.getAttribute('data-file') === fileKey ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-tab]').forEach((el) => {
+      el.setAttribute('aria-selected', el.getAttribute('data-tab') === fileKey ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-pane]').forEach((el) => {
+      const pane = el as HTMLElement;
+      const isMatch = pane.getAttribute('data-pane') === fileKey;
+      pane.hidden = !isMatch;
+      if (isMatch && !reducedMotion) {
+        animate(pane, { opacity: [0, 1], y: [4, 0] }, { duration: 0.16, ease: 'easeOut' });
+      }
+    });
+    document.querySelectorAll('[data-tui-file]').forEach((el) => {
+      el.classList.toggle('selected', el.getAttribute('data-tui-file') === fileKey);
+    });
+    if (fileKey === 'large') renderLargeFromWasm();
+    else if (fileKey === 'csv') renderCsvFromWasm();
+    else if (fileKey === 'hex') renderHexFromWasm();
+    else if (fileKey === 'code') renderCodeFromWasm();
+    else renderMarkdownFromWasm(false);
+    updateStatusBar();
+    if (activeMode === 'tui') renderTuiBody();
+  }
+
+  function setMode(mode: 'ide' | 'tui') {
+    activeMode = mode;
+    ideShell.hidden = mode !== 'ide';
+    tuiShell.hidden = mode !== 'tui';
+    modeBtnIde.setAttribute('aria-pressed', String(mode === 'ide'));
+    modeBtnTui.setAttribute('aria-pressed', String(mode === 'tui'));
+    if (mode === 'tui') renderTuiBody();
+    if (!reducedMotion) {
+      const target = mode === 'ide' ? ideShell : tuiShell;
+      animate(target, { opacity: [0, 1], scale: [0.985, 1] }, { duration: 0.2, ease: [0.22, 1, 0.36, 1] });
+    }
+  }
+
+  // Wire UI listeners
+  mdSource.addEventListener('input', () => {
+    if (!wasm) return;
+    wasm.replace_all('readme', mdSource.value);
+    renderMarkdownFromWasm(false);
+  });
+  largeRange.addEventListener('input', renderLargeFromWasm);
+  genLargeBtn.addEventListener('click', () => runWasmLargeStress(8));
+  codeFindInput.addEventListener('input', renderCodeFromWasm);
+
+  document.getElementById('wasm-undo-btn')!.addEventListener('click', () => {
+    if (!wasm) return;
+    wasm.undo(activeFile);
+    if (activeFile === 'readme') renderMarkdownFromWasm(true);
+    else selectFile(activeFile);
+    pushTermLine(`[wasm] Kernel::undo(${activeFile})`, 'term-muted');
+  });
+  document.getElementById('wasm-redo-btn')!.addEventListener('click', () => {
+    if (!wasm) return;
+    wasm.redo(activeFile);
+    if (activeFile === 'readme') renderMarkdownFromWasm(true);
+    else selectFile(activeFile);
+    pushTermLine(`[wasm] Kernel::redo(${activeFile})`, 'term-muted');
+  });
+  document.getElementById('wasm-snap-btn')!.addEventListener('click', () => {
+    if (!wasm) return;
+    const t0 = performance.now();
+    const info: BufferInfo = JSON.parse(wasm.take_snapshot(activeFile));
+    const us = ((performance.now() - t0) * 1000).toFixed(1);
+    updateStatusBar();
+    pushTermLine(
+      `[wasm] Kernel::snapshot_buffer(${info.name}) -> rev ${info.rev} (total snapshots: ${info.snapshot_count}, ${us} µs incl. JS bridge)`,
+      'term-green',
+    );
+  });
+
+  document.querySelectorAll('[data-file]').forEach((el) => {
+    el.addEventListener('click', () => selectFile(el.getAttribute('data-file')!));
+  });
+  document.querySelectorAll('[data-tab]').forEach((el) => {
+    el.addEventListener('click', () => selectFile(el.getAttribute('data-tab')!));
+  });
+  document.querySelectorAll('[data-tui-file]').forEach((el) => {
+    el.addEventListener('click', () => selectFile(el.getAttribute('data-tui-file')!));
+  });
+  modeBtnIde.addEventListener('click', () => setMode('ide'));
+  modeBtnTui.addEventListener('click', () => setMode('tui'));
+
+  function toggleBottomTerm() {
+    bottomPanel.hidden = !bottomPanel.hidden;
+    toggleTermBtn.classList.toggle('active', !bottomPanel.hidden);
+    if (!bottomPanel.hidden) {
+      if (!reducedMotion) {
+        animate(bottomPanel, { opacity: [0, 1], y: [8, 0] }, { duration: 0.16, ease: 'easeOut' });
+      }
+      termInput.focus();
+    }
+  }
+  toggleTermBtn.addEventListener('click', toggleBottomTerm);
+  document.getElementById('term-close-btn')!.addEventListener('click', toggleBottomTerm);
+  document.getElementById('term-clear-btn')!.addEventListener('click', () => {
+    termHistory.innerHTML = '';
+    termInput.focus();
+  });
+  function toggleWorkbenchTheme() {
+    const cur =
+      demoRoot.getAttribute('data-dream-theme') ||
+      document.documentElement.getAttribute('data-dream-theme') ||
+      'dark';
+    demoRoot.setAttribute('data-dream-theme', cur === 'dark' ? 'light' : 'dark');
+  }
+  document.getElementById('demo-theme-btn')!.addEventListener('click', toggleWorkbenchTheme);
+
+  termInput.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowUp' && cmdHistory.length > 0) {
+      cmdHistIdx = cmdHistIdx < 0 ? cmdHistory.length - 1 : Math.max(0, cmdHistIdx - 1);
+      termInput.value = cmdHistory[cmdHistIdx];
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'ArrowDown' && cmdHistIdx >= 0) {
+      cmdHistIdx++;
+      termInput.value = cmdHistIdx >= cmdHistory.length ? ((cmdHistIdx = -1), '') : cmdHistory[cmdHistIdx];
+      e.preventDefault();
+      return;
+    }
+    if (e.key !== 'Enter') return;
+    const raw = termInput.value.trim();
+    termInput.value = '';
+    pushTermLine(`dream-wasm ❯ ${raw}`, 'term-cobalt');
+    if (!raw || !wasm) return;
+    cmdHistory.push(raw);
+    cmdHistIdx = -1;
+
+    if (raw === 'help') {
+      pushTermLine('WASM kernel commands: info | undo | redo | snap | find <text> | stress [MB] | dream --version | dream -nw | theme | clear | help', 'term-muted');
+    } else if (raw === 'clear' || raw === 'cls') {
+      termHistory.innerHTML = '';
+    } else if (raw === 'info') {
+      pushTermLine(wasm.get_info_json(activeFile), 'term-green');
+    } else if (raw === 'undo') {
+      document.getElementById('wasm-undo-btn')!.click();
+    } else if (raw === 'redo') {
+      document.getElementById('wasm-redo-btn')!.click();
+    } else if (raw === 'snap' || raw === 'snapshot') {
+      document.getElementById('wasm-snap-btn')!.click();
+    } else if (raw.startsWith('find ')) {
+      const q = raw.slice(5);
+      pushTermLine(wasm.find_all_json(activeFile, q), 'term-amber');
+    } else if (raw === 'stress' || raw.startsWith('stress ')) {
+      const mb = Math.max(1, Math.min(16, Number(raw.split(/\s+/)[1] || 8) || 8));
+      selectFile('large');
+      runWasmLargeStress(mb);
+    } else if (raw === 'dream --version' || raw === 'dream -V') {
+      pushTermLine(wasm.version_banner(), 'term-green');
+    } else if (raw === 'dream -nw' || raw === 'dream --tui') {
+      setMode('tui');
+    } else if (raw === 'theme') {
+      toggleWorkbenchTheme();
+    } else {
+      pushTermLine(`Unknown kernel console command '${raw}'. Type 'help' for real WASM dream-kernel commands.`, 'term-amber');
+    }
+  });
+
+  // Command Center Palette
+  const paletteBackdrop = document.getElementById('palette-backdrop')!;
+  const paletteInput = document.getElementById('palette-input') as HTMLInputElement;
+  const paletteList = document.getElementById('palette-list')!;
+  const paletteEntries = [
+    { label: 'README.md', hint: 'ByteRope + comp-markdown', run: () => selectFile('readme') },
+    { label: 'large_8mb.log', hint: 'Generate 8 MiB ByteRope in WASM', run: () => selectFile('large') },
+    { label: 'metrics.csv', hint: 'comp-csv viewport', run: () => selectFile('csv') },
+    { label: 'binary.bin', hint: 'HexOnly raw bytes', run: () => selectFile('hex') },
+    { label: 'main.rs', hint: 'Kernel::find_bytes', run: () => selectFile('code') },
+    { label: '> Kernel: Take O(1) Snapshot', hint: 'Arc::clone', run: () => document.getElementById('wasm-snap-btn')!.click() },
+    { label: '> Kernel: Generate 8 MiB Buffer in WASM', hint: 'Stress test', run: () => { selectFile('large'); runWasmLargeStress(8); } },
+    { label: '> Switch to Terminal (-nw) View', hint: 'Live buffers', run: () => setMode('tui') },
+    { label: '> Switch to Desktop Layout', hint: 'Live buffers', run: () => setMode('ide') },
+    { label: '> Toggle Workbench Light / Dark Theme', hint: 'Workbench only', run: () => toggleWorkbenchTheme() },
+  ];
+
+  function renderPalette() {
+    const q = paletteInput.value.trim().toLowerCase();
+    const matches = paletteEntries.filter((e) => !q || e.label.toLowerCase().includes(q));
+    paletteList.innerHTML = '';
+    matches.forEach((m) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'palette-item';
+      b.innerHTML = `<span>${escapeHtml(m.label)}</span><span style="opacity:0.6">${escapeHtml(m.hint)}</span>`;
+      b.addEventListener('click', () => {
+        paletteBackdrop.hidden = true;
+        m.run();
+      });
+      paletteList.appendChild(b);
+    });
+  }
+
+  document.getElementById('open-palette-btn')!.addEventListener('click', () => {
+    paletteBackdrop.hidden = false;
+    paletteInput.value = '';
+    renderPalette();
+    if (!reducedMotion) {
+      const modal = paletteBackdrop.querySelector('.palette-modal');
+      if (modal) {
+        animate(modal, { opacity: [0, 1], y: [-10, 0], scale: [0.96, 1] }, { type: spring, stiffness: 520, damping: 32 });
+      }
+    }
+    paletteInput.focus();
+  });
+  paletteBackdrop.addEventListener('click', (e) => {
+    if (e.target === paletteBackdrop) paletteBackdrop.hidden = true;
+  });
+  paletteInput.addEventListener('input', renderPalette);
+  paletteInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') paletteBackdrop.hidden = true;
+    if (e.key === 'Enter') {
+      const first = paletteList.querySelector('button') as HTMLButtonElement | null;
+      first?.click();
+    }
+  });
+
+  // Mobile preview toggle (< 720px)
+  const mobBtnIde = document.getElementById('mob-btn-ide');
+  const mobBtnTui = document.getElementById('mob-btn-tui');
+  const mobSnap = document.getElementById('mob-snapshot');
+  mobBtnIde?.addEventListener('click', () => {
+    mobBtnIde.setAttribute('aria-pressed', 'true');
+    mobBtnTui?.setAttribute('aria-pressed', 'false');
+    if (mobSnap) {
+      mobSnap.textContent =
+        'DREAM DESKTOP IDE (GPUI 0.3.0)\n' +
+        '• Menubar, Command Center (Ctrl+P), Multi-caret\n' +
+        '• Six pure-Rust viewers: Markdown, CSV, PDF, JSON/TOML, Hex, Images\n' +
+        '• Multi-session ANSI Terminal (Ctrl+`)\n' +
+        '• Open on desktop (>= 720px) to drive live dream-kernel.wasm interactively';
+    }
+  });
+  mobBtnTui?.addEventListener('click', () => {
+    mobBtnIde?.setAttribute('aria-pressed', 'false');
+    mobBtnTui.setAttribute('aria-pressed', 'true');
+    if (mobSnap) {
+      mobSnap.textContent =
+        'DREAM EMBEDDED TUI (dream -nw)\n' +
+        '• Auto-launches over SSH / headless Linux\n' +
+        '• Folder Explorer, F4 Hex, F5 >64 MiB edit\n' +
+        '• QEmacs keybindings + scoped --lsp support';
+    }
+  });
+
+  // Boot the real Rust WebAssembly module!
+  async function bootWasm() {
+    try {
+      const modUrl = `${basePath}/wasm/dream_wasm_demo.js`;
+      const mod = await import(/* @vite-ignore */ modUrl);
+      await mod.default(`${basePath}/wasm/dream_wasm_demo_bg.wasm`);
+      wasm = new mod.DreamWasm();
+      bannerLabel.textContent = `LIVE WEBASSEMBLY · ${wasm.version_banner()} + comp-{markdown,csv,data}`;
+      renderMarkdownFromWasm(true);
+      renderLargeFromWasm();
+      renderCsvFromWasm();
+      renderHexFromWasm();
+      renderCodeFromWasm();
+      updateStatusBar();
+    } catch (err) {
+      bannerLabel.textContent = `WASM load error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  bootWasm();
+</script>

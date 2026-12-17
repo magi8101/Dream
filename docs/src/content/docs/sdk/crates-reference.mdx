@@ -1,0 +1,44 @@
+---
+title: Workspace Crates & Readers
+description: Complete inventory of every Dream crate, its stability boundary, and how each layer composes.
+---
+
+Dream is organized as a clean dependency DAG where every core crate enforces `#![forbid(unsafe_code)]`, zero `cc` build scripts, and MIT licensing. The hosted `/api/` Rustdoc covers the 4 core public API crates (`dream-sdk`, `dream-kernel`, `dream-buffer`, `dream-platform`).
+
+## Core & SDK Crates
+
+| Crate | Role | `wasm32` | Rustdoc |
+|---|---|:-:|---|
+| `dream-platform` | Cross-OS paths/URIs (`\\?\` stripping), single-pass atomic chunked writes, `O_NOFOLLOW`, `TrustedCommand`, `PlatformFs` | Yes | [`dream_platform`](/Dream/api/dream_platform/) |
+| `dream-buffer` | `ByteRope` (4 KiB CoW B-tree), `PagedFile` + `PieceTree` (`>64 MiB` / 1 GB+), charset auto-detect, `DRMJRN03` delta recovery, SHA-256 | Yes | [`dream_buffer`](/Dream/api/dream_buffer/) |
+| `dream-kernel` | In-process microkernel, generational handles, multi-workspace trust epochs, atomic multi-file edits, `KernelInbox`, decorations | Yes | [`dream_kernel`](/Dream/api/dream_kernel/) |
+| `comp-lsp` | Trust-gated, bounded-memory background LSP client (`DreamComponent`) | Native | — |
+| `dream-tui` | Cross-OS `ratatui` + `crossterm` terminal editor, Folder Explorer, Hex view, and reusable `cli::run_cli_with_config` | Native | — |
+| **`dream-sdk`** | **Curated single entry point** re-exporting stable APIs + runtime-agnostic `DreamRuntime` async GUI bridge | Yes (`no-default-features`) | [`dream_sdk`](/Dream/api/dream_sdk/) |
+
+## IDE Workbench & Pure-Rust Reader Components
+
+These workspace crates power Dream's Desktop IDE and can be consumed directly from a Git/path dependency when building a full custom IDE:
+
+| Crate | Purpose | Pure-Rust Backing Lib |
+|---|---|---|
+| `dream-workbench` | GUI-agnostic IDE state layer (tabs, Explorer tree, multi-caret, IME preedit, Find/Replace, `Ctrl+Shift+F` Workspace Search, themes, breakpoint machine, frame histogram) | `dream-sdk` |
+| `comp-markdown` | CommonMark + GFM block/inline AST for live Split Preview | `pulldown-cmark 0.13` |
+| `comp-csv` | Streaming RFC 4180 CSV/TSV viewport parser with delimiter detection & numeric alignment | `csv 1.4` |
+| `comp-pdf` | Paginated PDF metadata & text extraction | `lopdf 0.42` |
+| `comp-data` | Flattened JSON/TOML tree inspector & streaming 16-byte Hex formatter | `serde_json 1` + `toml 0.8` |
+| `dream-ui` | Unified `dream` flagship binary (GPUI `0.3.0` Desktop IDE + integrated terminal + embedded `dream-tui`) | `gpui 0.3.0` (isolated workspace) |
+
+## Feature Matrix for `dream-sdk`
+
+```toml
+# Full native SDK from GitHub v0.5.1 (core + workspace + extensibility + async + lsp + tui)
+# (Latest crates.io release is 0.4.1; v0.5.x is distributed via GitHub tags & Releases)
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1" }
+
+# Slim native GUI (no ratatui/crossterm)
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp"] }
+
+# WebAssembly (wasm32-unknown-unknown)
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1", default-features = false, features = ["core", "workspace", "extensibility"] }
+```

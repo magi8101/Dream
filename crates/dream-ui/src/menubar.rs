@@ -29,16 +29,18 @@ pub enum TopMenu {
     Selection,
     View,
     Go,
+    Terminal,
     Help,
 }
 
 impl TopMenu {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::File,
         Self::Edit,
         Self::Selection,
         Self::View,
         Self::Go,
+        Self::Terminal,
         Self::Help,
     ];
 
@@ -50,6 +52,7 @@ impl TopMenu {
             Self::Selection => "Selection",
             Self::View => "View",
             Self::Go => "Go",
+            Self::Terminal => "Terminal",
             Self::Help => "Help",
         }
     }
@@ -62,6 +65,7 @@ impl TopMenu {
             Self::Selection => "menubar-selection",
             Self::View => "menubar-view",
             Self::Go => "menubar-go",
+            Self::Terminal => "menubar-terminal",
             Self::Help => "menubar-help",
         }
     }
@@ -74,7 +78,8 @@ impl TopMenu {
             Self::Selection => 2,
             Self::View => 3,
             Self::Go => 4,
-            Self::Help => 5,
+            Self::Terminal => 5,
+            Self::Help => 6,
         }
     }
 
@@ -87,7 +92,8 @@ impl TopMenu {
             Self::Selection => 114.0,
             Self::View => 184.0,
             Self::Go => 228.0,
-            Self::Help => 264.0,
+            Self::Terminal => 262.0,
+            Self::Help => 328.0,
         }
     }
 
@@ -153,6 +159,11 @@ pub enum MenuAction {
     ShowActivity(ActivityView),
     TogglePreview,
     ToggleSplitPreview,
+    SplitEditor,
+    NewTerminal,
+    SplitTerminal,
+    ClearTerminal,
+    KillTerminal,
     Quit,
     AboutDream,
 }
@@ -448,6 +459,13 @@ pub fn build_menu_entries(app: &DreamApp, menu: TopMenu) -> Vec<MenuEntry> {
                 ),
                 action: MenuAction::WorkbenchCmd("view.toggleTerminal"),
             },
+            MenuEntry::Item {
+                label: "Split Editor Right".into(),
+                shortcut: "Ctrl+\\",
+                enabled: has_tab,
+                checked: Some(app.split_editor_buffer.is_some()),
+                action: MenuAction::SplitEditor,
+            },
             MenuEntry::Separator,
             MenuEntry::Item {
                 label: format!("Toggle {preview_name} View"),
@@ -532,6 +550,48 @@ pub fn build_menu_entries(app: &DreamApp, menu: TopMenu) -> Vec<MenuEntry> {
                 enabled: app.workbench.tabs.len() > 1,
                 checked: None,
                 action: MenuAction::PrevTab,
+            },
+        ],
+        TopMenu::Terminal => vec![
+            MenuEntry::Item {
+                label: "New Terminal".into(),
+                shortcut: "Ctrl+Shift+`",
+                enabled: true,
+                checked: None,
+                action: MenuAction::NewTerminal,
+            },
+            MenuEntry::Item {
+                label: "Split Terminal".into(),
+                shortcut: "Ctrl+Shift+5",
+                enabled: true,
+                checked: None,
+                action: MenuAction::SplitTerminal,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Toggle Terminal Panel".into(),
+                shortcut: "Ctrl+`",
+                enabled: true,
+                checked: Some(
+                    panel_visible
+                        && app.workbench.layout.panel_tab
+                            == dream_workbench::layout::PanelTab::Terminal,
+                ),
+                action: MenuAction::WorkbenchCmd("view.toggleTerminal"),
+            },
+            MenuEntry::Item {
+                label: "Clear Terminal".into(),
+                shortcut: "Ctrl+L",
+                enabled: true,
+                checked: None,
+                action: MenuAction::ClearTerminal,
+            },
+            MenuEntry::Item {
+                label: "Kill Active Terminal".into(),
+                shortcut: "",
+                enabled: true,
+                checked: None,
+                action: MenuAction::KillTerminal,
             },
         ],
         TopMenu::Help => vec![
@@ -641,13 +701,40 @@ pub fn execute_menu_action(
         MenuAction::ToggleSplitPreview => {
             app.toggle_active_split_preview_mode();
         }
+        MenuAction::SplitEditor => {
+            app.toggle_split_editor();
+        }
+        MenuAction::NewTerminal => {
+            app.open_new_terminal(window, cx);
+            return;
+        }
+        MenuAction::SplitTerminal => {
+            app.split_active_terminal(window, cx);
+            return;
+        }
+        MenuAction::ClearTerminal => {
+            app.terminal.active_mut().clear_screen();
+            app.workbench.layout.focus = FocusTarget::TerminalInput;
+        }
+        MenuAction::KillTerminal => {
+            let was_last = app.terminal.close_active();
+            if was_last {
+                app.workbench.layout.panel_visible = false;
+                app.workbench.layout.focus = FocusTarget::Editor;
+            } else {
+                app.workbench.layout.focus = FocusTarget::TerminalInput;
+            }
+        }
         MenuAction::Quit => {
             app.workbench.request_quit();
             app.process_effects(cx);
         }
         MenuAction::AboutDream => {
             app.show_toast(
-                "Dream v0.5.1 · Desktop IDE + Embedded TUI (`dream -nw`) · MIT".to_owned(),
+                format!(
+                    "Dream v{} · Desktop IDE + Embedded TUI (`dream -nw`) · MIT",
+                    crate::DREAM_VERSION
+                ),
                 false,
             );
         }

@@ -121,6 +121,15 @@ pub fn should_notify_update(current_tag: &str, latest_tag: &str, prefs: &UpdateP
 /// Returns a receiver that delivers at most one newer release tag (or closes silently
 /// when up-to-date, ignored, disabled, or offline). Never blocks startup or exit.
 pub fn spawn_background_update_check(prefs_path: PathBuf) -> Option<mpsc::Receiver<String>> {
+    spawn_background_update_check_for_version(prefs_path, env!("CARGO_PKG_VERSION"))
+}
+
+/// Same as [`spawn_background_update_check`], comparing against an explicit external
+/// `current_version` string (e.g., `"0.5.2"` or `"v0.5.2"` from a repo-root `VERSION` file).
+pub fn spawn_background_update_check_for_version(
+    prefs_path: PathBuf,
+    current_version: &str,
+) -> Option<mpsc::Receiver<String>> {
     if let Ok(val) = std::env::var("DREAM_NO_UPDATE_CHECK")
         && !val.is_empty()
         && val != "0"
@@ -131,7 +140,7 @@ pub fn spawn_background_update_check(prefs_path: PathBuf) -> Option<mpsc::Receiv
     if prefs.disabled {
         return None;
     }
-    let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let current_tag = normalize_version_tag(current_version);
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("dream-update-check".to_owned())
@@ -143,6 +152,15 @@ pub fn spawn_background_update_check(prefs_path: PathBuf) -> Option<mpsc::Receiv
             }
         });
     Some(rx)
+}
+
+fn normalize_version_tag(version: &str) -> String {
+    let trimmed = version.trim();
+    if trimmed.starts_with('v') {
+        trimmed.to_owned()
+    } else {
+        format!("v{trimmed}")
+    }
 }
 
 const REPO: &str = "magi8101/Dream";
@@ -432,11 +450,14 @@ fn curl_download_exclusive(url: &str, parent: &Path) -> Result<PathBuf, String> 
 }
 
 /// Executes `<binary_name> --update`: resolves the public GitHub `releases/latest` redirect
-/// (zero auth tokens), refuses downgrades, verifies `SHA256SUMS.txt`, and atomically
-/// replaces the current executable with the matching release asset for `binary_name`
-/// (`"dream"` or `"dream-tui"`).
-pub fn run_self_update_for(binary_name: &str) -> Result<(), String> {
-    let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+/// (zero auth tokens), refuses downgrades relative to `current_version`, verifies
+/// `SHA256SUMS.txt`, and atomically replaces the current executable with the matching
+/// release asset for `binary_name` (`"dream"` or `"dream-tui"`).
+pub fn run_self_update_with_version(
+    binary_name: &str,
+    current_version: &str,
+) -> Result<(), String> {
+    let current_tag = normalize_version_tag(current_version);
     eprintln!("Checking for updates (current: {current_tag})...");
 
     let latest_tag = resolve_latest_release_tag()?;
@@ -477,6 +498,11 @@ pub fn run_self_update_for(binary_name: &str) -> Result<(), String> {
         exe_path.display()
     );
     Ok(())
+}
+
+/// Executes `<binary_name> --update` comparing against `dream-tui`'s crate version.
+pub fn run_self_update_for(binary_name: &str) -> Result<(), String> {
+    run_self_update_with_version(binary_name, env!("CARGO_PKG_VERSION"))
 }
 
 /// Executes `dream-tui --update`: resolves the public GitHub `releases/latest` redirect

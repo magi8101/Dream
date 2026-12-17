@@ -11,7 +11,7 @@
 
 use crate::app::DreamApp;
 use crate::theme_bridge::{c, hsla_color};
-use dream_sdk::kernel::{LineText, PositionEncoding, TextPosition};
+use dream_sdk::kernel::{BufferId, LineText, PositionEncoding, TextPosition};
 use dream_workbench::editor_state::{FrameSample, ShapeCacheKey, cap_line_for_shaping};
 use dream_workbench::theme::metrics;
 use gpui::{
@@ -163,6 +163,9 @@ impl PaintedLineLayout {
 /// Custom GPUI [`Element`] that shapes and paints only the visible viewport rows.
 pub struct EditorCanvasElement {
     pub app: Entity<DreamApp>,
+    /// When `Some((buf_id, scroll_line))`, paints a secondary split editor pane for `buf_id`
+    /// without overwriting primary IME input handling or hit-test layout state.
+    pub secondary: Option<(BufferId, usize)>,
 }
 
 pub struct EditorPrepaintState {
@@ -242,29 +245,19 @@ impl Element for EditorCanvasElement {
             theme = app.workbench.theme;
             font_size_f32 = app.workbench.layout.editor_font_size;
             line_height_f32 = app.workbench.layout.line_height_px();
-            is_focused = app.focus_handle.is_focused(window)
-                && app.workbench.layout.focus == dream_workbench::layout::FocusTarget::Editor;
-            is_dragging_scrollbar = app.is_dragging_scrollbar();
-            is_hovering_scrollbar = app.is_hovering_scrollbar();
-            if app.workbench.find.visible && !app.workbench.find.query.is_empty() {
-                find_query = app.workbench.find.query.clone();
-                find_active_offset = app.workbench.find.last_match_offset;
-            } else {
+            if let Some((sec_buf, sec_scroll)) = self.secondary {
+                is_focused = false;
+                is_dragging_scrollbar = false;
+                is_hovering_scrollbar = false;
                 find_query = String::new();
                 find_active_offset = None;
-            }
-
-            if let Some(tab) = app.workbench.active_tab() {
-                scroll_x_px = tab.view.scroll_x_px;
-                selections = tab.view.selections.clone();
-                preedit = tab.view.preedit.clone();
+                scroll_x_px = 0.0;
+                selections = Vec::new();
+                preedit = None;
+                bracket_pair = None;
                 let visible_count =
                     ((f32::from(bounds.size.height) / line_height_f32).ceil() as usize).max(1) + 2;
-                let mut requested_scroll = tab.view.scroll_line;
-                let mut fetched = app
-                    .workbench
-                    .read_active_viewport(requested_scroll, visible_count);
-                if let Ok(info) = app.workbench.kernel.buffer_info(tab.buffer_id) {
+                if let Ok(info) = app.workbench.kernel.buffer_info(sec_buf) {
                     total_line_count = info.line_count.max(1);
                     total_byte_len = info.byte_len;
                     line_count_exact = info.line_count_exact;
@@ -273,13 +266,19 @@ impl Element for EditorCanvasElement {
                     total_byte_len = 0;
                     line_count_exact = true;
                 }
-                // If scrolled past true EOF (e.g., wheeling past EOF on a paged file),
-                // clamp cleanly to the last visible page so the viewport never flashes blank.
+                let mut requested_scroll = sec_scroll.min(total_line_count.saturating_sub(1));
+                let mut fetched = app
+                    .workbench
+                    .kernel
+                    .read_lines(sec_buf, None, requested_scroll, visible_count)
+                    .unwrap_or_default();
                 if fetched.is_empty() && requested_scroll > 0 && total_line_count > 0 {
                     requested_scroll = total_line_count.saturating_sub(1);
                     fetched = app
                         .workbench
-                        .read_active_viewport(requested_scroll, visible_count);
+                        .kernel
+                        .read_lines(sec_buf, None, requested_scroll, visible_count)
+                        .unwrap_or_default();
                 }
                 scroll_line = requested_scroll;
                 visible_lines = fetched;
@@ -287,7 +286,7 @@ impl Element for EditorCanvasElement {
                     .workbench
                     .kernel
                     .pos_to_byte(
-                        tab.buffer_id,
+                        sec_buf,
                         TextPosition {
                             line: scroll_line as u32,
                             col: 0,
@@ -295,37 +294,94 @@ impl Element for EditorCanvasElement {
                         PositionEncoding::Utf8Bytes,
                     )
                     .unwrap_or(0);
-                let primary = tab.view.primary();
-                active_line_idx = app
-                    .workbench
-                    .kernel
-                    .byte_to_pos(tab.buffer_id, primary.focus, PositionEncoding::Utf8Bytes)
-                    .map(|p| p.line as usize)
-                    .unwrap_or(0);
-                // Bounded ±8 KiB bracket-match scan around primary caret (O(1) even on 1 GiB files)
-                let win_start = primary.focus.saturating_sub(8 * 1024);
-                let win_end = primary.focus.saturating_add(8 * 1024).min(total_byte_len);
-                bracket_pair = if win_end > win_start {
-                    app.workbench
-                        .kernel
-                        .read_bytes(tab.buffer_id, None, win_start..win_end)
-                        .ok()
-                        .and_then(|bytes| find_matching_bracket(&bytes, win_start, primary.focus))
-                } else {
-                    None
-                };
+                active_line_idx = usize::MAX;
             } else {
-                scroll_line = 0;
-                scroll_x_px = 0.0;
-                selections = Vec::new();
-                preedit = None;
-                visible_lines = Vec::new();
-                first_visible_byte_start = 0;
-                active_line_idx = 0;
-                total_line_count = 1;
-                total_byte_len = 0;
-                line_count_exact = true;
-                bracket_pair = None;
+                is_focused = app.focus_handle.is_focused(window)
+                    && app.workbench.layout.focus == dream_workbench::layout::FocusTarget::Editor;
+                is_dragging_scrollbar = app.is_dragging_scrollbar();
+                is_hovering_scrollbar = app.is_hovering_scrollbar();
+                if app.workbench.find.visible && !app.workbench.find.query.is_empty() {
+                    find_query = app.workbench.find.query.clone();
+                    find_active_offset = app.workbench.find.last_match_offset;
+                } else {
+                    find_query = String::new();
+                    find_active_offset = None;
+                }
+
+                if let Some(tab) = app.workbench.active_tab() {
+                    scroll_x_px = tab.view.scroll_x_px;
+                    selections = tab.view.selections.clone();
+                    preedit = tab.view.preedit.clone();
+                    let visible_count =
+                        ((f32::from(bounds.size.height) / line_height_f32).ceil() as usize).max(1)
+                            + 2;
+                    let mut requested_scroll = tab.view.scroll_line;
+                    let mut fetched = app
+                        .workbench
+                        .read_active_viewport(requested_scroll, visible_count);
+                    if let Ok(info) = app.workbench.kernel.buffer_info(tab.buffer_id) {
+                        total_line_count = info.line_count.max(1);
+                        total_byte_len = info.byte_len;
+                        line_count_exact = info.line_count_exact;
+                    } else {
+                        total_line_count = 1;
+                        total_byte_len = 0;
+                        line_count_exact = true;
+                    }
+                    // If scrolled past true EOF (e.g., wheeling past EOF on a paged file),
+                    // clamp cleanly to the last visible page so the viewport never flashes blank.
+                    if fetched.is_empty() && requested_scroll > 0 && total_line_count > 0 {
+                        requested_scroll = total_line_count.saturating_sub(1);
+                        fetched = app
+                            .workbench
+                            .read_active_viewport(requested_scroll, visible_count);
+                    }
+                    scroll_line = requested_scroll;
+                    visible_lines = fetched;
+                    first_visible_byte_start = app
+                        .workbench
+                        .kernel
+                        .pos_to_byte(
+                            tab.buffer_id,
+                            TextPosition {
+                                line: scroll_line as u32,
+                                col: 0,
+                            },
+                            PositionEncoding::Utf8Bytes,
+                        )
+                        .unwrap_or(0);
+                    let primary = tab.view.primary();
+                    active_line_idx = app
+                        .workbench
+                        .kernel
+                        .byte_to_pos(tab.buffer_id, primary.focus, PositionEncoding::Utf8Bytes)
+                        .map(|p| p.line as usize)
+                        .unwrap_or(0);
+                    // Bounded ±8 KiB bracket-match scan around primary caret (O(1) even on 1 GiB files)
+                    let win_start = primary.focus.saturating_sub(8 * 1024);
+                    let win_end = primary.focus.saturating_add(8 * 1024).min(total_byte_len);
+                    bracket_pair = if win_end > win_start {
+                        app.workbench
+                            .kernel
+                            .read_bytes(tab.buffer_id, None, win_start..win_end)
+                            .ok()
+                            .and_then(|bytes| find_matching_bracket(&bytes, win_start, primary.focus))
+                    } else {
+                        None
+                    };
+                } else {
+                    scroll_line = 0;
+                    scroll_x_px = 0.0;
+                    selections = Vec::new();
+                    preedit = None;
+                    visible_lines = Vec::new();
+                    first_visible_byte_start = 0;
+                    active_line_idx = 0;
+                    total_line_count = 1;
+                    total_byte_len = 0;
+                    line_count_exact = true;
+                    bracket_pair = None;
+                }
             }
         }
 
@@ -798,12 +854,14 @@ impl Element for EditorCanvasElement {
         cx: &mut App,
     ) {
         let paint_start = Instant::now();
-        let focus_handle = self.app.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.app.clone()),
-            cx,
-        );
+        if self.secondary.is_none() {
+            let focus_handle = self.app.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.app.clone()),
+                cx,
+            );
+        }
 
         let _ = prepaint.gutter_width;
         for quad in prepaint.bg_quads.drain(..) {
@@ -836,23 +894,25 @@ impl Element for EditorCanvasElement {
             window.paint_quad(quad);
         }
 
-        let paint_us = paint_start.elapsed().as_micros() as u64;
-        let sample = FrameSample {
-            shape_us: prepaint.shape_us,
-            layout_us: prepaint.layout_us,
-            paint_us,
-        };
-        let layouts = std::mem::take(&mut prepaint.painted_layouts);
-        let vis_rows = prepaint.visible_rows;
-        let gutter_w = f32::from(prepaint.gutter_width);
-        let first_byte = prepaint.first_visible_byte;
-        self.app.update(cx, |app, _cx| {
-            app.painted_lines = layouts;
-            app.last_editor_bounds = Some(bounds);
-            app.last_visible_rows = vis_rows;
-            app.last_gutter_width_px = gutter_w;
-            app.last_first_visible_byte = first_byte;
-            app.workbench.record_frame_timing(sample);
-        });
+        if self.secondary.is_none() {
+            let paint_us = paint_start.elapsed().as_micros() as u64;
+            let sample = FrameSample {
+                shape_us: prepaint.shape_us,
+                layout_us: prepaint.layout_us,
+                paint_us,
+            };
+            let layouts = std::mem::take(&mut prepaint.painted_layouts);
+            let vis_rows = prepaint.visible_rows;
+            let gutter_w = f32::from(prepaint.gutter_width);
+            let first_byte = prepaint.first_visible_byte;
+            self.app.update(cx, |app, _cx| {
+                app.painted_lines = layouts;
+                app.last_editor_bounds = Some(bounds);
+                app.last_visible_rows = vis_rows;
+                app.last_gutter_width_px = gutter_w;
+                app.last_first_visible_byte = first_byte;
+                app.workbench.record_frame_timing(sample);
+            });
+        }
     }
 }

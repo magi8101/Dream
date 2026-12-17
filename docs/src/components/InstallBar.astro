@@ -1,0 +1,120 @@
+---
+import fs from 'node:fs';
+const version = fs.readFileSync(new URL('../../../VERSION', import.meta.url), 'utf8').trim();
+const tag = `v${version}`;
+---
+<section class="section" id="install" data-dream-tag={tag}>
+  <div class="container">
+    <div class="install-layout">
+      <div class="changelog-col">
+        <h2>What shipped in {tag}</h2>
+        <ul class="changelog-list">
+          <li><strong>Desktop crash recovery (<code>DRMJRN03</code>):</strong> every unsaved GUI edit flushes byte deltas off-thread on the reserved durable lane (survives <code>SIGKILL</code>) with an in-editor <strong>Recover / Discard</strong> banner shared with <code>dream -nw</code>.</li>
+          <li><strong>Real cross-OS PTY &amp; split terminals:</strong> persistent OS shell (<code>portable-pty</code> + <code>vt100</code>, GPU-painted canvas) supporting <code>vim</code>/<code>htop</code>/<code>python3</code>, up to 4 side-by-side split panes (<code>Ctrl+Shift+5</code>), right-side terminal sidebar, and a <code>Terminal</code> top menu.</li>
+          <li><strong>Side-by-side split editor &amp; VS Code vector icons:</strong> press <code>Ctrl+\</code> to edit two files side-by-side, plus crisp HiDPI SVG icons across the Activity Bar, Titlebar, Explorer, Terminal toolbar, and Status Bar.</li>
+          <li><strong>One-line cross-OS PATH installers &amp; single <code>VERSION</code>:</strong> SHA-256 verified <code>install.sh</code> (<code>bash</code>/<code>zsh</code>/<code>fish</code> + Linux desktop entry) and <code>install.ps1</code> (Windows User PATH), plus unified <code>dream --update</code>.</li>
+        </ul>
+      </div>
+
+      <div class="install-col">
+        <h2>Get {tag}</h2>
+        <div class="install-card">
+          <div class="install-tabs" role="tablist">
+            <button type="button" class="install-tab" role="tab" data-os="linux" aria-selected="true">Linux x86_64</button>
+            <button type="button" class="install-tab" role="tab" data-os="macos-arm" aria-selected="false">macOS Apple Silicon</button>
+            <button type="button" class="install-tab" role="tab" data-os="macos-x64" aria-selected="false">macOS Intel</button>
+            <button type="button" class="install-tab" role="tab" data-os="windows" aria-selected="false">Windows x64</button>
+          </div>
+          <div class="install-body">
+            <div class="install-cmd-row">
+              <code id="install-cmd"></code>
+              <button type="button" class="mini-pill" id="install-copy-btn">Copy</button>
+            </div>
+            <div class="install-meta">
+              <span id="install-note">Installs to ~/.local/bin/dream, verifies SHA-256, and adds Dream to your shell PATH (bash, zsh, fish).</span>
+              <span style="display:flex;gap:12px;flex-wrap:wrap">
+                <a id="install-script-link" href="/Dream/install.sh" target="_blank" rel="noopener">
+                  Inspect script ↗
+                </a>
+                <a id="install-direct-link" href={`https://github.com/magi8101/Dream/releases/download/${tag}/dream-${tag}-x86_64-linux.tar.gz`} target="_blank" rel="noopener">
+                  Download archive ↗
+                </a>
+                <a href={`https://github.com/magi8101/Dream/releases/download/${tag}/SHA256SUMS.txt`} target="_blank" rel="noopener">
+                  SHA256SUMS.txt ↗
+                </a>
+                <a href={`https://github.com/magi8101/Dream/releases/tag/${tag}`} target="_blank" rel="noopener">
+                  {tag} release ↗
+                </a>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const section = document.getElementById('install')!;
+  const tag = section.getAttribute('data-dream-tag') || 'v0.5.1';
+  const baseUrl = `https://github.com/magi8101/Dream/releases/download/${tag}`;
+  const siteUrl = 'https://magi8101.github.io/Dream';
+  const osConfigs: Record<string, { cmd: string; note: string; href: string; scriptHref: string }> = {
+    linux: {
+      cmd: `curl -fsSL ${siteUrl}/install.sh | sh`,
+      note: 'Verifies SHA-256, installs to ~/.local/bin/dream, adds to bash/zsh/fish PATH, and creates a desktop entry. Run dream --update anytime.',
+      href: `${baseUrl}/dream-${tag}-x86_64-linux.tar.gz`,
+      scriptHref: '/Dream/install.sh',
+    },
+    'macos-arm': {
+      cmd: `curl -fsSL ${siteUrl}/install.sh | sh`,
+      note: 'Apple Silicon (M1–M4) Metal GPU IDE + embedded dream -nw. Verifies SHA-256 and adds ~/.local/bin to zsh/bash PATH.',
+      href: `${baseUrl}/dream-${tag}-aarch64-macos.tar.gz`,
+      scriptHref: '/Dream/install.sh',
+    },
+    'macos-x64': {
+      cmd: `curl -fsSL ${siteUrl}/install.sh | sh`,
+      note: 'Intel macOS Metal GPU IDE + embedded dream -nw. Verifies SHA-256 and adds ~/.local/bin to zsh/bash PATH.',
+      href: `${baseUrl}/dream-${tag}-x86_64-macos.tar.gz`,
+      scriptHref: '/Dream/install.sh',
+    },
+    windows: {
+      cmd: `irm ${siteUrl}/install.ps1 | iex`,
+      note: 'Verifies SHA-256, installs to %LOCALAPPDATA%\\Programs\\Dream\\dream.exe, and adds it to User PATH immediately (no Admin required).',
+      href: `${baseUrl}/dream-${tag}-x86_64-windows.zip`,
+      scriptHref: '/Dream/install.ps1',
+    },
+  };
+
+  const cmdEl = document.getElementById('install-cmd')!;
+  const noteEl = document.getElementById('install-note')!;
+  const linkEl = document.getElementById('install-direct-link') as HTMLAnchorElement;
+  const scriptEl = document.getElementById('install-script-link') as HTMLAnchorElement;
+  const copyBtn = document.getElementById('install-copy-btn')!;
+
+  function setOs(os: string) {
+    const cfg = osConfigs[os] || osConfigs.linux;
+    document.querySelectorAll('#install .install-tab').forEach((el) => {
+      el.setAttribute('aria-selected', String(el.getAttribute('data-os') === os));
+    });
+    cmdEl.textContent = cfg.cmd;
+    noteEl.textContent = cfg.note;
+    linkEl.href = cfg.href;
+    scriptEl.href = cfg.scriptHref;
+  }
+
+  document.querySelectorAll('#install .install-tab').forEach((btn) => {
+    btn.addEventListener('click', () => setOs(btn.getAttribute('data-os')!));
+  });
+
+  copyBtn.addEventListener('click', () => {
+    navigator.clipboard?.writeText(cmdEl.textContent || '');
+    copyBtn.textContent = 'Copied';
+    setTimeout(() => (copyBtn.textContent = 'Copy'), 1200);
+  });
+
+  const ua = navigator.userAgent.toLowerCase();
+  if (ua.includes('win')) setOs('windows');
+  else if (ua.includes('mac')) setOs('macos-arm');
+  else setOs('linux');
+</script>

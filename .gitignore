@@ -1,12 +1,25 @@
-# Rust build artifacts
+# Rust & release build artifacts
 target/
+dist/
 **/*.rs.bk
+*.old
 
-# OS & editor files
+# Docs site & WASM build artifacts
+docs/node_modules/
+docs/dist/
+docs/.astro/
+docs/public/wasm/
+docs/wasm-dream/target/
+docs/wasm-dream/pkg/
+
+# OS, secrets, logs & editor files
 .DS_Store
 Thumbs.db
 *.swp
 *.swo
+*.log
+.env
+.env.*
 .vscode/
 .idea/
 
@@ -16,4 +29,5 @@ CLAUDE.md
 GEMINI.md
 .agents/
 .claude/
+.gemini/
 .superpowers/

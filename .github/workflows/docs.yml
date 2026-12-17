@@ -1,0 +1,64 @@
+name: Deploy Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "crates/dream-sdk/src/**"
+      - "crates/dream-kernel/src/**"
+      - "crates/dream-buffer/src/**"
+      - "crates/dream-platform/src/**"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "docs/package-lock.json"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@wasm-pack
+      - name: Build Dream WebAssembly kernel for live browser playground
+        run: wasm-pack build docs/wasm-dream --target web --out-dir ../public/wasm --release --no-opt
+      - name: Install docs dependencies
+        working-directory: docs
+        run: npm ci
+      - name: Build Astro Starlight docs site
+        working-directory: docs
+        run: npm run build
+      - name: Build Rust API reference (cargo doc)
+        run: |
+          cargo doc --no-deps -p dream-sdk -p dream-kernel -p dream-buffer -p dream-platform
+          mkdir -p docs/dist/api
+          cp -r target/doc/* docs/dist/api/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,74 @@
+---
+title: Installation & Self-Update
+description: Download the unified Dream binary for Linux, macOS, or Windows and keep it up to date with SHA-256 verification.
+---
+
+Dream ships as **one unified, Sigstore-attested binary (`dream`)** containing both the native GPUI Desktop IDE (with integrated terminal and pure-Rust readers) and the embedded `dream-tui` terminal editor.
+
+## One-Line Installer (Recommended — Adds `dream` to PATH)
+
+No `sudo` or Administrator UAC prompt is required. Both installers automatically resolve the latest GitHub Release, **verify its SHA-256 checksum** against `SHA256SUMS.txt`, and wire `dream` into your shell PATH so you can run `dream .` or `dream -nw` from any directory.
+
+### Linux & macOS (`bash`, `zsh`, `fish`, `sh`)
+
+```bash
+curl -fsSL https://magi8101.github.io/Dream/install.sh | sh
+```
+
+- Installs to `~/.local/bin/dream` (override with `DREAM_INSTALL_DIR` or `--dir`).
+- Idempotently adds `~/.local/bin` to `~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile` when not already on `$PATH` (opt out with `--no-modify-path`).
+- On Linux desktops, also registers `~/.local/share/applications/dream.desktop` so Dream shows up in your app launcher.
+- Uninstall anytime: `curl -fsSL https://magi8101.github.io/Dream/install.sh | sh -s -- --uninstall`.
+
+### Windows x64 (PowerShell, CMD & Windows Terminal)
+
+```powershell
+irm https://magi8101.github.io/Dream/install.ps1 | iex
+```
+
+- Installs to `%LOCALAPPDATA%\Programs\Dream\dream.exe` and verifies SHA-256 via `Get-FileHash`.
+- Adds the folder permanently to your **User `PATH`** and refreshes the current PowerShell session so `dream` works immediately.
+- Uninstall anytime: `& ([scriptblock]::Create((irm https://magi8101.github.io/Dream/install.ps1))) -Uninstall`.
+
+## Manual Prebuilt Releases (v0.5.2)
+
+Prefer downloading directly without running a script? Grab the signed asset from [GitHub Releases](https://github.com/magi8101/Dream/releases/tag/v0.5.2):
+
+| Platform | Binary | Archive |
+|---|---|---|
+| Linux x86_64 (Wayland + X11) | `dream-v0.5.2-x86_64-linux` | `.tar.gz` |
+| macOS Apple Silicon (M1–M4) | `dream-v0.5.2-aarch64-macos` | `.tar.gz` |
+| macOS Intel | `dream-v0.5.2-x86_64-macos` | `.tar.gz` |
+| Windows x64 | `dream-v0.5.2-x86_64-windows.exe` | `.zip` |
+
+### Verify Checksum Manually
+
+```bash
+curl -fsSLO https://github.com/magi8101/Dream/releases/download/v0.5.2/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+## Built-in Self-Updater (`dream --update`)
+
+Because Dream ships as **one unified executable**, running `dream --update` replaces the **entire binary in-place** — updating the GPUI desktop IDE, embedded `dream -nw` TUI, kernel, pure-Rust readers, and integrated terminal together in one atomic step. It verifies `SHA256SUMS.txt` over HTTPS/TLS 1.2+, refuses SemVer downgrades, and requires zero auth tokens:
+
+```bash
+dream --update
+```
+
+You can manage background update checks anytime:
+
+```bash
+dream --no-update-check        # Skip for this launch
+dream --disable-update-check   # Permanently disable
+dream --enable-update-check    # Re-enable
+```
+
+## Building from Source
+
+Core crates (`dream-platform` through `dream-sdk`) require Rust `1.88+` (Edition 2024). The unified GPUI desktop binary (`crates/dream-ui`) requires Rust `1.100+` (the MSRV of `gpui 0.3.0`). On Ubuntu/Debian, install display dev libraries first:
+
+```bash
+sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev pkg-config
+cargo build --release --manifest-path crates/dream-ui/Cargo.toml --features wayland,x11
+```

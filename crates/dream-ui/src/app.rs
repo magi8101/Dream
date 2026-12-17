@@ -15,6 +15,7 @@
 use crate::editor_canvas::{
     EditorCanvasElement, PaintedLineLayout, SCROLLBAR_WIDTH_PX, scrollbar_geometry,
 };
+use crate::icons::{Icon, icon_svg, icon_svg_group_hover};
 use crate::menubar::{
     MenubarState, activate_selected_menu_item, move_menu_selection, render_menubar_buttons,
     render_menubar_dropdown,
@@ -23,7 +24,7 @@ use crate::readers::{
     ReaderKind, ReaderViewState, TabViewMode, detect_reader_kind, flip_pdf_page,
     render_reader_pane,
 };
-use crate::terminal::{SubmitOutcome, TerminalManager};
+use crate::terminal::{ArrowDir, TerminalCanvasElement, TerminalManager};
 use crate::theme_bridge::c;
 use dream_sdk::async_api::RedrawCoalescer;
 use dream_sdk::buffer::Editability;
@@ -36,8 +37,8 @@ use gpui::{
     App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, EntityInputHandler,
     ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, Role, ScrollDelta,
-    ScrollEvent, ScrollHandle, ShapedLine, SharedString, Task, UTF16Selection, Window, actions,
-    div, point, prelude::*, px,
+    ScrollEvent, ShapedLine, SharedString, Task, UTF16Selection, Window, actions, div, point,
+    prelude::*, px,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -76,6 +77,9 @@ actions!(
         ToggleSidebar,
         TogglePanel,
         ToggleTerminal,
+        NewTerminal,
+        SplitTerminal,
+        SplitEditor,
         TogglePreview,
         ToggleSplitPreview,
         CommandPalette,
@@ -198,6 +202,12 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-j", TogglePanel, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("cmd-`", ToggleTerminal, None),
+        KeyBinding::new("ctrl-shift-`", NewTerminal, None),
+        KeyBinding::new("cmd-shift-`", NewTerminal, None),
+        KeyBinding::new("ctrl-shift-5", SplitTerminal, None),
+        KeyBinding::new("cmd-shift-5", SplitTerminal, None),
+        KeyBinding::new("ctrl-\\", SplitEditor, None),
+        KeyBinding::new("cmd-\\", SplitEditor, None),
         KeyBinding::new("ctrl-shift-v", TogglePreview, None),
         KeyBinding::new("cmd-shift-v", TogglePreview, None),
         KeyBinding::new("ctrl-alt-v", ToggleSplitPreview, None),
@@ -327,9 +337,13 @@ pub struct DreamApp {
     context_menu: Option<ContextMenuState>,
     pub reader_states: HashMap<BufferId, ReaderViewState>,
     pub split_ratio: f32,
+    pub split_editor_buffer: Option<BufferId>,
+    pub split_editor_active_right: bool,
+    pub split_editor_scroll: usize,
+    split_editor_scroll_accum: f32,
+    pub panel_maximized: bool,
     pub menubar: MenubarState,
     pub terminal: TerminalManager,
-    terminal_scroll: ScrollHandle,
     editor_scroll_accum: f32,
     explorer_scroll_accum: f32,
     pub wake_count: usize,
@@ -365,9 +379,6 @@ impl DreamApp {
                         app.wake_count = app.wake_count.saturating_add(1);
                         let wb_changed = app.workbench.drain_completions();
                         let term_changed = app.terminal.drain_events();
-                        if term_changed {
-                            app.scroll_terminal_to_bottom();
-                        }
                         if wb_changed {
                             app.process_effects(cx);
                         }
@@ -400,18 +411,18 @@ impl DreamApp {
             context_menu: None,
             reader_states: HashMap::new(),
             split_ratio: 0.5,
+            split_editor_buffer: None,
+            split_editor_active_right: false,
+            split_editor_scroll: 0,
+            split_editor_scroll_accum: 0.0,
+            panel_maximized: false,
             menubar: MenubarState::default(),
             terminal,
-            terminal_scroll: ScrollHandle::new(),
             editor_scroll_accum: 0.0,
             explorer_scroll_accum: 0.0,
             wake_count: 0,
             _wake_task: wake_task,
         }
-    }
-
-    pub fn scroll_terminal_to_bottom(&self) {
-        self.terminal_scroll.set_offset(point(px(0.0), px(-1_000_000.0)));
     }
 
     pub fn reader_state(&self, id: BufferId) -> Option<&ReaderViewState> {
@@ -455,6 +466,12 @@ impl DreamApp {
     fn prune_reader_states(&mut self) {
         let open_ids: Vec<BufferId> = self.workbench.tabs.iter().map(|t| t.buffer_id).collect();
         self.reader_states.retain(|id, _| open_ids.contains(id));
+        if let Some(sec_id) = self.split_editor_buffer
+            && !open_ids.contains(&sec_id)
+        {
+            self.split_editor_buffer = None;
+            self.split_editor_active_right = false;
+        }
     }
 
     pub fn prune_reader_states_pub(&mut self) {
@@ -1024,6 +1041,14 @@ impl DreamApp {
     }
 
     fn on_toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
+        // Ctrl+Shift+V inside Terminal pastes into the PTY (standard Linux terminal shortcut)
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.terminal.active_mut().paste_text(&text);
+                cx.notify();
+            }
+            return;
+        }
         self.toggle_active_preview_mode();
         cx.notify();
     }
@@ -1055,12 +1080,22 @@ impl DreamApp {
     }
 
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().write_bytes(b"\x1a");
+            cx.notify();
+            return;
+        }
         self.workbench.undo();
         self.sync_caret_scroll();
         cx.notify();
     }
 
     fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().write_bytes(b"\x19");
+            cx.notify();
+            return;
+        }
         self.workbench.redo();
         self.sync_caret_scroll();
         cx.notify();
@@ -1068,15 +1103,7 @@ impl DreamApp {
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            if self.terminal.active_mut().interrupt() {
-                self.scroll_terminal_to_bottom();
-            } else {
-                let out = self.terminal.active().recent_plain_output();
-                if !out.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(out));
-                    self.show_toast("Copied terminal output".to_owned(), false);
-                }
-            }
+            self.terminal.active_mut().write_bytes(b"\x03");
             cx.notify();
             return;
         }
@@ -1125,7 +1152,7 @@ impl DreamApp {
                     .push_str(&text.replace('\n', " "));
             }
             FocusTarget::TerminalInput => {
-                self.terminal.active_mut().insert_str(&text);
+                self.terminal.active_mut().paste_text(&text);
             }
             FocusTarget::CommandPalette => {
                 self.workbench
@@ -1152,7 +1179,7 @@ impl DreamApp {
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().move_home();
+            self.terminal.active_mut().write_bytes(b"\x01");
             cx.notify();
             return;
         }
@@ -1189,6 +1216,11 @@ impl DreamApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().write_bytes(b"\x04");
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             self.workbench.select_next_occurrence();
             self.sync_caret_scroll();
@@ -1198,7 +1230,7 @@ impl DreamApp {
 
     fn on_select_line(&mut self, _: &SelectLine, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().clear();
+            self.terminal.active_mut().clear_screen();
             cx.notify();
             return;
         }
@@ -1250,12 +1282,127 @@ impl DreamApp {
         cx.notify();
     }
 
-    fn on_toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workbench.toggle_terminal();
         self.terminal
             .set_default_cwd(self.workbench.workspace_root.clone());
+        if self.workbench.layout.panel_visible
+            && self.workbench.layout.panel_tab == PanelTab::Terminal
+        {
+            self.terminal.ensure_active_spawned();
+        }
         window.focus(&self.focus_handle, cx);
-        self.scroll_terminal_to_bottom();
+        cx.notify();
+    }
+
+    fn on_toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_terminal_panel(window, cx);
+    }
+
+    pub fn open_new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal
+            .set_default_cwd(self.workbench.workspace_root.clone());
+        self.workbench.layout.panel_visible = true;
+        self.workbench.layout.panel_tab = PanelTab::Terminal;
+        self.workbench.layout.focus = FocusTarget::TerminalInput;
+        self.terminal.new_session();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn split_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal
+            .set_default_cwd(self.workbench.workspace_root.clone());
+        self.workbench.layout.panel_visible = true;
+        self.workbench.layout.panel_tab = PanelTab::Terminal;
+        self.workbench.layout.focus = FocusTarget::TerminalInput;
+        self.terminal.ensure_active_spawned();
+        self.terminal.split_active_group();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_split_editor(&mut self) {
+        if self.split_editor_buffer.is_some() {
+            self.split_editor_buffer = None;
+            self.split_editor_active_right = false;
+            self.split_editor_scroll = 0;
+            return;
+        }
+        let Some(active_tab) = self.workbench.active_tab() else {
+            return;
+        };
+        let active_id = active_tab.buffer_id;
+        let active_scroll = active_tab.view.scroll_line;
+        // Prefer an adjacent open tab so splitting immediately shows two different files;
+        // if only one tab is open, split the same buffer side-by-side for comparing two regions.
+        let secondary_id = self
+            .workbench
+            .tabs
+            .iter()
+            .find(|t| t.buffer_id != active_id)
+            .map(|t| t.buffer_id)
+            .unwrap_or(active_id);
+        let secondary_scroll = self
+            .workbench
+            .tabs
+            .iter()
+            .find(|t| t.buffer_id == secondary_id)
+            .map(|t| t.view.scroll_line)
+            .unwrap_or(active_scroll);
+        // Exit reader SplitPreview if active so the two split modes stay mutually clean
+        if let Some(rs) = self.reader_states.get_mut(&active_id)
+            && rs.mode == TabViewMode::SplitPreview
+        {
+            rs.mode = TabViewMode::Editor;
+        }
+        self.split_editor_buffer = Some(secondary_id);
+        self.split_editor_active_right = false;
+        self.split_editor_scroll = secondary_scroll;
+        self.workbench.layout.focus = FocusTarget::Editor;
+    }
+
+    pub fn focus_secondary_editor_pane(&mut self) {
+        let Some(sec_id) = self.split_editor_buffer else {
+            return;
+        };
+        let Some(prev_active_tab) = self.workbench.active_tab() else {
+            return;
+        };
+        let prev_active_id = prev_active_tab.buffer_id;
+        let prev_active_scroll = prev_active_tab.view.scroll_line;
+        let target_scroll = self.split_editor_scroll;
+
+        // Swap which pane is active so both left and right panes are 100% live-editable!
+        self.split_editor_buffer = Some(prev_active_id);
+        self.split_editor_scroll = prev_active_scroll;
+        self.split_editor_active_right = !self.split_editor_active_right;
+
+        if let Some(idx) = self
+            .workbench
+            .tabs
+            .iter()
+            .position(|t| t.buffer_id == sec_id)
+        {
+            self.workbench.active_tab = idx;
+            if let Some(tab) = self.workbench.active_tab_mut() {
+                tab.view.scroll_line = target_scroll;
+            }
+        }
+        self.workbench.layout.focus = FocusTarget::Editor;
+    }
+
+    fn on_new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_terminal(window, cx);
+    }
+
+    fn on_split_terminal(&mut self, _: &SplitTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_active_terminal(window, cx);
+    }
+
+    fn on_split_editor(&mut self, _: &SplitEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_split_editor();
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -1319,7 +1466,7 @@ impl DreamApp {
             return;
         }
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.workbench.layout.focus = FocusTarget::Editor;
+            self.terminal.active_mut().write_bytes(b"\x1b");
             cx.notify();
             return;
         }
@@ -1353,7 +1500,7 @@ impl DreamApp {
                 self.workbench.workspace_search_query.pop();
             }
             FocusTarget::TerminalInput => {
-                self.terminal.active_mut().backspace();
+                self.terminal.active_mut().write_bytes(b"\x7f");
             }
             FocusTarget::CommandPalette => {
                 if self.workbench.palette_query.is_empty() {
@@ -1384,7 +1531,7 @@ impl DreamApp {
 
     fn on_word_backspace(&mut self, _: &WordBackspace, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().delete_word_back();
+            self.terminal.active_mut().write_bytes(b"\x17");
             cx.notify();
             return;
         }
@@ -1397,7 +1544,7 @@ impl DreamApp {
 
     fn on_delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().delete_forward();
+            self.terminal.active_mut().write_bytes(b"\x1b[3~");
             cx.notify();
             return;
         }
@@ -1470,18 +1617,7 @@ impl DreamApp {
                 self.workbench.run_workspace_search();
             }
             FocusTarget::TerminalInput => {
-                let outcome = self.terminal.active_mut().submit();
-                if outcome == SubmitOutcome::ExitSession {
-                    let active = self.terminal.active;
-                    let closed_last = self.terminal.close_session(active);
-                    if closed_last {
-                        self.workbench.layout.panel_visible = false;
-                        self.workbench.layout.dismiss_overlay();
-                        self.workbench.layout.focus = FocusTarget::Editor;
-                    }
-                } else {
-                    self.scroll_terminal_to_bottom();
-                }
+                self.terminal.active_mut().write_bytes(b"\r");
             }
             _ => {
                 self.workbench.insert_text("\n", false);
@@ -1502,8 +1638,7 @@ impl DreamApp {
                 cx.notify();
             }
             FocusTarget::TerminalInput => {
-                self.terminal.active_mut().tab_complete();
-                self.scroll_terminal_to_bottom();
+                self.terminal.active_mut().write_bytes(b"\t");
                 cx.notify();
             }
             FocusTarget::Editor => {
@@ -1530,7 +1665,7 @@ impl DreamApp {
             return;
         }
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().move_left();
+            self.terminal.active_mut().send_arrow(ArrowDir::Left);
             cx.notify();
             return;
         }
@@ -1552,7 +1687,7 @@ impl DreamApp {
             return;
         }
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().move_right();
+            self.terminal.active_mut().send_arrow(ArrowDir::Right);
             cx.notify();
             return;
         }
@@ -1633,7 +1768,7 @@ impl DreamApp {
                 cx.notify();
             }
             FocusTarget::TerminalInput => {
-                self.terminal.active_mut().history_prev();
+                self.terminal.active_mut().send_arrow(ArrowDir::Up);
                 cx.notify();
             }
             FocusTarget::Editor => {
@@ -1672,7 +1807,7 @@ impl DreamApp {
                 cx.notify();
             }
             FocusTarget::TerminalInput => {
-                self.terminal.active_mut().history_next();
+                self.terminal.active_mut().send_arrow(ArrowDir::Down);
                 cx.notify();
             }
             FocusTarget::Editor => {
@@ -1702,7 +1837,7 @@ impl DreamApp {
 
     fn on_home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().move_home();
+            self.terminal.active_mut().write_bytes(b"\x1b[H");
             cx.notify();
             return;
         }
@@ -1715,7 +1850,7 @@ impl DreamApp {
 
     fn on_end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
-            self.terminal.active_mut().move_end();
+            self.terminal.active_mut().write_bytes(b"\x1b[F");
             cx.notify();
             return;
         }
@@ -1761,6 +1896,11 @@ impl DreamApp {
     }
 
     fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().write_bytes(b"\x1b[5~");
+            cx.notify();
+            return;
+        }
         if flip_pdf_page(self, -1) {
             cx.notify();
             return;
@@ -1776,6 +1916,11 @@ impl DreamApp {
     }
 
     fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::TerminalInput {
+            self.terminal.active_mut().write_bytes(b"\x1b[6~");
+            cx.notify();
+            return;
+        }
         if flip_pdf_page(self, 1) {
             cx.notify();
             return;
@@ -1873,7 +2018,7 @@ impl EntityInputHandler for DreamApp {
                 self.workbench.workspace_search_query.push_str(new_text);
             }
             FocusTarget::TerminalInput => {
-                self.terminal.active_mut().insert_str(new_text);
+                self.terminal.active_mut().write_bytes(new_text.as_bytes());
             }
             FocusTarget::CommandPalette => {
                 self.workbench.palette_query.push_str(new_text);
@@ -1988,10 +2133,15 @@ impl DreamApp {
             .and_then(|n| n.to_str())
             .unwrap_or("Dream")
             .to_owned();
-        let theme_glyph = match t.kind {
-            ThemeKind::DarkModern => "☀",
-            ThemeKind::LightModern => "☾",
+        let theme_icon = match t.kind {
+            ThemeKind::DarkModern => Icon::Sun,
+            ThemeKind::LightModern => Icon::Moon,
         };
+        let sidebar_open = self.workbench.layout.is_sidebar_docked()
+            || self.workbench.layout.is_sidebar_overlay();
+        let panel_open = self.workbench.layout.is_panel_docked()
+            || self.workbench.layout.overlay == OverlayKind::PanelDrawer;
+        let term_open = panel_open && self.workbench.layout.panel_tab == PanelTab::Terminal;
 
         let left = render_menubar_buttons(self, cx);
 
@@ -2042,7 +2192,7 @@ impl DreamApp {
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_color(c(t.description_foreground)).child("⌕"))
+                    .child(icon_svg(Icon::Search, 13.0, t.description_foreground))
                     .child(
                         div()
                             .min_w_0()
@@ -2061,7 +2211,7 @@ impl DreamApp {
                         )
                     }),
             )
-            // Right: Sleek layout & theme toggles
+            // Right: Sleek VS Code layout & theme vector toggles
             .child(
                 div()
                     .flex()
@@ -2070,6 +2220,7 @@ impl DreamApp {
                     .child(
                         div()
                             .id("toggle-sidebar-btn")
+                            .group("tb-sidebar")
                             .role(Role::Button)
                             .aria_label("Toggle Primary Side Bar (Ctrl+B)")
                             .w(px(26.0))
@@ -2078,13 +2229,6 @@ impl DreamApp {
                             .items_center()
                             .justify_center()
                             .rounded(px(4.0))
-                            .text_color(c(if self.workbench.layout.is_sidebar_docked()
-                                || self.workbench.layout.is_sidebar_overlay()
-                            {
-                                t.activity_bar_foreground
-                            } else {
-                                t.activity_bar_inactive_foreground
-                            }))
                             .hover(|s| s.bg(c(t.list_hover_background)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2092,11 +2236,26 @@ impl DreamApp {
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
-                            .child("◧"),
+                            .child(icon_svg_group_hover(
+                                if sidebar_open {
+                                    Icon::SidebarLeftOn
+                                } else {
+                                    Icon::SidebarLeftOff
+                                },
+                                16.0,
+                                if sidebar_open {
+                                    t.activity_bar_foreground
+                                } else {
+                                    t.activity_bar_inactive_foreground
+                                },
+                                t.activity_bar_foreground,
+                                "tb-sidebar",
+                            )),
                     )
                     .child(
                         div()
                             .id("toggle-panel-btn")
+                            .group("tb-panel")
                             .role(Role::Button)
                             .aria_label("Toggle Bottom Panel (Ctrl+J)")
                             .w(px(26.0))
@@ -2105,11 +2264,6 @@ impl DreamApp {
                             .items_center()
                             .justify_center()
                             .rounded(px(4.0))
-                            .text_color(c(if self.workbench.layout.is_panel_docked() {
-                                t.activity_bar_foreground
-                            } else {
-                                t.activity_bar_inactive_foreground
-                            }))
                             .hover(|s| s.bg(c(t.list_hover_background)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2117,11 +2271,72 @@ impl DreamApp {
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
-                            .child("⬓"),
+                            .child(icon_svg_group_hover(
+                                if panel_open {
+                                    Icon::PanelBottomOn
+                                } else {
+                                    Icon::PanelBottomOff
+                                },
+                                16.0,
+                                if panel_open {
+                                    t.activity_bar_foreground
+                                } else {
+                                    t.activity_bar_inactive_foreground
+                                },
+                                t.activity_bar_foreground,
+                                "tb-panel",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-terminal-btn")
+                            .group("tb-terminal")
+                            .role(Role::Button)
+                            .aria_label("Toggle Terminal (Ctrl+`)")
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(c(if term_open {
+                                t.list_active_selection_background
+                            } else {
+                                RgbaColor(0)
+                            }))
+                            .text_color(c(if term_open {
+                                t.activity_bar_foreground
+                            } else {
+                                t.activity_bar_inactive_foreground
+                            }))
+                            .hover(|s| {
+                                s.bg(c(t.list_hover_background))
+                                    .text_color(c(t.activity_bar_foreground))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_terminal_panel(window, cx);
+                            }))
+                            .child(icon_svg_group_hover(
+                                Icon::Terminal,
+                                15.0,
+                                if term_open {
+                                    t.activity_bar_foreground
+                                } else {
+                                    t.activity_bar_inactive_foreground
+                                },
+                                t.activity_bar_foreground,
+                                "tb-terminal",
+                            ))
+                            .when(!compact, |d| d.child("Terminal")),
                     )
                     .child(
                         div()
                             .id("toggle-theme-btn")
+                            .group("tb-theme")
                             .role(Role::Button)
                             .aria_label("Toggle Dark / Light Modern Theme")
                             .w(px(26.0))
@@ -2138,7 +2353,13 @@ impl DreamApp {
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
-                            .child(theme_glyph),
+                            .child(icon_svg_group_hover(
+                                theme_icon,
+                                15.0,
+                                t.activity_bar_inactive_foreground,
+                                t.activity_bar_foreground,
+                                "tb-theme",
+                            )),
                     ),
             )
     }
@@ -2151,33 +2372,50 @@ impl DreamApp {
         } else {
             metrics::ACTIVITYBAR_WIDTH
         };
+        let icon_px = if compact { 20.0 } else { 24.0 };
         let active = self.workbench.layout.active_activity;
         let sidebar_open = self.workbench.layout.is_sidebar_docked()
             || self.workbench.layout.is_sidebar_overlay();
+        let term_open = (self.workbench.layout.is_panel_docked()
+            || self.workbench.layout.overlay == OverlayKind::PanelDrawer)
+            && self.workbench.layout.panel_tab == PanelTab::Terminal;
+        let term_alive = self.terminal.any_alive();
+
+        // VS Code exact active indicator: 2px absolute vertical bar on the left edge so the
+        // 24×24 vector icon stays dead-center without shifting 2px right.
+        let active_bar = || {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(metrics::ACTIVITYBAR_ACTIVE_BORDER))
+                .bg(c(t.activity_bar_active_border))
+        };
 
         let item = |id: &'static str,
                     label: &'static str,
-                    glyph: &'static str,
+                    icon: Icon,
                     view: ActivityView,
                     cx: &mut Context<Self>| {
             let is_active = active == view && sidebar_open;
+            let color = if is_active {
+                t.activity_bar_foreground
+            } else {
+                t.activity_bar_inactive_foreground
+            };
             let mut el = div()
                 .id(id)
+                .group(id)
                 .role(Role::Button)
                 .aria_label(label)
+                .relative()
                 .w(px(w))
                 .h(px(metrics::ACTIVITYBAR_ITEM_SIZE))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(18.0))
-                .text_color(c(if is_active {
-                    t.activity_bar_foreground
-                } else {
-                    t.activity_bar_inactive_foreground
-                }))
-                .hover(|s| s.text_color(c(t.activity_bar_foreground)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.workbench.click_activity(view);
                     if view == ActivityView::Search {
@@ -2187,11 +2425,15 @@ impl DreamApp {
                     cx.notify();
                 }));
             if is_active {
-                el = el
-                    .border_l(px(metrics::ACTIVITYBAR_ACTIVE_BORDER))
-                    .border_color(c(t.activity_bar_active_border));
+                el = el.child(active_bar());
             }
-            el.child(glyph)
+            el.child(icon_svg_group_hover(
+                icon,
+                icon_px,
+                color,
+                t.activity_bar_foreground,
+                id,
+            ))
         };
 
         div()
@@ -2213,9 +2455,74 @@ impl DreamApp {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(item("act-explorer", "Explorer (Ctrl+B)", "⊟", ActivityView::Explorer, cx))
-                    .child(item("act-search", "Search (Ctrl+F)", "⌕", ActivityView::Search, cx))
-                    .child(item("act-problems", "Problems (Ctrl+J)", "⚠", ActivityView::Problems, cx)),
+                    .child(item(
+                        "act-explorer",
+                        "Explorer (Ctrl+B)",
+                        Icon::Explorer,
+                        ActivityView::Explorer,
+                        cx,
+                    ))
+                    .child(item(
+                        "act-search",
+                        "Search (Ctrl+F)",
+                        Icon::Search,
+                        ActivityView::Search,
+                        cx,
+                    ))
+                    .child(item(
+                        "act-problems",
+                        "Problems (Ctrl+J)",
+                        Icon::Problems,
+                        ActivityView::Problems,
+                        cx,
+                    ))
+                    .child({
+                        let color = if term_open {
+                            t.activity_bar_foreground
+                        } else {
+                            t.activity_bar_inactive_foreground
+                        };
+                        let mut el = div()
+                            .id("act-terminal")
+                            .group("act-terminal")
+                            .role(Role::Button)
+                            .aria_label("Terminal (Ctrl+`)")
+                            .relative()
+                            .w(px(w))
+                            .h(px(metrics::ACTIVITYBAR_ITEM_SIZE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_terminal_panel(window, cx);
+                            }));
+                        if term_open {
+                            el = el.child(active_bar());
+                        }
+                        el = el.child(icon_svg_group_hover(
+                            Icon::Terminal,
+                            icon_px,
+                            color,
+                            t.activity_bar_foreground,
+                            "act-terminal",
+                        ));
+                        if term_alive {
+                            el = el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(8.0))
+                                    .bottom(px(9.0))
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(c(RgbaColor::rgb(0x23D18B)))
+                                    .border_1()
+                                    .border_color(c(t.activity_bar_background)),
+                            );
+                        }
+                        el
+                    }),
             )
             .child(
                 div()
@@ -2223,53 +2530,61 @@ impl DreamApp {
                     .flex_col()
                     .items_center()
                     .pb_1()
-                    .child(
+                    .child({
+                        let telemetry_on = self.workbench.layout.show_frame_telemetry;
                         div()
                             .id("act-telemetry")
+                            .group("act-telemetry")
                             .role(Role::Button)
                             .aria_label("Toggle 120 Hz Telemetry (F12)")
                             .w(px(w))
-                            .h(px(36.0))
+                            .h(px(metrics::ACTIVITYBAR_ITEM_SIZE))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(if self.workbench.layout.show_frame_telemetry {
-                                t.focus_border
-                            } else {
-                                t.activity_bar_inactive_foreground
-                            }))
-                            .hover(|s| s.text_color(c(t.activity_bar_foreground)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.workbench.layout.show_frame_telemetry =
                                     !this.workbench.layout.show_frame_telemetry;
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
-                            .child("Hz"),
-                    )
+                            .child(icon_svg_group_hover(
+                                Icon::Telemetry,
+                                icon_px - 2.0,
+                                if telemetry_on {
+                                    t.focus_border
+                                } else {
+                                    t.activity_bar_inactive_foreground
+                                },
+                                t.activity_bar_foreground,
+                                "act-telemetry",
+                            ))
+                    })
                     .child(
                         div()
                             .id("act-commands")
+                            .group("act-commands")
                             .role(Role::Button)
-                            .aria_label("Command Palette (Ctrl+Shift+P)")
+                            .aria_label("Manage / Command Palette (Ctrl+Shift+P)")
                             .w(px(w))
-                            .h(px(40.0))
+                            .h(px(metrics::ACTIVITYBAR_ITEM_SIZE))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(17.0))
-                            .text_color(c(t.activity_bar_inactive_foreground))
-                            .hover(|s| s.text_color(c(t.activity_bar_foreground)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.workbench.open_command_palette();
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
-                            .child("⚙"),
+                            .child(icon_svg_group_hover(
+                                Icon::Settings,
+                                icon_px - 1.0,
+                                t.activity_bar_inactive_foreground,
+                                t.activity_bar_foreground,
+                                "act-commands",
+                            )),
                     ),
             )
     }
@@ -2545,20 +2860,47 @@ impl DreamApp {
 
                 let icon_el = if is_dir {
                     div()
-                        .w(px(16.0))
                         .flex_none()
-                        .text_size(px(11.0))
-                        .text_color(c(t.description_foreground))
-                        .child(if row.expanded { "▾" } else { "▸" })
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .child(icon_svg(
+                            if row.expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            14.0,
+                            t.description_foreground,
+                        ))
+                        .child(icon_svg(
+                            if row.expanded {
+                                Icon::FolderOpen
+                            } else {
+                                Icon::Folder
+                            },
+                            15.0,
+                            t.side_bar_foreground,
+                        ))
                 } else {
                     let (badge, color) = file_badge(&name);
-                    div()
-                        .w(px(20.0))
-                        .flex_none()
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(c(color))
-                        .child(badge)
+                    if badge == "··" {
+                        div()
+                            .w(px(20.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_svg(Icon::File, 14.0, color))
+                    } else {
+                        div()
+                            .w(px(20.0))
+                            .flex_none()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c(color))
+                            .child(badge)
+                    }
                 };
 
                 let path_ctx = path.clone();
@@ -3059,40 +3401,79 @@ impl DreamApp {
                 );
             }
 
-            actions_strip = actions_strip.child(
-                div()
-                    .id("mode-btn-preview")
-                    .role(Role::Button)
-                    .aria_label("Toggle Native Reader Preview (Ctrl+Shift+V)")
-                    .px_2()
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .text_size(px(11.5))
-                    .cursor_pointer()
-                    .bg(c(if is_preview {
-                        t.tab_active_background
-                    } else {
-                        t.tabs_background
-                    }))
-                    .text_color(c(if is_preview {
-                        t.tab_active_foreground
-                    } else {
-                        t.tab_inactive_foreground
-                    }))
-                    .border_1()
-                    .border_color(c(if is_preview {
-                        t.focus_border
-                    } else {
-                        t.tabs_background
-                    }))
-                    .hover(|s| s.bg(c(t.list_hover_background)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.reader_state_mut(buf_id).mode = TabViewMode::Preview;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }))
-                    .child(format!("◉ {preview_label}")),
-            );
+            actions_strip = actions_strip
+                .child(
+                    div()
+                        .id("mode-btn-preview")
+                        .role(Role::Button)
+                        .aria_label("Toggle Native Reader Preview (Ctrl+Shift+V)")
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.5))
+                        .cursor_pointer()
+                        .bg(c(if is_preview {
+                            t.tab_active_background
+                        } else {
+                            t.tabs_background
+                        }))
+                        .text_color(c(if is_preview {
+                            t.tab_active_foreground
+                        } else {
+                            t.tab_inactive_foreground
+                        }))
+                        .border_1()
+                        .border_color(c(if is_preview {
+                            t.focus_border
+                        } else {
+                            t.tabs_background
+                        }))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reader_state_mut(buf_id).mode = TabViewMode::Preview;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(format!("◉ {preview_label}")),
+                )
+                .child({
+                    let editor_split_on = self.split_editor_buffer.is_some();
+                    div()
+                        .id("split-editor-btn")
+                        .group("split-editor-btn")
+                        .role(Role::Button)
+                        .aria_label("Split Editor Right (Ctrl+\\)")
+                        .w(px(26.0))
+                        .h(px(24.0))
+                        .ml(px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(c(if editor_split_on {
+                            t.list_active_selection_background
+                        } else {
+                            RgbaColor(0)
+                        }))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_split_editor();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(icon_svg_group_hover(
+                            Icon::SplitHorizontal,
+                            15.0,
+                            if editor_split_on {
+                                t.tab_active_foreground
+                            } else {
+                                t.tab_inactive_foreground
+                            },
+                            t.tab_active_foreground,
+                            "split-editor-btn",
+                        ))
+                });
 
             bar = bar.child(actions_strip);
         }
@@ -3124,6 +3505,94 @@ impl DreamApp {
         let Some(info) = self.workbench.active_buffer_info() else {
             return container;
         };
+
+        if self
+            .workbench
+            .active_tab()
+            .is_some_and(|tab| tab.pending_recovery.is_some())
+        {
+            container = container.child(
+                div()
+                    .id("crash-recovery-banner")
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .bg(c(t.quick_input_background))
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .text_size(px(12.0))
+                    .text_color(c(t.warning_foreground))
+                    .child("Crash recovery journal found (DRMJRN03) — unsaved edits from a previous session can be restored")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("recover-journal-btn")
+                                    .role(Role::Button)
+                                    .aria_label("Recover Unsaved Edits")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(t.button_background))
+                                    .text_color(c(t.button_foreground))
+                                    .hover(|s| s.bg(c(t.button_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        match this.workbench.restore_active_recovery() {
+                                            Ok(_) => {
+                                                this.shape_cache.clear();
+                                                this.prune_reader_states();
+                                                this.show_toast(
+                                                    "Recovered unsaved edits (Ctrl+S to save)"
+                                                        .to_owned(),
+                                                    false,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                this.show_toast(
+                                                    format!("Recovery failed: {err}"),
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Recover Unsaved Edits"),
+                            )
+                            .child(
+                                div()
+                                    .id("discard-journal-btn")
+                                    .role(Role::Button)
+                                    .aria_label("Discard Recovery Snapshot")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(t.input_background))
+                                    .text_color(c(t.description_foreground))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workbench.discard_active_recovery();
+                                        this.show_toast(
+                                            "Discarded crash-recovery snapshot".to_owned(),
+                                            false,
+                                        );
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Discard"),
+                            ),
+                    ),
+            );
+        }
 
         if info.editability == Editability::LargeFileReadOnly {
             container = container.child(
@@ -3545,7 +4014,7 @@ impl DreamApp {
     fn render_bottom_panel(&self, height_px: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.workbench.theme;
         let active_tab = self.workbench.layout.panel_tab;
-        let any_running = self.terminal.any_running();
+        let any_alive = self.terminal.any_alive();
         let tab_btn = |id: &'static str, title: &'static str, tab: PanelTab, cx: &mut Context<Self>| {
             let is_active = active_tab == tab;
             let mut el = div()
@@ -3565,8 +4034,8 @@ impl DreamApp {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.workbench.layout.panel_tab = tab;
                     if tab == PanelTab::Terminal {
+                        this.terminal.ensure_active_spawned();
                         this.workbench.layout.focus = FocusTarget::TerminalInput;
-                        this.scroll_terminal_to_bottom();
                     } else if this.workbench.layout.focus == FocusTarget::TerminalInput {
                         this.workbench.layout.focus = FocusTarget::Panel;
                     }
@@ -3581,279 +4050,523 @@ impl DreamApp {
             el.child(title)
         };
 
-        let terminal_label = if any_running { "TERMINAL ●" } else { "TERMINAL" };
+        let terminal_label = if any_alive { "TERMINAL ●" } else { "TERMINAL" };
 
-        let mut header_right = div().flex().items_center().gap_1();
+        let mut header_right = div().flex().items_center().gap(px(2.0));
         if active_tab == PanelTab::Terminal {
-            // Session switcher pills
-            for (idx, sess) in self.terminal.sessions.iter().enumerate() {
-                let selected = idx == self.terminal.active;
-                let pill_label = if sess.is_running() {
-                    format!("{}: {} ●", idx + 1, sess.title)
-                } else {
-                    format!("{}: {}", idx + 1, sess.title)
-                };
+            let active_group = self.terminal.active_group();
+            let active_sess = active_group.active();
+            let scrollback = active_sess.scrollback_offset();
+            let split_count = active_group.panes.len();
+            let total_panes = self.terminal.total_panes();
+
+            if scrollback > 0 {
                 header_right = header_right.child(
                     div()
-                        .id(("term-sess", sess.id as usize))
+                        .id("term-bottom-btn")
+                        .role(Role::Button)
+                        .aria_label("Jump to live terminal bottom")
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(3.0))
                         .text_size(px(10.5))
                         .cursor_pointer()
-                        .bg(c(if selected {
-                            t.list_active_selection_background
-                        } else {
-                            t.input_background
+                        .bg(c(t.input_background))
+                        .text_color(c(t.focus_border))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal.active_mut().set_scrollback(0);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
                         }))
-                        .text_color(c(if selected {
-                            t.list_active_selection_foreground
-                        } else {
-                            t.description_foreground
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.terminal.active = idx;
+                        .child(format!("↓ +{scrollback}")),
+                );
+            }
+
+            if !active_sess.is_alive() {
+                header_right = header_right.child(
+                    div()
+                        .id("term-restart-btn")
+                        .role(Role::Button)
+                        .aria_label("Restart Shell")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .bg(c(t.input_background))
+                        .text_color(c(t.editor_foreground))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal.active_mut().restart();
                             this.workbench.layout.focus = FocusTarget::TerminalInput;
                             window.focus(&this.focus_handle, cx);
-                            this.scroll_terminal_to_bottom();
                             cx.notify();
                         }))
-                        .child(pill_label),
+                        .child("Restart"),
                 );
             }
-            if self.terminal.active().is_running() {
-                header_right = header_right.child(
-                    div()
-                        .id("term-stop-btn")
-                        .role(Role::Button)
-                        .aria_label("Stop Running Command")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.5))
-                        .cursor_pointer()
-                        .bg(c(RgbaColor(0x5A1D1DFF)))
-                        .text_color(c(RgbaColor(0xFFFFFFFF)))
-                        .hover(|s| s.bg(c(RgbaColor(0x7A2424FF))))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.terminal.active_mut().interrupt();
-                            this.scroll_terminal_to_bottom();
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }))
-                        .child("^C Stop"),
-                );
-            }
+
+            // Active shell label pill (shows count if multiple)
+            let shell_summary = if total_panes > 1 {
+                format!("{} ({})", active_sess.title, total_panes)
+            } else {
+                active_sess.title.clone()
+            };
             header_right = header_right
                 .child(
                     div()
-                        .id("term-new-btn")
-                        .role(Role::Button)
-                        .aria_label("New Terminal")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(3.0))
                         .text_size(px(11.0))
+                        .text_color(c(t.panel_title_active_foreground))
+                        .child(icon_svg(Icon::Terminal, 13.0, t.description_foreground))
+                        .child(shell_summary),
+                )
+                .child(
+                    div()
+                        .id("term-new-btn")
+                        .group("term-new-btn")
+                        .role(Role::Button)
+                        .aria_label("New Terminal (Ctrl+Shift+`)")
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
                         .cursor_pointer()
-                        .text_color(c(t.description_foreground))
                         .hover(|s| s.bg(c(t.list_hover_background)))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.terminal.new_session();
-                            this.workbench.layout.focus = FocusTarget::TerminalInput;
-                            window.focus(&this.focus_handle, cx);
-                            this.scroll_terminal_to_bottom();
-                            cx.notify();
+                            this.open_new_terminal(window, cx);
                         }))
-                        .child("+"),
+                        .child(icon_svg_group_hover(
+                            Icon::Plus,
+                            14.0,
+                            t.description_foreground,
+                            t.panel_title_active_foreground,
+                            "term-new-btn",
+                        )),
+                )
+                .child(
+                    div()
+                        .id("term-split-btn")
+                        .group("term-split-btn")
+                        .role(Role::Button)
+                        .aria_label("Split Terminal (Ctrl+Shift+5)")
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(c(if split_count > 1 {
+                            t.list_active_selection_background
+                        } else {
+                            RgbaColor(0)
+                        }))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.split_active_terminal(window, cx);
+                        }))
+                        .child(icon_svg_group_hover(
+                            Icon::SplitHorizontal,
+                            14.0,
+                            if split_count > 1 {
+                                t.panel_title_active_foreground
+                            } else {
+                                t.description_foreground
+                            },
+                            t.panel_title_active_foreground,
+                            "term-split-btn",
+                        )),
                 )
                 .child(
                     div()
                         .id("term-clear-btn")
+                        .group("term-clear-btn")
                         .role(Role::Button)
-                        .aria_label("Clear Terminal")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.5))
+                        .aria_label("Clear Terminal (Ctrl+L)")
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
                         .cursor_pointer()
-                        .text_color(c(t.description_foreground))
                         .hover(|s| s.bg(c(t.list_hover_background)))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.terminal.active_mut().clear();
+                            this.terminal.active_mut().clear_screen();
                             this.workbench.layout.focus = FocusTarget::TerminalInput;
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child("Clear"),
-                );
-            if self.terminal.sessions.len() > 1 {
-                let active_idx = self.terminal.active;
-                header_right = header_right.child(
+                        .child(icon_svg_group_hover(
+                            Icon::ClearAll,
+                            14.0,
+                            t.description_foreground,
+                            t.panel_title_active_foreground,
+                            "term-clear-btn",
+                        )),
+                )
+                .child(
+                    div()
+                        .id("term-copy-btn")
+                        .group("term-copy-btn")
+                        .role(Role::Button)
+                        .aria_label("Copy Visible Terminal")
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let text = this.terminal.active().screen_contents();
+                            if !text.trim().is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                this.show_toast("Copied terminal screen".to_owned(), false);
+                            }
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(icon_svg_group_hover(
+                            Icon::Copy,
+                            14.0,
+                            t.description_foreground,
+                            t.panel_title_active_foreground,
+                            "term-copy-btn",
+                        )),
+                )
+                .child(
                     div()
                         .id("term-kill-session-btn")
+                        .group("term-kill-session-btn")
                         .role(Role::Button)
-                        .aria_label("Kill Terminal Session")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.5))
+                        .aria_label("Kill Active Terminal")
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
                         .cursor_pointer()
-                        .text_color(c(t.description_foreground))
                         .hover(|s| s.bg(c(t.list_hover_background)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.terminal.close_session(active_idx);
-                            this.workbench.layout.focus = FocusTarget::TerminalInput;
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let was_last = this.terminal.close_active();
+                            if was_last {
+                                this.workbench.layout.panel_visible = false;
+                                this.workbench.layout.focus = FocusTarget::Editor;
+                            } else {
+                                this.workbench.layout.focus = FocusTarget::TerminalInput;
+                            }
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child("Kill"),
+                        .child(icon_svg_group_hover(
+                            Icon::Trash,
+                            14.0,
+                            t.description_foreground,
+                            t.panel_title_active_foreground,
+                            "term-kill-session-btn",
+                        )),
                 );
-            }
         }
-        header_right = header_right.child(
-            div()
-                .id("panel-close-btn")
-                .role(Role::Button)
-                .aria_label("Close Panel")
-                .px_1()
-                .rounded(px(4.0))
-                .hover(|s| s.bg(c(t.list_hover_background)))
-                .cursor_pointer()
-                .text_color(c(t.description_foreground))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.workbench.layout.panel_visible = false;
-                    this.workbench.layout.dismiss_overlay();
-                    if this.workbench.layout.focus == FocusTarget::TerminalInput {
-                        this.workbench.layout.focus = FocusTarget::Editor;
-                    }
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }))
-                .child("×"),
-        );
+
+        header_right = header_right
+            .child(
+                div()
+                    .id("panel-max-btn")
+                    .group("panel-max-btn")
+                    .role(Role::Button)
+                    .aria_label(if self.panel_maximized {
+                        "Restore Panel Size"
+                    } else {
+                        "Maximize Panel Size"
+                    })
+                    .w(px(24.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.panel_maximized = !this.panel_maximized;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(icon_svg_group_hover(
+                        if self.panel_maximized {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronUp
+                        },
+                        14.0,
+                        t.description_foreground,
+                        t.panel_title_active_foreground,
+                        "panel-max-btn",
+                    )),
+            )
+            .child(
+                div()
+                    .id("panel-close-btn")
+                    .group("panel-close-btn")
+                    .role(Role::Button)
+                    .aria_label("Close Panel")
+                    .w(px(24.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.workbench.layout.panel_visible = false;
+                        this.panel_maximized = false;
+                        this.workbench.layout.dismiss_overlay();
+                        if this.workbench.layout.focus == FocusTarget::TerminalInput {
+                            this.workbench.layout.focus = FocusTarget::Editor;
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(icon_svg_group_hover(
+                        Icon::Close,
+                        14.0,
+                        t.description_foreground,
+                        t.panel_title_active_foreground,
+                        "panel-close-btn",
+                    )),
+            );
 
         let body_el = if active_tab == PanelTab::Terminal {
-            let sess = self.terminal.active();
             let term_focused = self.workbench.layout.focus == FocusTarget::TerminalInput;
-            let mono_font = if cfg!(target_os = "macos") {
-                "Menlo"
-            } else if cfg!(windows) {
-                "Consolas"
-            } else {
-                "monospace"
-            };
+            let font_size = (self.workbench.layout.editor_font_size - 1.0).clamp(10.0, 22.0);
+            let active_group_idx = self.terminal.active_group;
+            let group = self.terminal.active_group();
+            let multi_pane = group.panes.len() > 1;
+            let show_term_sidebar =
+                self.terminal.groups.len() > 1 || multi_pane;
 
-            let mut scroll_col = div()
-                .id("terminal-scroll-body")
+            // Side-by-side split PTY panes row
+            let mut panes_row = div()
+                .id("terminal-panes-row")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .overflow_hidden()
+                .bg(c(t.editor_background));
+
+            for (pane_idx, sess) in group.panes.iter().enumerate() {
+                if pane_idx > 0 {
+                    panes_row = panes_row.child(
+                        div()
+                            .w(px(1.0))
+                            .h_full()
+                            .flex_none()
+                            .bg(c(t.border)),
+                    );
+                }
+                let is_active_pane = pane_idx == group.active_pane;
+                let snap = sess.snapshot_for_paint(t, term_focused && is_active_pane);
+                let resize_cb = sess.resize_callback();
+                let canvas = TerminalCanvasElement::new(snap, font_size, resize_cb);
+
+                let mut pane_box = div()
+                    .id(("terminal-pane", sess.id as usize))
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(c(t.editor_background))
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.terminal.select_pane(active_group_idx, pane_idx);
+                            this.workbench.layout.focus = FocusTarget::TerminalInput;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                        let delta_lines = match ev.delta {
+                            ScrollDelta::Lines(pt) => pt.y,
+                            ScrollDelta::Pixels(pt) => f32::from(pt.y) / 18.0,
+                        };
+                        if let Some(g) = this.terminal.groups.get_mut(active_group_idx)
+                            && let Some(p) = g.panes.get_mut(pane_idx)
+                        {
+                            p.scroll_wheel(delta_lines);
+                        }
+                        cx.notify();
+                    }))
+                    .child(canvas);
+
+                if multi_pane && is_active_pane {
+                    pane_box = pane_box.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .bg(c(t.focus_border)),
+                    );
+                }
+                panes_row = panes_row.child(pane_box);
+            }
+
+            let mut container = div()
+                .id("terminal-container")
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.terminal_scroll)
-                .px_3()
-                .py_2()
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .font_family(mono_font)
-                .text_size(px(12.0))
-                .bg(c(t.editor_background))
-                .cursor_text()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.workbench.layout.focus = FocusTarget::TerminalInput;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }),
-                );
+                .overflow_hidden()
+                .child(panes_row);
 
-            for (line_idx, line) in sess.visible_lines().enumerate() {
-                let mut row = div()
-                    .id(("term-line", line_idx))
-                    .w_full()
-                    .min_h(px(16.0))
+            // VS Code right-side terminal sessions & split-pane tree sidebar
+            if show_term_sidebar {
+                let mut sidebar = div()
+                    .id("terminal-tabs-sidebar")
+                    .w(px(148.0))
+                    .h_full()
+                    .flex_none()
                     .flex()
-                    .flex_wrap()
-                    .items_baseline();
-                if line.spans.is_empty() {
-                    row = row.child(" ");
-                } else {
-                    for span in &line.spans {
-                        let color = match span.style.fg {
-                            Some(rgb) => {
-                                let alpha = if span.style.dim { 0xB8 } else { 0xFF };
-                                c(RgbaColor((rgb << 8) | alpha))
-                            }
-                            None => c(if span.style.dim {
-                                t.description_foreground
+                    .flex_col()
+                    .py_1()
+                    .bg(c(t.side_bar_background))
+                    .border_l_1()
+                    .border_color(c(t.border))
+                    .overflow_hidden();
+
+                for (g_idx, grp) in self.terminal.groups.iter().enumerate() {
+                    let grp_is_split = grp.panes.len() > 1;
+                    for (p_idx, sess) in grp.panes.iter().enumerate() {
+                        let is_selected =
+                            g_idx == self.terminal.active_group && p_idx == grp.active_pane;
+                        let tree_prefix = if grp_is_split {
+                            if p_idx == 0 {
+                                "┌ "
+                            } else if p_idx + 1 == grp.panes.len() {
+                                "└ "
                             } else {
-                                t.editor_foreground
-                            }),
+                                "├ "
+                            }
+                        } else {
+                            ""
                         };
-                        let mut span_el = div().text_color(color).child(span.text.clone());
-                        if span.style.bold {
-                            span_el = span_el.font_weight(FontWeight::BOLD);
-                        }
-                        row = row.child(span_el);
+                        let label = if sess.is_alive() {
+                            format!("{tree_prefix}{}", sess.title)
+                        } else {
+                            format!("{tree_prefix}{} (exited)", sess.title)
+                        };
+                        let row_id = (g_idx << 8) | p_idx;
+                        sidebar = sidebar.child(
+                            div()
+                                .id(("term-list-row", row_id))
+                                .h(px(24.0))
+                                .w_full()
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .bg(c(if is_selected {
+                                    t.list_active_selection_background
+                                } else {
+                                    RgbaColor(0)
+                                }))
+                                .text_color(c(if is_selected {
+                                    t.list_active_selection_foreground
+                                } else {
+                                    t.side_bar_foreground
+                                }))
+                                .hover(|s| {
+                                    if is_selected {
+                                        s
+                                    } else {
+                                        s.bg(c(t.list_hover_background))
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.terminal.select_pane(g_idx, p_idx);
+                                    this.workbench.layout.focus = FocusTarget::TerminalInput;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .overflow_hidden()
+                                        .child(icon_svg(
+                                            Icon::Terminal,
+                                            13.0,
+                                            if sess.is_alive() {
+                                                RgbaColor::rgb(0x23D18B)
+                                            } else {
+                                                t.description_foreground
+                                            },
+                                        ))
+                                        .child(div().flex_1().min_w_0().truncate().child(label)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("term-row-kill", row_id))
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(3.0))
+                                        .hover(|s| s.bg(c(t.list_hover_background)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            let was_last = this.terminal.close_pane(g_idx, p_idx);
+                                            if was_last {
+                                                this.workbench.layout.panel_visible = false;
+                                                this.workbench.layout.focus = FocusTarget::Editor;
+                                            } else {
+                                                this.workbench.layout.focus =
+                                                    FocusTarget::TerminalInput;
+                                            }
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg(
+                                            Icon::Trash,
+                                            12.0,
+                                            t.description_foreground,
+                                        )),
+                                ),
+                        );
                     }
                 }
-                scroll_col = scroll_col.child(row);
+                container = container.child(sidebar);
             }
 
-            // Live interactive prompt line at bottom
-            let cur = sess.cursor.min(sess.input.len());
-            let before_cursor = sess.input[..cur].to_owned();
-            let after_cursor = sess.input[cur..].to_owned();
-            let prompt_prefix = if let Some(cmd) = sess.running_command() {
-                format!("[running: {cmd}] stdin › ")
-            } else {
-                format!("{} ❯ ", sess.display_cwd())
-            };
-            let prompt_color = if sess.is_running() {
-                c(RgbaColor(0xE3B341FF))
-            } else {
-                c(RgbaColor(0x4EC9B0FF))
-            };
-
-            let mut prompt_row = div()
-                .id("terminal-prompt-row")
-                .w_full()
-                .min_h(px(20.0))
-                .pt(px(2.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(prompt_color)
-                        .child(prompt_prefix),
-                )
-                .child(div().text_color(c(t.editor_foreground)).child(before_cursor));
-
-            if term_focused {
-                prompt_row = prompt_row.child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(14.0))
-                        .bg(c(t.focus_border))
-                        .rounded(px(1.0)),
-                );
-            }
-            if !after_cursor.is_empty() {
-                prompt_row = prompt_row
-                    .child(div().text_color(c(t.editor_foreground)).child(after_cursor));
-            }
-            if !term_focused && sess.input.is_empty() {
-                prompt_row = prompt_row.child(
-                    div()
-                        .text_color(c(t.description_foreground))
-                        .child("Click or press Ctrl+` to type commands…"),
-                );
-            }
-
-            scroll_col.child(prompt_row).into_any_element()
+            container.into_any_element()
         } else {
             let body_text = match active_tab {
                 PanelTab::Problems => {
@@ -3963,6 +4676,39 @@ impl DreamApp {
         }
 
         let mut right = div().flex_none().flex().items_center().gap_1();
+        let term_open = (self.workbench.layout.is_panel_docked()
+            || self.workbench.layout.overlay == OverlayKind::PanelDrawer)
+            && self.workbench.layout.panel_tab == PanelTab::Terminal;
+        let term_btn_label = if self.terminal.any_alive() {
+            "Terminal ●"
+        } else {
+            "Terminal"
+        };
+        right = right.child(
+            div()
+                .id("status-terminal-btn")
+                .role(Role::Button)
+                .aria_label("Toggle Terminal (Ctrl+`)")
+                .flex_none()
+                .whitespace_nowrap()
+                .px(px(6.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .bg(c(if term_open {
+                    t.list_active_selection_background
+                } else {
+                    RgbaColor(0)
+                }))
+                .hover(|s| s.bg(c(t.list_hover_background)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_terminal_panel(window, cx);
+                }))
+                .child(icon_svg(Icon::Terminal, 13.0, t.status_bar_foreground))
+                .child(term_btn_label),
+        );
         for (idx, item) in right_items.into_iter().enumerate() {
             let item_id = item.id;
             right = right.child(
@@ -4792,7 +5538,16 @@ impl Render for DreamApp {
         let show_docked_sidebar = self.workbench.layout.is_sidebar_docked();
         let sidebar_w = self.workbench.layout.sidebar_width;
         let show_docked_panel = self.workbench.layout.is_panel_docked();
-        let panel_h = self.workbench.layout.panel_height_px();
+        let panel_h = if self.panel_maximized {
+            (self.workbench.layout.window_height * 0.72).clamp(240.0, 900.0)
+        } else {
+            self.workbench.layout.panel_height_px()
+        };
+        if self.workbench.layout.panel_tab == PanelTab::Terminal
+            && (show_docked_panel || self.workbench.layout.overlay == OverlayKind::PanelDrawer)
+        {
+            self.terminal.ensure_active_spawned();
+        }
         let dragging_sidebar = self.drag_target == Some(DragTarget::SidebarSash);
         let dragging_panel = self.drag_target == Some(DragTarget::PanelSash);
         let dragging_split = self.drag_target == Some(DragTarget::SplitDivider);
@@ -4833,76 +5588,309 @@ impl Render for DreamApp {
                     .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_editor_mouse_up))
                     .on_scroll(cx.listener(Self::on_editor_scroll))
-                    .child(EditorCanvasElement { app: cx.entity() });
+                    .child(EditorCanvasElement {
+                        app: cx.entity(),
+                        secondary: None,
+                    });
                 if let Some(find_widget) = this.render_floating_find_widget(cx) {
                     canvas_host = canvas_host.child(find_widget);
                 }
                 canvas_host
             };
 
-            let workspace_body = match (active_buf_id, view_mode) {
-                (Some(buf_id), TabViewMode::Preview) => {
-                    let kind = reader_kind.unwrap_or(ReaderKind::Hex);
-                    render_reader_pane(self, buf_id, kind, cx)
+            let workspace_body = if let Some(sec_buf) = self.split_editor_buffer {
+                let act_w = if self.workbench.layout.breakpoint == Breakpoint::Compact {
+                    metrics::ACTIVITYBAR_COMPACT_WIDTH
+                } else {
+                    metrics::ACTIVITYBAR_WIDTH
+                };
+                let sidebar_used = if show_docked_sidebar {
+                    sidebar_w + 4.0
+                } else {
+                    0.0
+                };
+                let editor_w =
+                    (self.workbench.layout.window_width - act_w - sidebar_used).max(320.0);
+                let left_w = ((editor_w - 4.0) * self.split_ratio).clamp(160.0, editor_w - 160.0);
+                let sec_scroll = self.split_editor_scroll;
+
+                // Secondary pane header bar: click any open tab pill to switch the secondary file,
+                // or click × to close the split.
+                let mut sec_header = div()
+                    .h(px(26.0))
+                    .w_full()
+                    .flex_none()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .bg(c(t.tabs_background))
+                    .border_b_1()
+                    .border_color(c(t.border));
+
+                let mut sec_pills = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .overflow_hidden();
+
+                for (tab_idx, tab) in self.workbench.tabs.iter().enumerate() {
+                    let tid = tab.buffer_id;
+                    let is_sec = tid == sec_buf;
+                    let label = self
+                        .workbench
+                        .kernel
+                        .buffer_info(tid)
+                        .ok()
+                        .and_then(|i| i.path)
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| format!("Untitled-{}", tab_idx + 1));
+                    sec_pills = sec_pills.child(
+                        div()
+                            .id(("sec-tab-pill", tab_idx))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .cursor_pointer()
+                            .bg(c(if is_sec {
+                                t.tab_active_background
+                            } else {
+                                RgbaColor(0)
+                            }))
+                            .text_color(c(if is_sec {
+                                t.tab_active_foreground
+                            } else {
+                                t.tab_inactive_foreground
+                            }))
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.split_editor_buffer = Some(tid);
+                                this.split_editor_scroll = 0;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
                 }
-                (Some(buf_id), TabViewMode::SplitPreview) => {
-                    let kind = reader_kind.unwrap_or(ReaderKind::Hex);
-                    let act_w = if self.workbench.layout.breakpoint == Breakpoint::Compact {
-                        metrics::ACTIVITYBAR_COMPACT_WIDTH
-                    } else {
-                        metrics::ACTIVITYBAR_WIDTH
-                    };
-                    let sidebar_used = if show_docked_sidebar {
-                        sidebar_w + 4.0
-                    } else {
-                        0.0
-                    };
-                    let editor_w =
-                        (self.workbench.layout.window_width - act_w - sidebar_used).max(320.0);
-                    let left_w = ((editor_w - 4.0) * self.split_ratio).clamp(160.0, editor_w - 160.0);
-                    let canvas_host = build_canvas_host(self, cx);
-                    let preview_pane = render_reader_pane(self, buf_id, kind, cx);
+
+                sec_header = sec_header.child(sec_pills).child(
                     div()
-                        .id("split-editor-preview")
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
+                        .id("close-split-editor-btn")
+                        .role(Role::Button)
+                        .aria_label("Close Split Editor (Ctrl+\\)")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_none()
                         .flex()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w(px(left_w))
-                                .h_full()
-                                .flex_none()
-                                .flex()
-                                .overflow_hidden()
-                                .child(canvas_host),
-                        )
-                        .child(
-                            div()
-                                .id("split-preview-sash")
-                                .w(px(4.0))
-                                .h_full()
-                                .flex_none()
-                                .cursor(CursorStyle::ResizeLeftRight)
-                                .bg(c(if dragging_split {
-                                    t.focus_border
-                                } else {
-                                    t.border
-                                }))
-                                .hover(|s| s.bg(c(t.focus_border)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.drag_target = Some(DragTarget::SplitDivider);
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(preview_pane)
-                        .into_any_element()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_split_editor();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(icon_svg(Icon::Close, 12.0, t.description_foreground)),
+                );
+
+                let secondary_pane = div()
+                    .id("secondary-editor-pane")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(c(t.editor_background))
+                    .child(sec_header)
+                    .child(
+                        div()
+                            .id("secondary-editor-canvas-host")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .cursor(CursorStyle::IBeam)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.focus_secondary_editor_pane();
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                let delta_lines = match ev.delta {
+                                    ScrollDelta::Lines(pt) => -pt.y * 3.0,
+                                    ScrollDelta::Pixels(pt) => -f32::from(pt.y) / 18.0,
+                                };
+                                this.split_editor_scroll_accum += delta_lines;
+                                let steps = this.split_editor_scroll_accum.trunc() as isize;
+                                if steps != 0 {
+                                    this.split_editor_scroll_accum -= steps as f32;
+                                    if steps > 0 {
+                                        this.split_editor_scroll =
+                                            this.split_editor_scroll.saturating_add(steps as usize);
+                                    } else {
+                                        this.split_editor_scroll = this
+                                            .split_editor_scroll
+                                            .saturating_sub(steps.unsigned_abs());
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(EditorCanvasElement {
+                                app: cx.entity(),
+                                secondary: Some((sec_buf, sec_scroll)),
+                            }),
+                    );
+
+                let active_pane = div()
+                    .id("active-split-editor-pane")
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(2.0))
+                            .w_full()
+                            .flex_none()
+                            .bg(c(t.focus_border)),
+                    )
+                    .child(build_canvas_host(self, cx));
+
+                let (left_pane, right_pane) = if self.split_editor_active_right {
+                    (secondary_pane.into_any_element(), active_pane.into_any_element())
+                } else {
+                    (active_pane.into_any_element(), secondary_pane.into_any_element())
+                };
+
+                div()
+                    .id("split-editor-panes")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(left_w))
+                            .h_full()
+                            .flex_none()
+                            .flex()
+                            .overflow_hidden()
+                            .child(left_pane),
+                    )
+                    .child(
+                        div()
+                            .id("split-editor-sash")
+                            .w(px(4.0))
+                            .h_full()
+                            .flex_none()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .bg(c(if dragging_split {
+                                t.focus_border
+                            } else {
+                                t.border
+                            }))
+                            .hover(|s| s.bg(c(t.focus_border)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.drag_target = Some(DragTarget::SplitDivider);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .overflow_hidden()
+                            .child(right_pane),
+                    )
+                    .into_any_element()
+            } else {
+                match (active_buf_id, view_mode) {
+                    (Some(buf_id), TabViewMode::Preview) => {
+                        let kind = reader_kind.unwrap_or(ReaderKind::Hex);
+                        render_reader_pane(self, buf_id, kind, cx)
+                    }
+                    (Some(buf_id), TabViewMode::SplitPreview) => {
+                        let kind = reader_kind.unwrap_or(ReaderKind::Hex);
+                        let act_w = if self.workbench.layout.breakpoint == Breakpoint::Compact {
+                            metrics::ACTIVITYBAR_COMPACT_WIDTH
+                        } else {
+                            metrics::ACTIVITYBAR_WIDTH
+                        };
+                        let sidebar_used = if show_docked_sidebar {
+                            sidebar_w + 4.0
+                        } else {
+                            0.0
+                        };
+                        let editor_w =
+                            (self.workbench.layout.window_width - act_w - sidebar_used).max(320.0);
+                        let left_w =
+                            ((editor_w - 4.0) * self.split_ratio).clamp(160.0, editor_w - 160.0);
+                        let canvas_host = build_canvas_host(self, cx);
+                        let preview_pane = render_reader_pane(self, buf_id, kind, cx);
+                        div()
+                            .id("split-editor-preview")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(left_w))
+                                    .h_full()
+                                    .flex_none()
+                                    .flex()
+                                    .overflow_hidden()
+                                    .child(canvas_host),
+                            )
+                            .child(
+                                div()
+                                    .id("split-preview-sash")
+                                    .w(px(4.0))
+                                    .h_full()
+                                    .flex_none()
+                                    .cursor(CursorStyle::ResizeLeftRight)
+                                    .bg(c(if dragging_split {
+                                        t.focus_border
+                                    } else {
+                                        t.border
+                                    }))
+                                    .hover(|s| s.bg(c(t.focus_border)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.drag_target = Some(DragTarget::SplitDivider);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(preview_pane)
+                            .into_any_element()
+                    }
+                    _ => build_canvas_host(self, cx).into_any_element(),
                 }
-                _ => build_canvas_host(self, cx).into_any_element(),
             };
 
             editor_col = editor_col
@@ -5011,6 +5999,9 @@ impl Render for DreamApp {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_panel))
             .on_action(cx.listener(Self::on_toggle_terminal))
+            .on_action(cx.listener(Self::on_new_terminal))
+            .on_action(cx.listener(Self::on_split_terminal))
+            .on_action(cx.listener(Self::on_split_editor))
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_toggle_split_preview))
             .on_action(cx.listener(Self::on_command_palette))

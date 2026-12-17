@@ -1,933 +1,508 @@
-//! Pure-Rust, `#![forbid(unsafe_code)]`, cross-OS integrated terminal engine for Dream IDE.
+//! Real cross-OS PTY terminal emulator (`portable-pty` + `vt100`) with a custom GPU-painted
+//! GPUI `0.3.0` canvas element (`TerminalCanvasElement`).
 //!
-//! Features:
-//! - Multi-session shell tabs (`+` new session, close session, clear, `Ctrl+C` interrupt).
-//! - Persistent working directory (`cd`, `cd ~`, `cd -`, `pwd`), `clear`/`cls`, and `exit`.
-//! - Live streaming `stdout` + `stderr` on background threads waking GPUI via `RedrawCoalescer`
-//!   (zero polling timers), plus live interactive `stdin` forwarding while a command runs.
-//! - ANSI SGR color parser (16-color, 256-color, 24-bit truecolor, bold, dim) with `\r`
-//!   carriage-return overwrite and CSI/OSC sanitization.
-//! - Bounded scrollback (`4_000` lines × `4 KiB` max line cap) for OOM safety.
-//! - Line editing, command history (`Up`/`Down`), and `Tab` path completion in `cwd`.
+//! - 100% safe Dream code (`#![forbid(unsafe_code)]`), MIT-licensed stack (`portable-pty` + `vt100`).
+//! - Runs a real persistent OS shell (`$SHELL` / `/bin/sh` on Unix, `powershell.exe` / `cmd.exe` on
+//!   Windows ConPTY): `export`, `alias`, `venv`, `cd`, `python` REPL, `vim`, `htop`, `less`, and
+//!   even `dream -nw` work interactively.
+//! - Zero-polling wakeups: background PTY reader thread parses VT100/xterm bytes into `vt100::Parser`
+//!   and wakes GPUI via `RedrawCoalescer`.
+//! - Dynamic grid resize (`SIGWINCH` / ConPTY resize) whenever the bottom panel sash or window resizes.
 
+use crate::theme_bridge::{c, hsla_color};
 use dream_sdk::async_api::RedrawCoalescer;
 use dream_sdk::platform::default_shell;
-use std::collections::VecDeque;
+use dream_workbench::theme::{DreamTheme, RgbaColor, ThemeKind};
+use gpui::{
+    App, Bounds, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
+    InspectorElementId, LayoutId, Pixels, ShapedLine, Style, TextRun, UnderlineStyle, Window,
+    fill, point, px, size,
+};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 
-/// Maximum retained scrollback lines per terminal session (OOM bound).
-pub const MAX_TERMINAL_LINES: usize = 4_000;
-/// Maximum UTF-8 byte length of any single rendered terminal line.
-const MAX_LINE_BYTES: usize = 4_096;
-/// Maximum command history entries retained per session.
-const MAX_HISTORY: usize = 500;
+/// Scrollback history depth per PTY session (bounded for OOM safety).
+const SCROLLBACK_LINES: usize = 4_000;
+const INITIAL_ROWS: u16 = 24;
+const INITIAL_COLS: u16 = 100;
+const TERM_PAD_X: f32 = 10.0;
+const TERM_PAD_Y: f32 = 8.0;
 
-/// Active ANSI SGR text attributes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AnsiStyle {
-    /// Foreground RGB color (`0xRRGGBB`), or `None` for the active theme's default text color.
-    pub fg: Option<u32>,
-    pub bold: bool,
-    pub dim: bool,
+fn nz(v: u16) -> NonZeroU16 {
+    NonZeroU16::new(v.max(1)).unwrap_or(NonZeroU16::MIN)
 }
 
-/// A single styled text run within a terminal output line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalSpan {
-    pub text: String,
-    pub style: AnsiStyle,
-}
-
-/// One rendered line in the terminal scrollback buffer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TerminalLine {
-    pub spans: Vec<TerminalSpan>,
-}
-
-impl TerminalLine {
-    pub fn plain(text: impl Into<String>, style: AnsiStyle) -> Self {
-        let text = text.into();
-        if text.is_empty() {
-            Self::default()
-        } else {
-            Self {
-                spans: vec![TerminalSpan { text, style }],
-            }
-        }
-    }
-
-    pub fn byte_len(&self) -> usize {
-        self.spans.iter().map(|s| s.text.len()).sum()
-    }
-
-    pub fn push_str(&mut self, text: &str, style: AnsiStyle) {
-        if text.is_empty() {
-            return;
-        }
-        let current = self.byte_len();
-        if current >= MAX_LINE_BYTES {
-            return;
-        }
-        let budget = MAX_LINE_BYTES - current;
-        let slice = if text.len() <= budget {
-            text
-        } else {
-            let mut end = budget;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            &text[..end]
-        };
-        if slice.is_empty() {
-            return;
-        }
-        if let Some(last) = self.spans.last_mut()
-            && last.style == style
-        {
-            last.text.push_str(slice);
-        } else {
-            self.spans.push(TerminalSpan {
-                text: slice.to_owned(),
-                style,
-            });
-        }
-    }
-
-    pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for s in &self.spans {
-            out.push_str(&s.text);
-        }
-        out
-    }
-}
-
-/// Outcome of submitting the active input line (`Enter`).
+/// Arrow key direction for VT100/xterm encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubmitOutcome {
-    /// Normal command execution / stdin send / built-in handled.
-    Continue,
-    /// User typed `exit` to close this terminal session.
-    ExitSession,
+pub enum ArrowDir {
+    Up,
+    Down,
+    Right,
+    Left,
 }
 
-enum TermEvent {
-    Output {
-        run_id: u64,
-        bytes: Vec<u8>,
-        is_stderr: bool,
-    },
-    Exited {
-        run_id: u64,
-        code: Option<i32>,
-    },
-}
-
-struct RunningChild {
-    run_id: u64,
-    command_label: String,
-    stdin: Option<ChildStdin>,
-    child: Arc<Mutex<Option<Child>>>,
-    killed: Arc<AtomicBool>,
-}
-
-impl RunningChild {
-    fn kill_now(&mut self) {
-        self.killed.store(true, Ordering::SeqCst);
-        self.stdin = None;
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(ref mut child) = *guard
-        {
-            let _ = child.kill();
-        }
-    }
-}
-
-impl Drop for RunningChild {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
-/// Stateful incremental ANSI parser for streaming byte chunks.
-#[derive(Debug, Default)]
-enum AnsiParseState {
-    #[default]
-    Normal,
-    Esc,
-    Csi(String),
-    Osc,
-    OscEsc,
-}
-
-/// One interactive terminal session inside Dream's bottom panel.
+/// One live (or lazily-spawned) cross-OS PTY terminal session.
 pub struct TerminalSession {
     pub id: u64,
     pub title: String,
     pub cwd: PathBuf,
-    prev_cwd: Option<PathBuf>,
-    pub lines: VecDeque<TerminalLine>,
-    current_line: TerminalLine,
-    current_style: AnsiStyle,
-    parse_state: AnsiParseState,
-    pub input: String,
-    pub cursor: usize,
-    history: Vec<String>,
-    history_idx: Option<usize>,
-    history_draft: String,
-    next_run_id: u64,
-    running: Option<RunningChild>,
-    tx: mpsc::Sender<TermEvent>,
-    rx: mpsc::Receiver<TermEvent>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    dims: Arc<Mutex<(u16, u16)>>,
+    writer: Option<Box<dyn Write + Send>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    spawned: bool,
+    alive: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
+    scrollback_offset: usize,
+    scroll_accum: f32,
     redraw: Arc<RedrawCoalescer>,
 }
 
 impl TerminalSession {
-    pub fn new(id: u64, cwd: PathBuf, redraw: Arc<RedrawCoalescer>) -> Self {
-        let shell_path = default_shell();
+    /// Creates a lazily-spawned terminal session (zero PTY/process cost until opened).
+    pub fn new_lazy(id: u64, cwd: PathBuf, redraw: Arc<RedrawCoalescer>) -> Self {
+        let shell_path = preferred_shell_path();
         let shell_name = Path::new(&shell_path)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("shell")
+            .trim_end_matches(".exe")
             .to_owned();
-        let (tx, rx) = mpsc::channel();
-        let mut session = Self {
+        Self {
             id,
             title: shell_name,
             cwd,
-            prev_cwd: None,
-            lines: VecDeque::with_capacity(256),
-            current_line: TerminalLine::default(),
-            current_style: AnsiStyle::default(),
-            parse_state: AnsiParseState::Normal,
-            input: String::new(),
-            cursor: 0,
-            history: Vec::new(),
-            history_idx: None,
-            history_draft: String::new(),
-            next_run_id: 1,
-            running: None,
-            tx,
-            rx,
+            parser: Arc::new(Mutex::new(vt100::Parser::new(
+                nz(INITIAL_ROWS),
+                nz(INITIAL_COLS),
+                SCROLLBACK_LINES,
+            ))),
+            master: Arc::new(Mutex::new(None)),
+            dims: Arc::new(Mutex::new((INITIAL_ROWS, INITIAL_COLS))),
+            writer: None,
+            child: None,
+            spawned: false,
+            alive: Arc::new(AtomicBool::new(false)),
+            dirty: Arc::new(AtomicBool::new(false)),
+            scrollback_offset: 0,
+            scroll_accum: 0.0,
             redraw,
-        };
-        session.push_line(TerminalLine::plain(
-            format!(
-                "Dream Integrated Terminal ({}) · {} · Ctrl+C stop · Ctrl+L clear · Tab complete",
-                session.title,
-                session.cwd.display()
-            ),
-            AnsiStyle {
-                fg: Some(0x6A9955),
-                bold: false,
-                dim: true,
-            },
-        ));
-        session
-    }
-
-    /// Returns the running command label if a child process is currently active.
-    pub fn running_command(&self) -> Option<&str> {
-        self.running.as_ref().map(|r| r.command_label.as_str())
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.running.is_some()
-    }
-
-    /// Returns a compact display string for `cwd` (replacing `$HOME` with `~`).
-    pub fn display_cwd(&self) -> String {
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-            && let Ok(rel) = self.cwd.strip_prefix(&home)
-        {
-            return if rel.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", rel.display())
-            };
-        }
-        self.cwd.display().to_string()
-    }
-
-    /// Returns all visible lines including any partial un-terminated line currently streaming.
-    pub fn visible_lines(&self) -> impl Iterator<Item = &TerminalLine> {
-        let partial = (!self.current_line.spans.is_empty()).then_some(&self.current_line);
-        self.lines.iter().chain(partial)
-    }
-
-    /// Drains all queued output/exit events from background reader threads.
-    /// Returns `true` if any state changed.
-    pub fn drain_events(&mut self) -> bool {
-        let mut changed = false;
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
-                TermEvent::Output {
-                    run_id,
-                    bytes,
-                    is_stderr,
-                } => {
-                    if self.running.as_ref().is_some_and(|r| r.run_id == run_id)
-                        || self.running.is_none()
-                    {
-                        self.ingest_bytes(&bytes, is_stderr);
-                        changed = true;
-                    }
-                }
-                TermEvent::Exited { run_id, code } => {
-                    if self.running.as_ref().is_some_and(|r| r.run_id == run_id) {
-                        let was_killed = self
-                            .running
-                            .as_ref()
-                            .is_some_and(|r| r.killed.load(Ordering::SeqCst));
-                        self.running = None;
-                        self.flush_current_line();
-                        self.current_style = AnsiStyle::default();
-                        self.parse_state = AnsiParseState::Normal;
-                        if !was_killed
-                            && let Some(c) = code
-                            && c != 0
-                        {
-                            self.push_line(TerminalLine::plain(
-                                format!("[process exited with code {c}]"),
-                                AnsiStyle {
-                                    fg: Some(0xF14C4C),
-                                    bold: false,
-                                    dim: true,
-                                },
-                            ));
-                        }
-                        changed = true;
-                    }
-                }
-            }
-        }
-        changed
-    }
-
-    pub fn clear(&mut self) {
-        self.lines.clear();
-        self.current_line = TerminalLine::default();
-        self.current_style = AnsiStyle::default();
-        self.parse_state = AnsiParseState::Normal;
-    }
-
-    /// Sends `^C` interrupt: kills any running child, or cancels the current input line.
-    /// Returns `true` if an action was taken (so caller knows not to fall back to clipboard copy).
-    pub fn interrupt(&mut self) -> bool {
-        if let Some(mut running) = self.running.take() {
-            running.kill_now();
-            self.flush_current_line();
-            self.push_line(TerminalLine::plain(
-                "^C",
-                AnsiStyle {
-                    fg: Some(0xF14C4C),
-                    bold: true,
-                    dim: false,
-                },
-            ));
-            self.input.clear();
-            self.cursor = 0;
-            self.current_style = AnsiStyle::default();
-            self.parse_state = AnsiParseState::Normal;
-            return true;
-        }
-        if !self.input.is_empty() {
-            let prompt_echo = format!("{} ❯ {}^C", self.display_cwd(), self.input);
-            self.push_line(TerminalLine::plain(
-                prompt_echo,
-                AnsiStyle {
-                    fg: Some(0x8B949E),
-                    bold: false,
-                    dim: true,
-                },
-            ));
-            self.input.clear();
-            self.cursor = 0;
-            self.history_idx = None;
-            return true;
-        }
-        false
-    }
-
-    /// Returns the last 200 lines of plain output for clipboard copy.
-    pub fn recent_plain_output(&self) -> String {
-        let start = self.lines.len().saturating_sub(200);
-        self.lines
-            .iter()
-            .skip(start)
-            .map(TerminalLine::plain_text)
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    // ---- Line editing ----
-
-    pub fn insert_str(&mut self, text: &str) {
-        let clean = text.replace(['\r', '\n'], " ");
-        if clean.is_empty() {
-            return;
-        }
-        let pos = self.cursor.min(self.input.len());
-        self.input.insert_str(pos, &clean);
-        self.cursor = pos + clean.len();
-    }
-
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 || self.input.is_empty() {
-            return;
-        }
-        let prev = prev_char_boundary(&self.input, self.cursor);
-        self.input.replace_range(prev..self.cursor, "");
-        self.cursor = prev;
-    }
-
-    pub fn delete_forward(&mut self) {
-        if self.cursor >= self.input.len() {
-            return;
-        }
-        let next = next_char_boundary(&self.input, self.cursor);
-        self.input.replace_range(self.cursor..next, "");
-    }
-
-    pub fn delete_word_back(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let bytes = self.input.as_bytes();
-        let mut p = self.cursor;
-        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-            p -= 1;
-        }
-        while p > 0 && !bytes[p - 1].is_ascii_whitespace() {
-            p -= 1;
-        }
-        while p > 0 && !self.input.is_char_boundary(p) {
-            p -= 1;
-        }
-        self.input.replace_range(p..self.cursor, "");
-        self.cursor = p;
-    }
-
-    pub fn move_left(&mut self) {
-        self.cursor = prev_char_boundary(&self.input, self.cursor);
-    }
-
-    pub fn move_right(&mut self) {
-        self.cursor = next_char_boundary(&self.input, self.cursor);
-    }
-
-    pub fn move_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_end(&mut self) {
-        self.cursor = self.input.len();
-    }
-
-    pub fn history_prev(&mut self) {
-        if self.history.is_empty() {
-            return;
-        }
-        let next_idx = match self.history_idx {
-            None => {
-                self.history_draft = self.input.clone();
-                self.history.len() - 1
-            }
-            Some(0) => 0,
-            Some(i) => i - 1,
-        };
-        self.history_idx = Some(next_idx);
-        self.input = self.history[next_idx].clone();
-        self.cursor = self.input.len();
-    }
-
-    pub fn history_next(&mut self) {
-        let Some(idx) = self.history_idx else {
-            return;
-        };
-        if idx + 1 >= self.history.len() {
-            self.history_idx = None;
-            self.input = std::mem::take(&mut self.history_draft);
-        } else {
-            self.history_idx = Some(idx + 1);
-            self.input = self.history[idx + 1].clone();
-        }
-        self.cursor = self.input.len();
-    }
-
-    /// Completes the last whitespace-delimited token against filenames/directories in `cwd`.
-    pub fn tab_complete(&mut self) {
-        let prefix_part = &self.input[..self.cursor.min(self.input.len())];
-        let token_start = prefix_part
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let token = &prefix_part[token_start..];
-        let (dir_prefix, base_prefix) = match token.rfind(['/', '\\']) {
-            Some(idx) => (&token[..=idx], &token[idx + 1..]),
-            None => ("", token),
-        };
-        let search_dir = if dir_prefix.is_empty() {
-            self.cwd.clone()
-        } else {
-            let p = Path::new(dir_prefix);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                self.cwd.join(p)
-            }
-        };
-        let Ok(entries) = std::fs::read_dir(&search_dir) else {
-            return;
-        };
-        let mut matches: Vec<(String, bool)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with(base_prefix) {
-                    let is_dir = e.file_type().is_ok_and(|ft| ft.is_dir());
-                    Some((name, is_dir))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        matches.sort_by(|a, b| a.0.cmp(&b.0));
-        if matches.is_empty() {
-            return;
-        }
-        if matches.len() == 1 {
-            let (name, is_dir) = &matches[0];
-            let mut completed = format!("{dir_prefix}{name}");
-            if *is_dir {
-                completed.push('/');
-            }
-            self.input.replace_range(token_start..self.cursor, &completed);
-            self.cursor = token_start + completed.len();
-        } else {
-            // Extend to longest common prefix
-            let first = &matches[0].0;
-            let mut lcp_len = first.len();
-            for (name, _) in &matches[1..] {
-                let common = first
-                    .bytes()
-                    .zip(name.bytes())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                lcp_len = lcp_len.min(common);
-            }
-            while lcp_len > 0 && !first.is_char_boundary(lcp_len) {
-                lcp_len -= 1;
-            }
-            if lcp_len > base_prefix.len() {
-                let completed = format!("{dir_prefix}{}", &first[..lcp_len]);
-                self.input.replace_range(token_start..self.cursor, &completed);
-                self.cursor = token_start + completed.len();
-            } else {
-                // Show candidates
-                let preview = matches
-                    .iter()
-                    .take(12)
-                    .map(|(n, d)| if *d { format!("{n}/") } else { n.clone() })
-                    .collect::<Vec<_>>()
-                    .join("  ");
-                self.push_line(TerminalLine::plain(
-                    preview,
-                    AnsiStyle {
-                        fg: Some(0x9CDCFE),
-                        bold: false,
-                        dim: true,
-                    },
-                ));
-            }
         }
     }
 
-    /// Submits the current input line (`Enter`): forwards to running child stdin or runs command.
-    pub fn submit(&mut self) -> SubmitOutcome {
-        let raw = std::mem::take(&mut self.input);
-        self.cursor = 0;
-        self.history_idx = None;
-        self.history_draft.clear();
-
-        // If a command is currently running, forward line to its stdin
-        if self.running.is_some() {
-            if let Some(ref mut running) = self.running
-                && let Some(ref mut stdin) = running.stdin
-            {
-                let _ = stdin.write_all(raw.as_bytes());
-                let _ = stdin.write_all(b"\n");
-                let _ = stdin.flush();
-            }
-            let mut echo = TerminalLine::default();
-            echo.push_str(
-                &raw,
-                AnsiStyle {
-                    fg: Some(0xD4D4D4),
-                    bold: false,
-                    dim: false,
-                },
-            );
-            self.push_line(echo);
-            return SubmitOutcome::Continue;
-        }
-
-        let trimmed = raw.trim();
-        // Echo prompt + command
-        let mut prompt_line = TerminalLine::default();
-        prompt_line.push_str(
-            &self.display_cwd(),
-            AnsiStyle {
-                fg: Some(0x4EC9B0),
-                bold: true,
-                dim: false,
-            },
-        );
-        prompt_line.push_str(
-            " ❯ ",
-            AnsiStyle {
-                fg: Some(0x569CD6),
-                bold: true,
-                dim: false,
-            },
-        );
-        prompt_line.push_str(trimmed, AnsiStyle::default());
-        self.push_line(prompt_line);
-
-        if trimmed.is_empty() {
-            return SubmitOutcome::Continue;
-        }
-
-        if self.history.last().map(String::as_str) != Some(trimmed) {
-            self.history.push(trimmed.to_owned());
-            if self.history.len() > MAX_HISTORY {
-                self.history.remove(0);
-            }
-        }
-
-        // Handle built-ins cleanly
-        if trimmed == "clear" || trimmed == "cls" {
-            self.clear();
-            return SubmitOutcome::Continue;
-        }
-        if trimmed == "exit" || trimmed == "logout" {
-            return SubmitOutcome::ExitSession;
-        }
-        if trimmed == "pwd" {
-            let text = self.cwd.display().to_string();
-            self.push_line(TerminalLine::plain(text, AnsiStyle::default()));
-            return SubmitOutcome::Continue;
-        }
-        if trimmed == "cd" || trimmed.starts_with("cd ") {
-            self.handle_cd(trimmed.strip_prefix("cd").unwrap_or("").trim());
-            return SubmitOutcome::Continue;
-        }
-
-        self.spawn_command(trimmed);
-        SubmitOutcome::Continue
-    }
-
-    fn handle_cd(&mut self, arg: &str) {
-        let arg = arg.trim_matches('"').trim_matches('\'');
-        let target = if arg.is_empty() || arg == "~" {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| self.cwd.clone())
-        } else if arg == "-" {
-            match &self.prev_cwd {
-                Some(prev) => prev.clone(),
-                None => {
-                    self.push_line(TerminalLine::plain(
-                        "cd: OLDPWD not set",
-                        AnsiStyle {
-                            fg: Some(0xF14C4C),
-                            bold: false,
-                            dim: false,
-                        },
-                    ));
+    /// Returns a lock-safe resize callback suitable for `TerminalCanvasElement::prepaint`.
+    pub fn resize_callback(&self) -> impl Fn(u16, u16) + 'static {
+        let parser = Arc::clone(&self.parser);
+        let master = Arc::clone(&self.master);
+        let dims = Arc::clone(&self.dims);
+        move |rows: u16, cols: u16| {
+            let rows = rows.clamp(4, 200);
+            let cols = cols.clamp(20, 400);
+            if let Ok(mut d) = dims.lock() {
+                if *d == (rows, cols) {
                     return;
                 }
+                *d = (rows, cols);
             }
-        } else if let Some(rest) = arg.strip_prefix("~/") {
-            let home = std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| self.cwd.clone());
-            home.join(rest)
-        } else {
-            let p = Path::new(arg);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                self.cwd.join(p)
+            if let Ok(mut p) = parser.lock() {
+                p.set_size(nz(rows), nz(cols));
             }
-        };
-
-        match std::fs::canonicalize(&target) {
-            Ok(canon) if canon.is_dir() => {
-                self.prev_cwd = Some(self.cwd.clone());
-                self.cwd = canon;
-            }
-            Ok(_) => {
-                self.push_line(TerminalLine::plain(
-                    format!("cd: not a directory: {arg}"),
-                    AnsiStyle {
-                        fg: Some(0xF14C4C),
-                        bold: false,
-                        dim: false,
-                    },
-                ));
-            }
-            Err(e) => {
-                self.push_line(TerminalLine::plain(
-                    format!("cd: {arg}: {e}"),
-                    AnsiStyle {
-                        fg: Some(0xF14C4C),
-                        bold: false,
-                        dim: false,
-                    },
-                ));
+            if let Ok(m) = master.lock()
+                && let Some(ref pty) = *m
+            {
+                let _ = pty.resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
             }
         }
     }
 
-    fn spawn_command(&mut self, cmd_str: &str) {
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd.exe");
-            c.args(["/C", cmd_str]);
-            c
-        } else {
-            let shell = default_shell();
-            let mut c = Command::new(shell);
-            c.args(["-c", cmd_str]);
-            c
-        };
-        cmd.current_dir(&self.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("TERM", "xterm-256color")
-            .env("CLICOLOR", "1")
-            .env("CLICOLOR_FORCE", "1")
-            .env("CARGO_TERM_COLOR", "always")
-            .env("GIT_PAGER", "cat");
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                self.push_line(TerminalLine::plain(
-                    format!("dream-terminal: failed to spawn shell: {e}"),
-                    AnsiStyle {
-                        fg: Some(0xF14C4C),
-                        bold: false,
-                        dim: false,
-                    },
-                ));
-                return;
-            }
-        };
-
-        let run_id = self.next_run_id;
-        self.next_run_id = self.next_run_id.wrapping_add(1);
-
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let child_arc = Arc::new(Mutex::new(Some(child)));
-        let killed = Arc::new(AtomicBool::new(false));
-
-        let spawn_reader =
-            |mut pipe: Box<dyn Read + Send>, is_stderr: bool, tx: mpsc::Sender<TermEvent>, redraw: Arc<RedrawCoalescer>| {
-                let _ = std::thread::Builder::new()
-                    .name(if is_stderr {
-                        "dream-term-err".into()
-                    } else {
-                        "dream-term-out".into()
-                    })
-                    .spawn(move || {
-                        let mut buf = [0u8; 4096];
-                        loop {
-                            match pipe.read(&mut buf) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if tx
-                                        .send(TermEvent::Output {
-                                            run_id,
-                                            bytes: buf[..n].to_vec(),
-                                            is_stderr,
-                                        })
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    redraw.notify();
-                                }
-                            }
-                        }
-                    });
-            };
-
-        let out_handle = stdout.map(|s| {
-            let tx = self.tx.clone();
-            let redraw = Arc::clone(&self.redraw);
-            spawn_reader(Box::new(s), false, tx, redraw);
-        });
-        let _ = out_handle;
-        if let Some(s) = stderr {
-            spawn_reader(Box::new(s), true, self.tx.clone(), Arc::clone(&self.redraw));
-        }
-
-        // Waiter thread polls briefly without blocking `kill_now()` from acquiring `child_arc`
-        let waiter_child = Arc::clone(&child_arc);
-        let waiter_tx = self.tx.clone();
-        let waiter_redraw = Arc::clone(&self.redraw);
-        let _ = std::thread::Builder::new()
-            .name("dream-term-wait".into())
-            .spawn(move || {
-                loop {
-                    let status = {
-                        let Ok(mut guard) = waiter_child.lock() else {
-                            break;
-                        };
-                        match guard.as_mut() {
-                            Some(child) => match child.try_wait() {
-                                Ok(Some(st)) => {
-                                    *guard = None;
-                                    Some(st.code())
-                                }
-                                Ok(None) => None,
-                                Err(_) => {
-                                    *guard = None;
-                                    Some(None)
-                                }
-                            },
-                            None => break,
-                        }
-                    };
-                    if let Some(code) = status {
-                        // Brief grace window so reader threads flush final pipe bytes
-                        std::thread::sleep(std::time::Duration::from_millis(12));
-                        let _ = waiter_tx.send(TermEvent::Exited { run_id, code });
-                        waiter_redraw.notify();
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-            });
-
-        self.running = Some(RunningChild {
-            run_id,
-            command_label: cmd_str.to_owned(),
-            stdin,
-            child: child_arc,
-            killed,
-        });
-    }
-
-    // ---- ANSI SGR streaming ingestion ----
-
-    pub fn ingest_bytes(&mut self, bytes: &[u8], is_stderr: bool) {
-        let text = String::from_utf8_lossy(bytes);
-        let fallback_style = if is_stderr {
-            AnsiStyle {
-                fg: Some(0xF48771),
-                bold: false,
-                dim: false,
-            }
-        } else {
-            AnsiStyle::default()
-        };
-
-        let mut run_buf = String::new();
-        for ch in text.chars() {
-            match &mut self.parse_state {
-                AnsiParseState::Normal => match ch {
-                    '\x1b' => {
-                        self.flush_run_buf(&mut run_buf, fallback_style);
-                        self.parse_state = AnsiParseState::Esc;
-                    }
-                    '\n' => {
-                        self.flush_run_buf(&mut run_buf, fallback_style);
-                        self.flush_current_line();
-                    }
-                    '\r' => {
-                        self.flush_run_buf(&mut run_buf, fallback_style);
-                        // Carriage return overwrites current partial line (cargo/curl progress bars)
-                        self.current_line.spans.clear();
-                    }
-                    '\t' => {
-                        run_buf.push_str("    ");
-                    }
-                    c if c.is_control() => {}
-                    c => run_buf.push(c),
-                },
-                AnsiParseState::Esc => match ch {
-                    '[' => self.parse_state = AnsiParseState::Csi(String::new()),
-                    ']' => self.parse_state = AnsiParseState::Osc,
-                    _ => self.parse_state = AnsiParseState::Normal,
-                },
-                AnsiParseState::Csi(params) => {
-                    if ('@'..='~').contains(&ch) {
-                        let seq = std::mem::take(params);
-                        if ch == 'm' {
-                            apply_sgr(&mut self.current_style, &seq);
-                        }
-                        self.parse_state = AnsiParseState::Normal;
-                    } else if params.len() < 64 {
-                        params.push(ch);
-                    }
-                }
-                AnsiParseState::Osc => {
-                    if ch == '\x07' {
-                        self.parse_state = AnsiParseState::Normal;
-                    } else if ch == '\x1b' {
-                        self.parse_state = AnsiParseState::OscEsc;
-                    }
-                }
-                AnsiParseState::OscEsc => {
-                    self.parse_state = AnsiParseState::Normal;
-                }
-            }
-        }
-        self.flush_run_buf(&mut run_buf, fallback_style);
-    }
-
-    fn flush_run_buf(&mut self, run_buf: &mut String, fallback_style: AnsiStyle) {
-        if run_buf.is_empty() {
+    /// Spawns the real PTY shell if it has not been started yet.
+    pub fn ensure_spawned(&mut self) {
+        if self.spawned {
             return;
         }
-        let style = if self.current_style == AnsiStyle::default() {
-            fallback_style
-        } else {
-            self.current_style
-        };
-        self.current_line.push_str(run_buf, style);
-        run_buf.clear();
-    }
-
-    fn flush_current_line(&mut self) {
-        let line = std::mem::take(&mut self.current_line);
-        self.push_line(line);
-    }
-
-    fn push_line(&mut self, line: TerminalLine) {
-        self.lines.push_back(line);
-        while self.lines.len() > MAX_TERMINAL_LINES {
-            self.lines.pop_front();
+        self.spawned = true;
+        if let Err(err) = self.spawn_pty() {
+            let msg = format!("\r\n\x1b[31m[dream-terminal] failed to start PTY: {err}\x1b[0m\r\n");
+            if let Ok(mut p) = self.parser.lock() {
+                p.process(msg.as_bytes());
+            }
+            self.alive.store(false, Ordering::SeqCst);
+            self.dirty.store(true, Ordering::SeqCst);
+            self.redraw.notify();
         }
+    }
+
+    fn spawn_pty(&mut self) -> Result<(), String> {
+        let (rows, cols) = self
+            .dims
+            .lock()
+            .map(|d| *d)
+            .unwrap_or((INITIAL_ROWS, INITIAL_COLS));
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| e.to_string())?;
+
+        let shell = preferred_shell_path();
+        let mut cmd = CommandBuilder::new(&shell);
+        if self.cwd.is_dir() {
+            cmd.cwd(&self.cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("CLICOLOR", "1");
+        cmd.env("CARGO_TERM_COLOR", "always");
+        cmd.env("DREAM_TERMINAL", "1");
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("{shell}: {e}"))?;
+        // Drop slave immediately so master sees EOF when shell exits
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("pty reader: {e}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("pty writer: {e}"))?;
+
+        self.alive.store(true, Ordering::SeqCst);
+        let parser_bg = Arc::clone(&self.parser);
+        let alive_bg = Arc::clone(&self.alive);
+        let dirty_bg = Arc::clone(&self.dirty);
+        let redraw_bg = Arc::clone(&self.redraw);
+
+        let _ = std::thread::Builder::new()
+            .name(format!("dream-pty-{}", self.id))
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut p) = parser_bg.lock() {
+                                p.process(&buf[..n]);
+                            }
+                            dirty_bg.store(true, Ordering::SeqCst);
+                            redraw_bg.notify();
+                        }
+                    }
+                }
+                alive_bg.store(false, Ordering::SeqCst);
+                if let Ok(mut p) = parser_bg.lock() {
+                    p.process(b"\r\n\x1b[2m[shell exited - press Enter or + to start a new session]\x1b[0m\r\n");
+                }
+                dirty_bg.store(true, Ordering::SeqCst);
+                redraw_bg.notify();
+            });
+
+        if let Ok(mut m) = self.master.lock() {
+            *m = Some(pair.master);
+        }
+        self.writer = Some(writer);
+        self.child = Some(child);
+        Ok(())
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn is_spawned(&self) -> bool {
+        self.spawned
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.scrollback_offset
+    }
+
+    /// Consumes the dirty flag set by the background PTY reader.
+    pub fn drain_dirty(&mut self) -> bool {
+        self.dirty.swap(false, Ordering::SeqCst)
+    }
+
+    /// Writes raw bytes directly to the PTY stdin (snapping scrollback back to live output).
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.ensure_spawned();
+        if !self.is_alive() {
+            // Restart exited shell on Enter
+            if bytes == b"\r" || bytes == b"\n" {
+                self.restart();
+            }
+            return;
+        }
+        if self.scrollback_offset > 0 {
+            self.set_scrollback(0);
+        }
+        if let Some(ref mut w) = self.writer {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
+    }
+
+    /// Pastes text into the PTY, using bracketed paste when the active app requested it.
+    pub fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.ensure_spawned();
+        let bracketed = self
+            .parser
+            .lock()
+            .is_ok_and(|p| p.screen().bracketed_paste());
+        if bracketed {
+            self.write_bytes(b"\x1b[200~");
+            self.write_bytes(text.as_bytes());
+            self.write_bytes(b"\x1b[201~");
+        } else {
+            // Convert LF to CR so shells treat pasted newlines properly
+            let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+            self.write_bytes(normalized.as_bytes());
+        }
+    }
+
+    /// Sends an arrow key respecting VT100 application-cursor mode (`vim`, `less`, `htop`).
+    pub fn send_arrow(&mut self, dir: ArrowDir) {
+        let app_cursor = self
+            .parser
+            .lock()
+            .is_ok_and(|p| p.screen().application_cursor());
+        let seq: &[u8] = match (dir, app_cursor) {
+            (ArrowDir::Up, false) => b"\x1b[A",
+            (ArrowDir::Down, false) => b"\x1b[B",
+            (ArrowDir::Right, false) => b"\x1b[C",
+            (ArrowDir::Left, false) => b"\x1b[D",
+            (ArrowDir::Up, true) => b"\x1bOA",
+            (ArrowDir::Down, true) => b"\x1bOB",
+            (ArrowDir::Right, true) => b"\x1bOC",
+            (ArrowDir::Left, true) => b"\x1bOD",
+        };
+        self.write_bytes(seq);
+    }
+
+    /// Dynamically resizes both the `vt100::Parser` grid and OS PTY (`SIGWINCH` / ConPTY).
+    #[cfg(test)]
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        (self.resize_callback())(rows, cols);
+    }
+
+    /// Scrolls through `vt100` scrollback buffer with fractional wheel accumulation.
+    pub fn scroll_wheel(&mut self, delta_lines: f32) {
+        self.scroll_accum += delta_lines;
+        let steps = self.scroll_accum.trunc() as isize;
+        if steps == 0 {
+            return;
+        }
+        self.scroll_accum -= steps as f32;
+        // Positive scroll wheel delta (scroll up) increases scrollback offset
+        let next = if steps > 0 {
+            self.scrollback_offset.saturating_add(steps as usize)
+        } else {
+            self.scrollback_offset
+                .saturating_sub(steps.unsigned_abs())
+        };
+        self.set_scrollback(next);
+    }
+
+    pub fn set_scrollback(&mut self, offset: usize) {
+        if let Ok(mut p) = self.parser.lock() {
+            p.screen_mut().set_scrollback(offset.min(SCROLLBACK_LINES));
+            self.scrollback_offset = p.screen().scrollback();
+        }
+    }
+
+    /// Clears the terminal display via standard `Ctrl+L` form-feed to the running shell.
+    pub fn clear_screen(&mut self) {
+        self.set_scrollback(0);
+        self.write_bytes(b"\x0c");
+    }
+
+    /// Restarts the shell process inside a fresh PTY in `self.cwd`.
+    pub fn restart(&mut self) {
+        self.kill_child();
+        let (rows, cols) = self
+            .dims
+            .lock()
+            .map(|d| *d)
+            .unwrap_or((INITIAL_ROWS, INITIAL_COLS));
+        if let Ok(mut p) = self.parser.lock() {
+            *p = vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES);
+        }
+        self.scrollback_offset = 0;
+        self.spawned = false;
+        self.ensure_spawned();
+    }
+
+    /// Returns the visible screen plain text (useful for clipboard export & tests).
+    pub fn screen_contents(&self) -> String {
+        self.parser
+            .lock()
+            .map(|p| p.screen().contents())
+            .unwrap_or_default()
+    }
+
+    /// Feeds raw VT100 bytes directly into the parser (for deterministic unit tests).
+    #[cfg(test)]
+    pub fn feed_test_bytes(&mut self, bytes: &[u8]) {
+        if let Ok(mut p) = self.parser.lock() {
+            p.process(bytes);
+        }
+    }
+
+    /// Captures a lightweight immutable snapshot of the terminal cell grid for GPU painting.
+    pub fn snapshot_for_paint(&self, theme: DreamTheme, focused: bool) -> TerminalPaintSnapshot {
+        let Ok(parser) = self.parser.lock() else {
+            return TerminalPaintSnapshot::default();
+        };
+        let screen = parser.screen();
+        let (rows_nz, cols_nz) = screen.size();
+        let rows = rows_nz.get();
+        let cols = cols_nz.get();
+        let (cur_row, cur_col) = screen.cursor_position();
+        let cursor_visible = !screen.hide_cursor() && screen.scrollback() == 0;
+        let default_fg = theme.editor_foreground;
+        let default_bg = theme.editor_background;
+        let is_light = theme.kind == ThemeKind::LightModern;
+
+        let mut grid_rows = Vec::with_capacity(usize::from(rows));
+        for r in 0..rows {
+            let mut text = String::with_capacity(usize::from(cols));
+            let mut runs: Vec<StyledCellRun> = Vec::new();
+            let mut bg_rects: Vec<BgRectRun> = Vec::new();
+
+            for c_idx in 0..cols {
+                let Some(cell) = screen.cell(r, c_idx) else {
+                    text.push(' ');
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let mut fg = vt_color_to_rgba(cell.fgcolor(), default_fg, is_light);
+                let mut bg = vt_color_to_rgba(cell.bgcolor(), default_bg, is_light);
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let bold = cell.bold();
+                let italic = cell.italic();
+                let underline = cell.underline();
+
+                if bg != default_bg {
+                    let span_cols = if cell.is_wide() { 2 } else { 1 };
+                    if let Some(last_bg) = bg_rects.last_mut()
+                        && last_bg.color == bg
+                        && last_bg.start_col + last_bg.col_count == usize::from(c_idx)
+                    {
+                        last_bg.col_count += span_cols;
+                    } else {
+                        bg_rects.push(BgRectRun {
+                            start_col: usize::from(c_idx),
+                            col_count: span_cols,
+                            color: bg,
+                        });
+                    }
+                }
+
+                let ch_str = cell.contents();
+                let appended = if ch_str.is_empty() { " " } else { ch_str };
+                let byte_len = appended.len();
+                text.push_str(appended);
+
+                if let Some(last) = runs.last_mut()
+                    && last.fg == fg
+                    && last.bold == bold
+                    && last.italic == italic
+                    && last.underline == underline
+                {
+                    last.len += byte_len;
+                } else {
+                    runs.push(StyledCellRun {
+                        len: byte_len,
+                        fg,
+                        bold,
+                        italic,
+                        underline,
+                    });
+                }
+            }
+
+            grid_rows.push(TerminalPaintRow {
+                text,
+                runs,
+                bg_rects,
+            });
+        }
+
+        TerminalPaintSnapshot {
+            rows: grid_rows,
+            cursor_row: usize::from(cur_row),
+            cursor_col: usize::from(cur_col),
+            cursor_visible,
+            focused,
+            scrollback: screen.scrollback(),
+            theme,
+        }
+    }
+
+    fn kill_child(&mut self) {
+        self.writer = None;
+        if let Ok(mut m) = self.master.lock() {
+            *m = None;
+        }
+        if let Some(ref mut child) = self.child {
+            let _ = child.kill();
+        }
+        self.child = None;
+        self.alive.store(false, Ordering::SeqCst);
     }
 }
 
-/// Manages one or more integrated terminal sessions for the Dream IDE window.
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.kill_child();
+    }
+}
+
+/// One VS Code-style terminal group containing 1..4 side-by-side split PTY panes.
+pub struct TerminalGroup {
+    pub panes: Vec<TerminalSession>,
+    pub active_pane: usize,
+}
+
+impl TerminalGroup {
+    pub fn active(&self) -> &TerminalSession {
+        &self.panes[self.active_pane.min(self.panes.len() - 1)]
+    }
+
+    pub fn active_mut(&mut self) -> &mut TerminalSession {
+        let idx = self.active_pane.min(self.panes.len() - 1);
+        &mut self.panes[idx]
+    }
+}
+
+/// Manages multiple cross-OS PTY terminal groups & side-by-side split panes inside Dream's panel.
 pub struct TerminalManager {
-    pub sessions: Vec<TerminalSession>,
-    pub active: usize,
+    pub groups: Vec<TerminalGroup>,
+    pub active_group: usize,
     next_id: u64,
     default_cwd: PathBuf,
     redraw: Arc<RedrawCoalescer>,
@@ -935,173 +510,502 @@ pub struct TerminalManager {
 
 impl TerminalManager {
     pub fn new(workspace_root: PathBuf, redraw: Arc<RedrawCoalescer>) -> Self {
-        let first = TerminalSession::new(1, workspace_root.clone(), Arc::clone(&redraw));
+        let first = TerminalSession::new_lazy(1, workspace_root.clone(), Arc::clone(&redraw));
         Self {
-            sessions: vec![first],
-            active: 0,
+            groups: vec![TerminalGroup {
+                panes: vec![first],
+                active_pane: 0,
+            }],
+            active_group: 0,
             next_id: 2,
             default_cwd: workspace_root,
             redraw,
         }
     }
 
+    pub fn active_group(&self) -> &TerminalGroup {
+        &self.groups[self.active_group.min(self.groups.len() - 1)]
+    }
+
+    pub fn active_group_mut(&mut self) -> &mut TerminalGroup {
+        let idx = self.active_group.min(self.groups.len() - 1);
+        &mut self.groups[idx]
+    }
+
     pub fn active(&self) -> &TerminalSession {
-        &self.sessions[self.active.min(self.sessions.len() - 1)]
+        self.active_group().active()
     }
 
     pub fn active_mut(&mut self) -> &mut TerminalSession {
-        let idx = self.active.min(self.sessions.len() - 1);
-        &mut self.sessions[idx]
+        self.active_group_mut().active_mut()
     }
 
+    pub fn ensure_active_spawned(&mut self) {
+        self.active_mut().ensure_spawned();
+    }
+
+    /// Creates a new independent terminal group (shown as a new entry in the terminal list).
     pub fn new_session(&mut self) {
         let id = self.next_id;
         self.next_id += 1;
-        let cwd = self.default_cwd.clone();
-        self.sessions
-            .push(TerminalSession::new(id, cwd, Arc::clone(&self.redraw)));
-        self.active = self.sessions.len() - 1;
+        let mut session =
+            TerminalSession::new_lazy(id, self.default_cwd.clone(), Arc::clone(&self.redraw));
+        session.ensure_spawned();
+        self.groups.push(TerminalGroup {
+            panes: vec![session],
+            active_pane: 0,
+        });
+        self.active_group = self.groups.len() - 1;
     }
 
-    /// Closes session at `idx`. Returns `true` if that was the final session (so caller
-    /// may hide the panel; a fresh idle session is recreated for next open).
-    pub fn close_session(&mut self, idx: usize) -> bool {
-        if self.sessions.len() <= 1 {
-            let cwd = self.default_cwd.clone();
+    /// Splits the active terminal group side-by-side with a new live PTY pane (up to 4 panes).
+    pub fn split_active_group(&mut self) {
+        if self.active_group().panes.len() >= 4 {
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let cwd = self.active().cwd.clone();
+        let redraw = Arc::clone(&self.redraw);
+        let mut session = TerminalSession::new_lazy(id, cwd, redraw);
+        session.ensure_spawned();
+        let group = self.active_group_mut();
+        let insert_at = (group.active_pane + 1).min(group.panes.len());
+        group.panes.insert(insert_at, session);
+        group.active_pane = insert_at;
+    }
+
+    /// Focuses a specific `(group_idx, pane_idx)` terminal pane.
+    pub fn select_pane(&mut self, group_idx: usize, pane_idx: usize) {
+        if group_idx < self.groups.len() {
+            self.active_group = group_idx;
+            let group = &mut self.groups[group_idx];
+            group.active_pane = pane_idx.min(group.panes.len().saturating_sub(1));
+            group.active_mut().ensure_spawned();
+        }
+    }
+
+    /// Closes a specific `(group_idx, pane_idx)` pane. Returns `true` if it was the very last
+    /// pane across all groups (replacing it with a fresh lazy shell so caller may hide the panel).
+    pub fn close_pane(&mut self, group_idx: usize, pane_idx: usize) -> bool {
+        if group_idx >= self.groups.len() {
+            return false;
+        }
+        if self.groups[group_idx].panes.len() > 1 {
+            let group = &mut self.groups[group_idx];
+            if pane_idx < group.panes.len() {
+                group.panes.remove(pane_idx);
+                group.active_pane = group.active_pane.min(group.panes.len() - 1);
+            }
+            return false;
+        }
+        if self.groups.len() <= 1 {
             let id = self.next_id;
             self.next_id += 1;
-            self.sessions[0] = TerminalSession::new(id, cwd, Arc::clone(&self.redraw));
-            self.active = 0;
+            self.groups[0] = TerminalGroup {
+                panes: vec![TerminalSession::new_lazy(
+                    id,
+                    self.default_cwd.clone(),
+                    Arc::clone(&self.redraw),
+                )],
+                active_pane: 0,
+            };
+            self.active_group = 0;
             return true;
         }
-        if idx < self.sessions.len() {
-            self.sessions.remove(idx);
-            self.active = self.active.min(self.sessions.len() - 1);
-        }
+        self.groups.remove(group_idx);
+        self.active_group = self.active_group.min(self.groups.len() - 1);
         false
+    }
+
+    /// Closes the currently focused terminal pane (or group if single-pane).
+    pub fn close_active(&mut self) -> bool {
+        let g = self.active_group;
+        let p = self.active_group().active_pane;
+        self.close_pane(g, p)
+    }
+
+    /// Total number of terminal panes across all groups.
+    pub fn total_panes(&self) -> usize {
+        self.groups.iter().map(|g| g.panes.len()).sum()
     }
 
     pub fn set_default_cwd(&mut self, new_root: PathBuf) {
         self.default_cwd = new_root.clone();
-        // If the only session is still idle with no command history, keep its cwd synced.
-        if self.sessions.len() == 1
-            && !self.sessions[0].is_running()
-            && self.sessions[0].history.is_empty()
+        if self.groups.len() == 1
+            && self.groups[0].panes.len() == 1
+            && !self.groups[0].panes[0].is_spawned()
         {
-            self.sessions[0].cwd = new_root;
+            self.groups[0].panes[0].cwd = new_root;
         }
     }
 
     pub fn drain_events(&mut self) -> bool {
         let mut changed = false;
-        for session in &mut self.sessions {
-            if session.drain_events() {
-                changed = true;
+        for g in &mut self.groups {
+            for s in &mut g.panes {
+                if s.drain_dirty() {
+                    changed = true;
+                }
             }
         }
         changed
     }
 
-    pub fn any_running(&self) -> bool {
-        self.sessions.iter().any(TerminalSession::is_running)
+    pub fn any_alive(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|g| g.panes.iter().any(TerminalSession::is_alive))
     }
 }
 
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    if i == 0 {
-        return 0;
-    }
-    i -= 1;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+// ---- GPU-Painted Terminal Canvas Element ----
+
+#[derive(Clone)]
+pub(crate) struct StyledCellRun {
+    pub(crate) len: usize,
+    pub(crate) fg: RgbaColor,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
 }
 
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    if i >= s.len() {
-        return s.len();
-    }
-    i += 1;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
+#[derive(Clone)]
+struct BgRectRun {
+    start_col: usize,
+    col_count: usize,
+    color: RgbaColor,
 }
 
-fn apply_sgr(style: &mut AnsiStyle, params: &str) {
-    if params.is_empty() {
-        *style = AnsiStyle::default();
-        return;
-    }
-    let nums: Vec<u16> = params
-        .split(';')
-        .map(|p| p.parse::<u16>().unwrap_or(0))
-        .collect();
-    let mut i = 0;
-    while i < nums.len() {
-        match nums[i] {
-            0 => *style = AnsiStyle::default(),
-            1 => style.bold = true,
-            2 => style.dim = true,
-            22 => {
-                style.bold = false;
-                style.dim = false;
-            }
-            30 => style.fg = Some(0x484F58), // black / dark gray
-            31 => style.fg = Some(0xF14C4C), // red
-            32 => style.fg = Some(0x23D18B), // green
-            33 => style.fg = Some(0xF5F543), // yellow
-            34 => style.fg = Some(0x3B8EEA), // blue
-            35 => style.fg = Some(0xD670D6), // magenta
-            36 => style.fg = Some(0x29B8DB), // cyan
-            37 => style.fg = Some(0xE5E5E5), // white
-            39 => style.fg = None,
-            90 => style.fg = Some(0x666666),
-            91 => style.fg = Some(0xFF6B6B),
-            92 => style.fg = Some(0x3FB950),
-            93 => style.fg = Some(0xE3B341),
-            94 => style.fg = Some(0x58A6FF),
-            95 => style.fg = Some(0xBC8CFF),
-            96 => style.fg = Some(0x56D4DD),
-            97 => style.fg = Some(0xFFFFFF),
-            38 if i + 2 < nums.len() && nums[i + 1] == 5 => {
-                style.fg = Some(ansi_256_to_rgb(nums[i + 2] as u8));
-                i += 2;
-            }
-            38 if i + 4 < nums.len() && nums[i + 1] == 2 => {
-                let r = (nums[i + 2].min(255)) as u32;
-                let g = (nums[i + 3].min(255)) as u32;
-                let b = (nums[i + 4].min(255)) as u32;
-                style.fg = Some((r << 16) | (g << 8) | b);
-                i += 4;
-            }
-            _ => {}
+#[derive(Clone)]
+pub(crate) struct TerminalPaintRow {
+    pub(crate) text: String,
+    pub(crate) runs: Vec<StyledCellRun>,
+    bg_rects: Vec<BgRectRun>,
+}
+
+/// Immutable snapshot of the active PTY screen ready for GPUI painting.
+#[derive(Clone)]
+pub struct TerminalPaintSnapshot {
+    pub(crate) rows: Vec<TerminalPaintRow>,
+    cursor_row: usize,
+    cursor_col: usize,
+    cursor_visible: bool,
+    focused: bool,
+    scrollback: usize,
+    theme: DreamTheme,
+}
+
+impl Default for TerminalPaintSnapshot {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: false,
+            focused: false,
+            scrollback: 0,
+            theme: DreamTheme::dark_modern(),
         }
-        i += 1;
     }
 }
 
-fn ansi_256_to_rgb(n: u8) -> u32 {
+/// Callback fired when the painted terminal canvas bounds imply a new `(rows, cols)` PTY grid size.
+type ResizeCallback = Box<dyn Fn(u16, u16) + 'static>;
+
+/// Custom GPUI `Element` painting the `vt100` cell grid directly on the GPU at 120 Hz.
+pub struct TerminalCanvasElement {
+    snapshot: TerminalPaintSnapshot,
+    font_size_px: f32,
+    on_resize: Option<ResizeCallback>,
+}
+
+impl TerminalCanvasElement {
+    pub fn new(
+        snapshot: TerminalPaintSnapshot,
+        font_size_px: f32,
+        on_resize: impl Fn(u16, u16) + 'static,
+    ) -> Self {
+        Self {
+            snapshot,
+            font_size_px,
+            on_resize: Some(Box::new(on_resize)),
+        }
+    }
+}
+
+pub struct TerminalPrepaintState {
+    hitbox: Hitbox,
+    cell_width: f32,
+    line_height: f32,
+    shaped_rows: Vec<ShapedLine>,
+}
+
+fn terminal_mono_font(weight: FontWeight, italic: bool) -> Font {
+    let family = if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(windows) {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    };
+    Font {
+        family: family.into(),
+        features: Default::default(),
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+            "JetBrains Mono".to_owned(),
+            "Liberation Mono".to_owned(),
+            "Ubuntu Mono".to_owned(),
+            "monospace".to_owned(),
+        ])),
+        weight,
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+    }
+}
+
+impl Element for TerminalCanvasElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TerminalPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name("dream-terminal-canvas".into()))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = gpui::relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
+        let font_size = px(self.font_size_px);
+        let base_font = terminal_mono_font(FontWeight::NORMAL, false);
+        let sample = window.text_system().shape_line(
+            "M".into(),
+            font_size,
+            &[TextRun {
+                len: 1,
+                font: base_font,
+                color: hsla_color(self.snapshot.theme.editor_foreground),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        let cell_width = f32::from(sample.width).max(self.font_size_px * 0.58);
+        let line_height = (self.font_size_px * 1.38).round().max(14.0);
+
+        let inner_w = (f32::from(bounds.size.width) - TERM_PAD_X * 2.0).max(cell_width * 20.0);
+        let inner_h = (f32::from(bounds.size.height) - TERM_PAD_Y * 2.0).max(line_height * 4.0);
+        let target_cols = (inner_w / cell_width).floor() as u16;
+        let target_rows = (inner_h / line_height).floor() as u16;
+        if let Some(ref cb) = self.on_resize {
+            cb(target_rows, target_cols);
+        }
+
+        let mut shaped_rows = Vec::with_capacity(self.snapshot.rows.len());
+        for row in &self.snapshot.rows {
+            let runs: Vec<TextRun> = row
+                .runs
+                .iter()
+                .map(|r| TextRun {
+                    len: r.len,
+                    font: terminal_mono_font(
+                        if r.bold {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        },
+                        r.italic,
+                    ),
+                    color: hsla_color(r.fg),
+                    background_color: None,
+                    underline: r.underline.then(|| UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(hsla_color(r.fg)),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                })
+                .collect();
+            let shaped = window.text_system().shape_line(
+                row.text.clone().into(),
+                font_size,
+                &runs,
+                None,
+            );
+            shaped_rows.push(shaped);
+        }
+
+        TerminalPrepaintState {
+            hitbox,
+            cell_width,
+            line_height,
+            shaped_rows,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = &prepaint.hitbox;
+        let t = self.snapshot.theme;
+        let origin_x = f32::from(bounds.origin.x) + TERM_PAD_X;
+        let origin_y = f32::from(bounds.origin.y) + TERM_PAD_Y;
+
+        window.paint_quad(fill(bounds, c(t.editor_background)));
+
+        // 1. Paint per-cell background runs (vim statuslines, htop bars, inverse highlights)
+        for (row_idx, row) in self.snapshot.rows.iter().enumerate() {
+            let y = origin_y + (row_idx as f32) * prepaint.line_height;
+            if y > f32::from(bounds.bottom()) {
+                break;
+            }
+            for rect in &row.bg_rects {
+                let x = origin_x + (rect.start_col as f32) * prepaint.cell_width;
+                let w = (rect.col_count as f32) * prepaint.cell_width;
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), px(y)), size(px(w), px(prepaint.line_height))),
+                    c(rect.color),
+                ));
+            }
+        }
+
+        // 2. Paint GPU-shaped monospace rows
+        for (row_idx, shaped) in prepaint.shaped_rows.iter().enumerate() {
+            let y = origin_y + (row_idx as f32) * prepaint.line_height;
+            if y > f32::from(bounds.bottom()) {
+                break;
+            }
+            let _ = shaped.paint(
+                point(px(origin_x), px(y)),
+                px(prepaint.line_height),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+
+        // 3. Paint crisp block cursor (solid when focused, subtle outline when unfocused)
+        if self.snapshot.cursor_visible && self.snapshot.cursor_row < self.snapshot.rows.len() {
+            let cx_px = origin_x + (self.snapshot.cursor_col as f32) * prepaint.cell_width;
+            let cy_px = origin_y + (self.snapshot.cursor_row as f32) * prepaint.line_height;
+            let cursor_bounds = Bounds::new(
+                point(px(cx_px), px(cy_px)),
+                size(px(prepaint.cell_width.max(7.0)), px(prepaint.line_height)),
+            );
+            if self.snapshot.focused {
+                let mut cur_color = c(t.focus_border);
+                cur_color.a = 0.65;
+                window.paint_quad(fill(cursor_bounds, cur_color));
+            } else {
+                let mut border_color = c(t.description_foreground);
+                border_color.a = 0.55;
+                window.paint_quad(gpui::outline(cursor_bounds, border_color, gpui::BorderStyle::Solid));
+            }
+        }
+
+        let _ = self.snapshot.scrollback;
+    }
+}
+
+fn preferred_shell_path() -> String {
+    if cfg!(windows) {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_owned())
+    } else {
+        default_shell()
+    }
+}
+
+fn vt_color_to_rgba(color: vt100::Color, default: RgbaColor, is_light: bool) -> RgbaColor {
+    match color {
+        vt100::Color::Default => default,
+        vt100::Color::Rgb(r, g, b) => {
+            RgbaColor(((u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8)) | 0xFF)
+        }
+        vt100::Color::Idx(idx) => RgbaColor((ansi_256_to_rgb(idx, is_light) << 8) | 0xFF),
+    }
+}
+
+fn ansi_256_to_rgb(n: u8, is_light: bool) -> u32 {
+    if is_light {
+        match n {
+            0 => 0x09090B,
+            1 => 0xCD3131,
+            2 => 0x008055,
+            3 => 0x946800,
+            4 => 0x0451A5,
+            5 => 0xBC05BC,
+            6 => 0x0598BC,
+            7 => 0x555555,
+            8 => 0x666666,
+            9 => 0xCD3131,
+            10 => 0x14CE14,
+            11 => 0xB5BA00,
+            12 => 0x0451A5,
+            13 => 0xBC05BC,
+            14 => 0x0598BC,
+            15 => 0x1F1F1F,
+            _ => ansi_256_cube_or_gray(n),
+        }
+    } else {
+        match n {
+            0 => 0x18181B,
+            1 => 0xF14C4C,
+            2 => 0x23D18B,
+            3 => 0xE3B341,
+            4 => 0x3B8EEA,
+            5 => 0xD670D6,
+            6 => 0x29B8DB,
+            7 => 0xE5E5E5,
+            8 => 0x71717A,
+            9 => 0xFF6B6B,
+            10 => 0x3FB950,
+            11 => 0xF5F543,
+            12 => 0x58A6FF,
+            13 => 0xBC8CFF,
+            14 => 0x56D4DD,
+            15 => 0xFFFFFF,
+            _ => ansi_256_cube_or_gray(n),
+        }
+    }
+}
+
+fn ansi_256_cube_or_gray(n: u8) -> u32 {
     match n {
-        0 => 0x000000,
-        1 => 0xCD3131,
-        2 => 0x0DBC79,
-        3 => 0xE5E510,
-        4 => 0x2472C8,
-        5 => 0xBC3FBC,
-        6 => 0x11A8CD,
-        7 => 0xE5E5E5,
-        8 => 0x666666,
-        9 => 0xF14C4C,
-        10 => 0x23D18B,
-        11 => 0xF5F543,
-        12 => 0x3B8EEA,
-        13 => 0xD670D6,
-        14 => 0x29B8DB,
-        15 => 0xFFFFFF,
         16..=231 => {
             let v = n - 16;
             let r = v / 36;
@@ -1114,5 +1018,6 @@ fn ansi_256_to_rgb(n: u8) -> u32 {
             let gray = 8 + 10 * u32::from(n - 232);
             (gray << 16) | (gray << 8) | gray
         }
+        _ => 0xE5E5E5,
     }
 }

@@ -1,0 +1,32 @@
+---
+title: Workspace Trust & DreamComponent
+description: Capability-based process launching with revocable TrustTokens and building background DreamComponents with KernelInbox.
+---
+
+Dream treats every newly opened folder as **untrusted by default** so opening an unknown repository can never execute arbitrary build scripts or language servers without explicit host consent.
+
+## Capability-Based Process Spawning (`TrustToken`)
+
+- `TrustAuthority` lives inside `dream-kernel` and is **intentionally withheld from `dream-sdk`** so components and third-party crates cannot forge workspace trust tokens.
+- When the host grants trust (either workspace-wide or scoped to a single command like `--lsp rust-analyzer`), `dream-kernel` mints an epoch-stamped `TrustToken`.
+- `TrustedCommand` verifies the token's epoch immediately before spawning and returns `TrustedSpawnError::TokenRevoked` if trust was revoked.
+- Long-running background processes (such as `comp-lsp`) run a **proactive 50 ms idle revocation watchdog**, terminating the child immediately when workspace trust is revoked.
+
+## Building a Custom `DreamComponent`
+
+Components extend Dream in-process without blocking the UI thread:
+
+1. Implement `DreamComponent` (`dream_sdk::kernel::DreamComponent`).
+2. Receive lifecycle events (`KernelEvent`) and a `ComponentContext` with a `KernelInbox` sender.
+3. Offload heavy analysis (linting, indexing, diagnostics, semantic tokens) onto background threads using O(1) `BufferSnapshot` clones (`Arc::clone` — ~10.8 ns!).
+4. Post results (`DecorationItem`, status updates, commands) back through `KernelInbox` and call `RedrawCoalescer::notify()`.
+5. The host drains `kernel.pump_inbox()` on the UI thread, applying decorations safely against edit-tracking marks so stale versions never misalign.
+
+## Embedding `comp-lsp`
+
+With the `lsp` feature enabled (`dream_sdk::lsp`), `LspComponent` gives you a ready-to-use, OOM-bounded background LSP client featuring:
+
+- `Content-Length` JSON-RPC framing with resilient recovery
+- Bounded streaming `publishDiagnostics` parsing (~16 ms / 28 MB on 100k diagnostic floods)
+- Exact `O(N)` UTF-16 surrogate-pair coordinate mapping
+- Automatic stale-version filtering and dead-server detach

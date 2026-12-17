@@ -15,6 +15,7 @@ members = [
 ]
 exclude = [
     "crates/dream-ui",
+    "docs/wasm-dream",
 ]
 
 [workspace.package]

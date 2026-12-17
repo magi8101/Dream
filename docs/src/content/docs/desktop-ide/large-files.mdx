@@ -1,0 +1,20 @@
+---
+title: Large Files (>64 MiB) & Safety
+description: Disk-paged PieceTree editing for 1 GB+ files, raw-byte preservation, atomic saves, and crash recovery.
+---
+
+Dream uses a two-tier storage engine designed so opening a **1 GB log or CSV** takes **~1.30 ms** and **~4.15 MB RAM** instead of freezing your machine.
+
+## Two-Tier Editing Model
+
+- **Tier A (`<= 64 MiB`):** Loads into a 4 KiB-paged copy-on-write B-tree (`ByteRope`) with `O(1)` snapshots (`~10.8 ns`), `O(log N)` mid-file edits/undo (`~7.5 µs`), and exact line counts.
+- **Tier B (`> 64 MiB` — 100 MiB to Multi-GiB):** Opens instantaneously in a QEmacs-style disk-backed `PagedFile` + `PieceTree` (`4 MiB` LRU read cache, `512 KiB` bounded line checkpoint index).
+  - Initially opens **Read-Only** with a byte-proportional scrollbar so scrubbing across millions of lines never triggers a full scan or bounces.
+  - Press **`F5`** to unlock OOM-safe editing capped at **256 MiB** of dirty RAM.
+  - Saves stream `[Piece::Disk + Piece::Mem]` off-thread in 64 KiB chunks through an `O_EXCL` `0600` sibling temp file + atomic `rename(2)`, rebasing handles cleanly even if you keep typing mid-save.
+
+## Raw-Byte Safety & Crash Recovery
+
+- **Zero silent corruption:** Untouched lines keep their exact original bytes and line endings (`LF`, `CRLF`, or `Mixed`). Files containing binary NULs or non-roundtrip bytes open safely in Hex/Read-Only instead of corrupting into `U+FFFD`.
+- **Zero `mmap`:** Avoids Windows `ERROR_USER_MAPPED_FILE` locks and Unix `SIGBUS` crashes when external tools truncate an open file.
+- **Crash Recovery (`DRMJRN03`):** Compact binary delta journaling (~289 B per edit batch, `O_NOFOLLOW`, `0600`) flushes automatically on idle and on abnormal/signal exits, with startup recovery prompts.

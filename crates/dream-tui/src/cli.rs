@@ -25,12 +25,16 @@ pub struct CliRunConfig<'a> {
     /// Executable name reported in `--help`, `--version`, diagnostics, and `--update`
     /// asset selection (`"dream-tui"` or `"dream"`).
     pub binary_name: &'a str,
+    /// Release version string reported by `--version` and compared by `--update` /
+    /// background update checks (decoupled from `dream-tui`'s internal crate version).
+    pub current_version: &'a str,
 }
 
 impl Default for CliRunConfig<'_> {
     fn default() -> Self {
         Self {
             binary_name: "dream-tui",
+            current_version: env!("CARGO_PKG_VERSION"),
         }
     }
 }
@@ -176,12 +180,13 @@ where
                     let (maj, min, pat) = kernel_api_version();
                     println!(
                         "{bin} {} (dream-tui, dream-kernel ABI {maj}.{min}.{pat})",
-                        env!("CARGO_PKG_VERSION")
+                        config.current_version
                     );
                     return Ok(());
                 }
                 "--update" => {
-                    if let Err(e) = update::run_self_update_for(bin) {
+                    if let Err(e) = update::run_self_update_with_version(bin, config.current_version)
+                    {
                         eprintln!("{bin}: update failed: {e}");
                         std::process::exit(1);
                     }
@@ -298,7 +303,13 @@ where
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_res = run_loop(&mut terminal, &mut app, &term_flag, !no_update_check);
+    let run_res = run_loop(
+        &mut terminal,
+        &mut app,
+        &term_flag,
+        !no_update_check,
+        config.current_version,
+    );
 
     // Flush crash-recovery journal on abnormal/signal/hangup exits only; an explicit
     // user-confirmed Ctrl+Q quit does not write a fresh journal (Emacs `kill-emacs` rule).
@@ -310,7 +321,7 @@ where
 
     run_res?;
     if app.update_requested
-        && let Err(e) = update::run_self_update_for(bin)
+        && let Err(e) = update::run_self_update_with_version(bin, config.current_version)
     {
         eprintln!("{bin}: update failed: {e}");
         std::process::exit(1);
@@ -364,6 +375,7 @@ fn run_loop(
     app: &mut TuiApp,
     term_flag: &AtomicBool,
     update_check_enabled: bool,
+    current_version: &str,
 ) -> io::Result<bool> {
     let mut last_disk_check = Instant::now();
     let mut last_activity = Instant::now();
@@ -509,7 +521,10 @@ fn run_loop(
             && last_activity.elapsed() >= Duration::from_millis(500)
         {
             update_check_spawned = true;
-            update_rx = update::spawn_background_update_check(app.update_prefs_path.clone());
+            update_rx = update::spawn_background_update_check_for_version(
+                app.update_prefs_path.clone(),
+                current_version,
+            );
         }
 
         // Pump background worker messages (e.g. comp-lsp diagnostics/semantic tokens)

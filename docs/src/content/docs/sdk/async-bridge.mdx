@@ -1,0 +1,33 @@
+---
+title: Async Bridge & Zero-Polling Wakeups
+description: Deep dive into DreamRuntime's dual-lane worker pool, detach-to-completion saves, 1 GB async search, and RedrawCoalescer.
+---
+
+`dream_sdk::async_api` is **runtime-agnostic**: every async method returns a standard `std::future::Future` that works with GPUI's executor, `smol`, `tokio`, `pollster`, or `dream_sdk::async_api::block_on`.
+
+## Dual-Lane Worker Pool (Saves Never Hit `QueueFull`)
+
+`DreamRuntime` separates background work into two lanes:
+
+1. **Reserved Durable Lane (`durable_queue`):** `save_buffer_async`, `save_snapshot_async`, and `flush_journal_async`.
+   - **Never returns `SdkError::QueueFull`** even when Explorer directory scans or 1 GB searches saturate the general queue.
+   - Preempts general work and serializes saves strictly per `BufferId` so back-to-back `Ctrl+S` presses can never rename out of order.
+   - Repeated queued saves for the same buffer coalesce (`CoalesceKey::Save(BufferId)` — latest state wins), while incremental journal flushes execute strictly FIFO.
+2. **Bounded General Lane (`general_queue`, default cap 64):** `open_file_async`, `search_buffer_async`, `list_directory_async`, `scan_recoveries_async`.
+   - Applies keyed coalescing (e.g. rapid Explorer refreshes collapse; starting a new search auto-cancels the prior in-flight search for that buffer).
+   - Under extreme bursts, returns retryable `SdkError::QueueFull` so your UI can retry or degrade gracefully without OOMing.
+
+## Detach-to-Completion Atomic Saves
+
+Dropping a `SaveHandle` mid-write **never leaves a torn file**:
+
+- By default, a dropped `SaveHandle` detaches and finishes writing atomically in the background (`O_EXCL` `0600` temp file → `sync_all` → atomic `rename(2)`).
+- Calling `handle.abort_before_rename()` cancels cleanly before the rename step and removes the temp file.
+- Calling `runtime.shutdown()` (or dropping `DreamRuntime`) cancels queued general work immediately while **draining every queued and in-flight durable save & journal flush to completion**.
+- Works identically on both `<= 64 MiB` `ByteRope` buffers and `> 64 MiB` `F5`-unlocked `PieceTree` buffers (streaming `[Piece::Disk + Piece::Mem]` in 64 KiB chunks at flat ~4 MB RSS and rebasing cleanly if edits arrive mid-save).
+
+## `RedrawCoalescer` Wakeup Contract
+
+- Synchronous submission errors (e.g. `Err(SdkError::QueueFull)`) do **not** fire `notify()`.
+- Every accepted handle (`AsyncTask` / `SaveHandle`) fires `notify()` on **all** terminal outcomes (`Ok`, `Cancelled`, `Kernel`, `Io`).
+- Always call `coalescer.begin_frame()` **before** draining completions (`try_take` / `drain_completions`) so a completion arriving mid-drain is guaranteed to schedule the next frame.

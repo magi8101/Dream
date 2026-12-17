@@ -102,10 +102,25 @@ jobs:
     needs: [build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches repo-root VERSION
+        shell: bash
+        run: |
+          EXPECTED="v$(tr -d '[:space:]' < VERSION)"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match VERSION file (${EXPECTED})" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Include cross-OS installers (install.sh & install.ps1)
+        shell: bash
+        run: |
+          cp docs/public/install.sh artifacts/install.sh
+          cp docs/public/install.ps1 artifacts/install.ps1
+          chmod +x artifacts/install.sh
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |

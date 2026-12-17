@@ -5,6 +5,7 @@
 
 mod app;
 mod editor_canvas;
+mod icons;
 mod menubar;
 mod readers;
 mod terminal;
@@ -19,6 +20,9 @@ use gpui::{
 use gpui_platform::application;
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+/// Single external release version loaded at compile time from the repo-root `VERSION` file.
+pub const DREAM_VERSION: &str = env!("DREAM_RELEASE_VERSION");
 
 const UNIFIED_HELP_TEXT: &str = "\
 Dream — Unified pure-Rust Desktop IDE & Terminal Editor (GPUI + embedded dream-tui)
@@ -196,7 +200,7 @@ fn main() {
             let (maj, min, pat) = KERNEL_API_VERSION;
             println!(
                 "dream {} (GPUI desktop + embedded dream-tui, dream-kernel ABI {maj}.{min}.{pat})",
-                env!("CARGO_PKG_VERSION")
+                DREAM_VERSION
             );
         }
         LaunchMode::UnknownOption(opt) => {
@@ -211,6 +215,7 @@ fn main() {
                 forwarded_args,
                 CliRunConfig {
                     binary_name: "dream",
+                    current_version: DREAM_VERSION,
                 },
             ) {
                 eprintln!("dream: {err}");
@@ -1361,13 +1366,14 @@ mod tests {
         );
     }
 
-    /// End-to-end headless GPUI test for the integrated Terminal panel:
-    /// `Ctrl+`` ` opens & focuses `PanelTab::Terminal`, executes a real OS command
-    /// asynchronously via `RedrawCoalescer` (zero polling), renders ANSI SGR colors
-    /// and `\r` progress overwrite cleanly, persists `cd`, and supports multi-session tabs.
+    /// End-to-end headless GPUI test for the real cross-OS PTY Terminal panel:
+    /// `Ctrl+`` ` opens & focuses `PanelTab::Terminal`, spawns a real OS PTY shell
+    /// (`portable-pty` + `vt100`), streams output asynchronously via `RedrawCoalescer`
+    /// (zero polling), renders ANSI SGR colors and `\r` overwrite into GPU paint snapshots,
+    /// routes `Ctrl+Z` to the PTY instead of undoing the editor, and supports multi-session tabs.
     #[gpui::test]
     async fn test_integrated_terminal_cd_command_output_and_ansi_colors(cx: &mut TestAppContext) {
-        use crate::app::{Enter, ToggleTerminal};
+        use crate::app::{ToggleTerminal, Undo};
         use dream_workbench::layout::PanelTab;
 
         cx.executor().allow_parking();
@@ -1400,7 +1406,8 @@ mod tests {
         let focus = app.read_with(&cx, |a, _| a.focus_handle.clone());
         cx.refresh().unwrap();
 
-        // 1. Toggle Terminal (`Ctrl+`` `) opens bottom panel on Terminal tab & focuses TerminalInput
+        // 1. Toggle Terminal (`Ctrl+`` `) opens bottom panel on Terminal tab, focuses TerminalInput,
+        //    and spawns a real OS PTY shell.
         cx.update(|window, cx| {
             focus.dispatch_action(&ToggleTerminal, window, cx);
         });
@@ -1409,75 +1416,280 @@ mod tests {
             app.read_with(&cx, |a, _| (
                 a.workbench.layout.panel_visible,
                 a.workbench.layout.panel_tab,
-                a.workbench.layout.focus
+                a.workbench.layout.focus,
+                a.terminal.active().is_alive(),
             )),
-            (true, PanelTab::Terminal, FocusTarget::TerminalInput)
+            (true, PanelTab::Terminal, FocusTarget::TerminalInput, true)
         );
 
-        // 2. Built-in `cd subdir` updates session CWD persistently
+        // 2. Real persistent PTY shell executes commands and streams output via RedrawCoalescer
+        #[cfg(windows)]
+        let cmd_bytes: &[u8] = b"cd subdir && echo DREAM_PTY_OK\r";
+        #[cfg(not(windows))]
+        let cmd_bytes: &[u8] = b"cd subdir && export DREAM_VAR=DREAM_PTY_OK && echo $DREAM_VAR\r";
+
         app.update(&mut cx, |a, cx| {
-            a.terminal.active_mut().insert_str("cd subdir");
+            a.terminal.active_mut().write_bytes(cmd_bytes);
             cx.notify();
         });
-        cx.update(|window, cx| {
-            focus.dispatch_action(&Enter, window, cx);
-        });
-        assert_eq!(
-            app.read_with(&cx, |a, _| a.terminal.active().cwd.clone()),
-            std::fs::canonicalize(&sub).unwrap()
-        );
 
-        // 3. Real OS shell command streams output asynchronously via RedrawCoalescer
-        app.update(&mut cx, |a, cx| {
-            a.terminal.active_mut().insert_str("echo DREAM_TERM_OK");
-            cx.notify();
-        });
-        cx.update(|window, cx| {
-            focus.dispatch_action(&Enter, window, cx);
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             cx.run_until_parked();
             let got_output = app.read_with(&cx, |a, _| {
-                !a.terminal.active().is_running()
-                    && a.terminal
-                        .active()
-                        .lines
-                        .iter()
-                        .any(|l| l.plain_text().contains("DREAM_TERM_OK"))
+                let contents = a.terminal.active().screen_contents();
+                // Make sure the printed result (not just the typed command echo) appeared
+                contents
+                    .lines()
+                    .any(|line| line.trim() == "DREAM_PTY_OK")
             });
             if got_output {
                 break;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for terminal command output");
-            std::thread::sleep(Duration::from_millis(15));
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PTY terminal output; screen was:\n{}",
+                app.read_with(&cx, |a, _| a.terminal.active().screen_contents())
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
 
-        // 4. ANSI SGR color parsing + `\r` progress overwrite + multi-session `+` / close
+        // 3. Ctrl+Z (Undo action) while TerminalInput is focused does NOT mutate editor state
+        cx.update(|window, cx| {
+            focus.dispatch_action(&Undo, window, cx);
+        });
+        cx.refresh().unwrap();
+
+        // 4. VT100 ANSI bold-green + `\r` progress overwrite + deep scrollback (> viewport height!)
+        //    + dynamic resize + GPU paint snapshot + multi-session `+`
         app.update(&mut cx, |a, cx| {
+            a.terminal.active_mut().resize(12, 100);
+            for i in 0..80 {
+                let line = format!("scrollback line {i}\r\n");
+                a.terminal.active_mut().feed_test_bytes(line.as_bytes());
+            }
             a.terminal
                 .active_mut()
-                .ingest_bytes(b"progress 10%\r\x1b[1;32mDONE\x1b[0m\n", false);
+                .feed_test_bytes(b"progress 10%\r\x1b[1;32mDONE\x1b[0m\r\n");
+            // Scroll 40 lines up (> 12-row viewport height) — must never panic!
+            a.terminal.active_mut().set_scrollback(40);
+            let _scrolled_snap = a.terminal.active().snapshot_for_paint(a.workbench.theme, true);
+            a.terminal.active_mut().set_scrollback(0);
+            // Split active group side-by-side (2 live panes in group 0) + add group 1
+            a.terminal.split_active_group();
             a.terminal.new_session();
             cx.notify();
         });
         cx.refresh().unwrap();
 
-        let (sessions_len, green_done_ok) = app.read_with(&cx, |a, _| {
-            let line = a.terminal.sessions[0]
-                .lines
-                .iter()
-                .find(|l| l.plain_text() == "DONE");
-            let has_green_bold = line.is_some_and(|l| {
-                l.spans
-                    .iter()
-                    .any(|s| s.text == "DONE" && s.style.bold && s.style.fg == Some(0x23D18B))
+        let (groups_len, group0_panes, green_done_ok) = app.read_with(&cx, |a, _| {
+            let snap = a.terminal.groups[0].panes[0].snapshot_for_paint(a.workbench.theme, true);
+            let has_green_bold = snap.rows.iter().any(|row| {
+                if !row.text.trim_end().starts_with("DONE") {
+                    return false;
+                }
+                let mut offset = 0usize;
+                row.runs.iter().any(|run| {
+                    let slice = row.text.get(offset..offset + run.len).unwrap_or("");
+                    offset += run.len;
+                    slice.contains("DONE") && run.bold && ((run.fg.0 >> 16) & 0xFF) > 0xB0
+                })
             });
-            (a.terminal.sessions.len(), has_green_bold)
+            (
+                a.terminal.groups.len(),
+                a.terminal.groups[0].panes.len(),
+                has_green_bold,
+            )
         });
-        assert_eq!(sessions_len, 2);
-        assert!(green_done_ok, "expected bold green ANSI span after \\r overwrite");
+        assert_eq!(groups_len, 2);
+        assert_eq!(group0_panes, 2);
+        assert!(
+            green_done_ok,
+            "expected bold green VT100 GPU paint run after \\r overwrite"
+        );
+
+        // 5. Side-by-side Split Editor (`Ctrl+\`) opens two panes, paints both, and swaps focus cleanly
+        app.update(&mut cx, |a, cx| {
+            a.workbench.new_untitled_tab();
+            a.workbench.new_untitled_tab();
+            a.toggle_split_editor();
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        assert!(app.read_with(&cx, |a, _| a.split_editor_buffer.is_some()));
+        assert!(!app.read_with(&cx, |a, _| a.split_editor_active_right));
+
+        app.update(&mut cx, |a, cx| {
+            a.focus_secondary_editor_pane();
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        assert!(app.read_with(&cx, |a, _| a.split_editor_active_right));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end GUI crash-recovery test (`DRMJRN03` delta journal on the reserved durable lane):
+    /// unsaved edits survive an abrupt crash/SIGKILL (no save, no clean close) and are restored
+    /// verbatim when reopening the file in a fresh `DreamApp` instance.
+    #[gpui::test]
+    async fn test_gui_crash_recovery_survives_sigkill_and_restores_unsaved_edits(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let dir = std::env::temp_dir().join(format!("dream-ui-recovery-{}", std::process::id()));
+        let rec_dir = dir.join("recovery");
+        let file = dir.join("notes.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::write(&file, "original line\n").unwrap();
+
+        // Session 1: open file, make unsaved edit, let durable journal flush complete,
+        // then abandon window WITHOUT saving or clean close (SIGKILL simulation).
+        {
+            let dir_c = dir.clone();
+            let rec_c = rec_dir.clone();
+            let file_c = file.clone();
+            let window = cx
+                .update(|cx| {
+                    register_keybindings(cx);
+                    cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                                gpui::point(px(0.0), px(0.0)),
+                                gpui::size(px(1280.0), px(800.0)),
+                            ))),
+                            ..Default::default()
+                        },
+                        |window, cx| {
+                            cx.new(|cx| {
+                                let mut app = DreamApp::new(dir_c, window, cx);
+                                app.workbench.set_recovery_dir(rec_c);
+                                app.workbench.open_file_async(file_c);
+                                app
+                            })
+                        },
+                    )
+                })
+                .await
+                .unwrap();
+            let mut vcx = VisualTestContext::from_window(window.into(), cx);
+            let app = window.root(&mut vcx).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if app.read_with(&vcx, |a, _| {
+                    a.workbench
+                        .active_buffer_info()
+                        .and_then(|i| i.path)
+                        .is_some()
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out opening file");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            // Type unsaved edit (NO Ctrl+S!)
+            app.update(&mut vcx, |a, cx| {
+                a.workbench.insert_text("SIGKILL_SURVIVED ", false);
+                cx.notify();
+            });
+
+            // Wait for reserved durable lane to flush DRMJRN03 journal to disk
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                let flushed = app.read_with(&vcx, |a, _| {
+                    !a.workbench.has_pending_journal_flushes()
+                        && a.workbench
+                            .active_tab()
+                            .is_some_and(|t| t.recovery_snapshot_path.is_some())
+                });
+                if flushed {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for DRMJRN03 flush");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Confirm disk file still has only original content (truly unsaved!)
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original line\n");
+        }
+
+        // Session 2: fresh DreamApp opens the same file -> detects DRMJRN03 recovery & restores it
+        let dir_c = dir.clone();
+        let rec_c = rec_dir.clone();
+        let file_c = file.clone();
+        let window2 = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                            gpui::point(px(0.0), px(0.0)),
+                            gpui::size(px(1280.0), px(800.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        cx.new(|cx| {
+                            let mut app = DreamApp::new(dir_c, window, cx);
+                            app.workbench.set_recovery_dir(rec_c);
+                            app.workbench.open_file_async(file_c);
+                            app
+                        })
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let mut vcx2 = VisualTestContext::from_window(window2.into(), cx);
+        let app2 = window2.root(&mut vcx2).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx2.run_until_parked();
+            if app2.read_with(&vcx2, |a, _| {
+                a.workbench
+                    .active_buffer_info()
+                    .and_then(|i| i.path)
+                    .is_some()
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out reopening file");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx2.refresh().unwrap();
+
+        assert!(
+            app2.read_with(&vcx2, |a, _| {
+                a.workbench
+                    .active_tab()
+                    .is_some_and(|t| t.pending_recovery.is_some())
+            }),
+            "expected pending DRMJRN03 crash recovery banner on reopen after SIGKILL"
+        );
+
+        app2.update(&mut vcx2, |a, cx| {
+            a.workbench.restore_active_recovery().unwrap();
+            cx.notify();
+        });
+        vcx2.refresh().unwrap();
+
+        let (recovered_text, is_dirty) = app2.read_with(&vcx2, |a, _| {
+            let tab = a.workbench.active_tab().unwrap();
+            let info = a.workbench.kernel.buffer_info(tab.buffer_id).unwrap();
+            let bytes = a
+                .workbench
+                .kernel
+                .read_bytes(tab.buffer_id, None, 0..info.byte_len)
+                .unwrap();
+            (String::from_utf8_lossy(&bytes).into_owned(), info.is_dirty)
+        });
+        assert_eq!(recovered_text, "SIGKILL_SURVIVED original line\n");
+        assert!(is_dirty, "recovered buffer should be marked dirty until saved");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

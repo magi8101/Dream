@@ -1,0 +1,26 @@
+---
+title: Desktop IDE vs Terminal (-nw)
+description: How Dream's single binary switches cleanly between native GPUI desktop mode and embedded terminal mode.
+---
+
+One binary handles local workstations, remote SSH servers, and headless TTYs without installing two separate editors.
+
+## Launch Modes
+
+| Invocation | Mode | Behavior |
+|---|---|---|
+| `dream [DIR] [FILES...]` | **Desktop IDE** | Opens the native GPUI GPU desktop workbench (Wayland/X11, Metal, DirectX). |
+| `dream -nw [PATH]` / `dream --tui` | **Embedded TUI** | Launches the full `dream-tui` terminal editor directly inside your terminal. |
+| `dream [PATH]` (over SSH / no display) | **Auto-Fallback TUI** | On Linux/Unix with both `WAYLAND_DISPLAY` and `DISPLAY` unset, automatically starts the embedded TUI instead of failing on a missing compositor. |
+| `dream --gui [PATH]` | **Force Desktop** | Explicitly forces GUI startup (disables headless auto-fallback). |
+
+## CLI Reference
+
+```bash
+dream --help          # Unified help for Desktop + TUI modes (exits 0 immediately)
+dream -nw --help      # Full TUI options & QEmacs keybinding cheatsheet
+dream --version       # Prints version + dream-kernel ABI version
+dream -- -file.txt    # End option parsing so dash-prefixed filenames open cleanly
+```
+
+Any TUI-specific flag (`--hex`, `--no-explorer`, `--lsp`, `--lsp-arg`, `--update`) automatically routes to the embedded terminal runner.

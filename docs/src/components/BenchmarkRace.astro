@@ -1,0 +1,204 @@
+<section class="section" id="benchmarks">
+  <div class="container">
+    <h2 class="section-title">Measured numbers (v0.3.5 TUI · pyperf).</h2>
+    <p class="section-sub">
+      End-to-end PTY receipts measured on <strong>Dream v0.3.5 TUI</strong> (with Explorer enabled) on Linux x86_64
+      against bare Vim 9.1 (<code>vim -u NONE -n -i NONE --noplugin</code>, 15 samples/bench, warm page cache).
+      Across the 15-workload suite, Dream was faster on 14; bare Vim edged the 1 MB atomic save
+      (<strong>4.89 ms</strong> vs <strong>5.77 ms</strong> on a 93.5%-full disk). Note: these receipts measure
+      the TUI runtime (<code>~4 MB</code> RSS); the GPUI desktop window adds <code>~155 MB</code> idle GPU/windowing
+      memory, and <code>&gt;64 MiB</code> paged edits are capped at 256 MiB dirty RAM.
+    </p>
+
+    <div class="race-card">
+      <div class="race-provenance">
+        <code>pyperf --processes 3 --values 5 --warmups 1 --loops 1 · PTY 120×40 · Dream v0.3.5 TUI vs bare Vim 9.1</code>
+      </div>
+      <div class="race-controls">
+        <div class="race-pills" role="group" aria-label="Benchmark workloads">
+          <button type="button" class="race-pill" data-bench="open1gb" aria-pressed="true">Open 1 GB</button>
+          <button type="button" class="race-pill" data-bench="ram1gb" aria-pressed="false">RAM @ 1 GB</button>
+          <button type="button" class="race-pill" data-bench="startup" aria-pressed="false">Startup</button>
+          <button type="button" class="race-pill" data-bench="search1gb" aria-pressed="false">Search 1 GB</button>
+          <button type="button" class="race-pill" data-bench="scroll" aria-pressed="false">Scroll 100p</button>
+          <button type="button" class="race-pill" data-bench="save50" aria-pressed="false">Save 50 MB</button>
+          <button type="button" class="race-pill" data-bench="save1" aria-pressed="false">Save 1 MB (Vim wins)</button>
+        </div>
+        <button type="button" class="btn-secondary" id="race-replay-btn">▶ Replay</button>
+      </div>
+
+      <div class="race-track-row">
+        <div class="race-track-meta">
+          <span><strong>Dream</strong> <span id="race-dream-note" style="color:var(--emerald)"></span></span>
+          <strong id="race-dream-val" style="color:var(--emerald)">1.30 ms</strong>
+        </div>
+        <div class="race-track-bg">
+          <div class="race-bar dream" id="race-bar-dream"></div>
+        </div>
+      </div>
+
+      <div class="race-track-row" style="margin-bottom:0">
+        <div class="race-track-meta">
+          <span><strong>Vim 9.1 (bare)</strong> <span id="race-vim-note" style="color:var(--ink-muted)"></span></span>
+          <span id="race-vim-val" style="color:var(--ink-secondary)">1,396 ms</span>
+        </div>
+        <div class="race-track-bg">
+          <div class="race-bar vim" id="race-bar-vim"></div>
+        </div>
+      </div>
+
+      <div class="race-footnote">
+        <span>Core Criterion microbenchmarks (50 MiB buffer): <strong>10.8 ns</strong> O(1) snapshot · <strong>7.54 µs</strong> mid-file insert + undo · <strong>4.03 µs</strong> UTF-16 LSP roundtrip.</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  import { animate, inView } from 'motion';
+
+  interface BenchEntry {
+    dream: number;
+    vim: number;
+    unit: string;
+    decimals: number;
+    dreamNote: string;
+    vimNote: string;
+  }
+
+  const benches: Record<string, BenchEntry> = {
+    open1gb: {
+      dream: 1.3,
+      vim: 1396,
+      unit: ' ms',
+      decimals: 2,
+      dreamNote: '· 1,074× faster · 4.15 MB RSS',
+      vimNote: '· 1,192 MB RSS',
+    },
+    ram1gb: {
+      dream: 4.15,
+      vim: 1192,
+      unit: ' MB RSS',
+      decimals: 2,
+      dreamNote: '· 287× less RAM (disk-paged PieceTree)',
+      vimNote: '· full file loaded into RAM',
+    },
+    startup: {
+      dream: 1.02,
+      vim: 1.93,
+      unit: ' ms',
+      decimals: 2,
+      dreamNote: '· 1.89× faster · 3.86 MB RSS',
+      vimNote: '· 6.69 MB RSS',
+    },
+    search1gb: {
+      dream: 644,
+      vim: 2714,
+      unit: ' ms',
+      decimals: 0,
+      dreamNote: '· 4.2× faster · 8.84 MB RSS',
+      vimNote: '· 1,192 MB RSS',
+    },
+    scroll: {
+      dream: 2.86,
+      vim: 5.7,
+      unit: ' ms',
+      decimals: 2,
+      dreamNote: '· 2.0× faster · 1.84 KB terminal output',
+      vimNote: '· 84.57 KB terminal output',
+    },
+    save50: {
+      dream: 61.3,
+      vim: 106,
+      unit: ' ms',
+      decimals: 1,
+      dreamNote: '· 1.7× faster · 1.0× atomic disk writes',
+      vimNote: '· 2.0× disk writes',
+    },
+    save1: {
+      dream: 5.77,
+      vim: 4.89,
+      unit: ' ms',
+      decimals: 2,
+      dreamNote: '· atomic O_EXCL temp + sync_all + rename',
+      vimNote: '· bare Vim edged 1 MB save by 0.88 ms',
+    },
+  };
+
+  let currentBench = 'open1gb';
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const barDream = document.getElementById('race-bar-dream') as HTMLElement;
+  const barVim = document.getElementById('race-bar-vim') as HTMLElement;
+  const valDream = document.getElementById('race-dream-val')!;
+  const valVim = document.getElementById('race-vim-val')!;
+  const noteDream = document.getElementById('race-dream-note')!;
+  const noteVim = document.getElementById('race-vim-note')!;
+
+  function formatMetric(v: number, decimals: number, unit: string) {
+    return `${v.toLocaleString(undefined, {
+      minimumFractionDigits: v >= 100 ? 0 : decimals,
+      maximumFractionDigits: v >= 100 ? 0 : decimals,
+    })}${unit}`;
+  }
+
+  function runRace(key: string) {
+    currentBench = key;
+    const b = benches[key];
+    document.querySelectorAll('.race-pill').forEach((el) => {
+      el.setAttribute('aria-pressed', String(el.getAttribute('data-bench') === key));
+    });
+    noteDream.textContent = b.dreamNote;
+    noteVim.textContent = b.vimNote;
+
+    const max = Math.max(b.dream, b.vim);
+    const dreamPct = Math.max(2.4, (b.dream / max) * 100);
+    const vimPct = Math.max(2.4, (b.vim / max) * 100);
+
+    if (reducedMotion) {
+      barDream.style.width = `${dreamPct.toFixed(2)}%`;
+      barVim.style.width = `${vimPct.toFixed(2)}%`;
+      valDream.textContent = formatMetric(b.dream, b.decimals, b.unit);
+      valVim.textContent = formatMetric(b.vim, b.decimals, b.unit);
+      return;
+    }
+
+    animate(
+      barDream,
+      { width: ['0%', `${dreamPct.toFixed(2)}%`] },
+      { duration: 0.28, ease: [0.22, 1, 0.36, 1] },
+    );
+    animate(
+      barVim,
+      { width: ['0%', `${vimPct.toFixed(2)}%`] },
+      { duration: 0.9, ease: [0.22, 1, 0.36, 1] },
+    );
+    animate(0, b.dream, {
+      duration: 0.28,
+      ease: 'easeOut',
+      onUpdate: (latest) => {
+        valDream.textContent = formatMetric(latest, b.decimals, b.unit);
+      },
+    });
+    animate(0, b.vim, {
+      duration: 0.9,
+      ease: 'easeOut',
+      onUpdate: (latest) => {
+        valVim.textContent = formatMetric(latest, b.decimals, b.unit);
+      },
+    });
+  }
+
+  document.querySelectorAll('.race-pill').forEach((btn) => {
+    btn.addEventListener('click', () => runRace(btn.getAttribute('data-bench')!));
+  });
+  document.getElementById('race-replay-btn')!.addEventListener('click', () => runRace(currentBench));
+
+  runRace('open1gb');
+  inView(
+    '#benchmarks',
+    () => {
+      runRace(currentBench);
+    },
+    { amount: 'some' },
+  );
+</script>

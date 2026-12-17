@@ -1,0 +1,30 @@
+---
+title: Workbench, Shortcuts & Search
+description: Navigating the native GPUI Desktop IDE — Command Center, Workspace Search, Multi-Caret, and Context Menus.
+---
+
+Dream's Desktop IDE is built on **GPUI 0.3.0** over the GUI-agnostic `dream-workbench` crate and `dream-sdk`, delivering zero-polling frame wakeups (`RedrawCoalescer → bounded(1) → cx.notify()`) and a 16 MiB content-hashed text-shaping cache.
+
+## Essential Shortcuts
+
+| Action | Linux / Windows | macOS |
+|---|---|---|
+| Quick Open (`>` Palette, `:` Go to Line) | `Ctrl+P` | `Cmd+P` |
+| Command Palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
+| Find / Replace | `Ctrl+F` / `Ctrl+H` | `Cmd+F` / `Cmd+Alt+F` |
+| Workspace Search in Files | `Ctrl+Shift+F` | `Cmd+Shift+F` |
+| Toggle Integrated Terminal | <code>Ctrl+&#96;</code> | <code>Cmd+&#96;</code> |
+| Toggle Primary Side Bar | `Ctrl+B` | `Cmd+B` |
+| Toggle Bottom Panel | `Ctrl+J` | `Cmd+J` |
+| Select Next Occurrence (Multi-Caret) | `Ctrl+D` | `Cmd+D` |
+| Toggle Preview / Split Live Preview | `Ctrl+Shift+V` / `Ctrl+Alt+V` | `Cmd+Shift+V` / `Cmd+Alt+V` |
+| Unlock `>64 MiB` Large-File Editing | `F5` | `F5` |
+| Toggle Light / Dark Modern Theme | `Ctrl+Alt+T` | `Ctrl+Alt+T` |
+| Toggle 120 Hz Frame-Time Telemetry | `F12` | `F12` |
+
+## Highlights & Context Menus
+
+- **Live Editor Highlights:** Active Find matches highlight in amber across the visible viewport (`O(viewport)`), and matching `()` / `[]` / `{}` brackets around the caret highlight via a bounded `±8 KiB` scan.
+- **Workspace Search (`Ctrl+Shift+F`):** Pure-Rust bounded scan skips `.git`, `target`, `node_modules`, binary files, and `>2 MiB` files (capped at 250 hits); clicking any `file:line` result opens the file and jumps directly to the matching line.
+- **Tab & Explorer Menus:** Middle-click closes any tab; right-clicking tabs offers `Close`, `Close Others`, `Close All`, `Copy Path`, and `Reveal in Explorer`; right-clicking Explorer rows offers `Open`, `Open to Side`, `Copy Path`, `Reveal in OS`, and `Refresh`.
+- **Responsive Breakpoints:** Collapses cleanly under `720 px` into focus-trapped overlay drawers with 40 px hysteresis so resizing near the boundary never flickers.

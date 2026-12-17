@@ -32,6 +32,8 @@ dream-sdk = { path = "../dream-sdk", default-features = false, features = ["core
 dream-workbench = { path = "../dream-workbench" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
+portable-pty = "0.9"
+vt100 = "0.18"
 
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }

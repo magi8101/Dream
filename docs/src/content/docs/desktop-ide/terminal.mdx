@@ -1,0 +1,17 @@
+---
+title: Integrated Terminal
+description: Cross-OS real PTY terminal emulator with split panes, multi-session sidebar, and GPU-painted VT100 rendering.
+---
+
+Press <strong><code>Ctrl+&#96;</code></strong> (or click the **Terminal** icon in the Activity Bar, Titlebar, Status Bar, or **`Terminal > New Terminal`** in the top menubar) to open Dream's integrated pure-Rust PTY terminal (`portable-pty` + `vt100`, `#![forbid(unsafe_code)]` in `dream-ui`, MIT-licensed).
+
+## Capabilities
+
+- **Real Persistent OS Shell (PTY / ConPTY):** Spawns your real interactive `$SHELL` on Linux/macOS and PowerShell/CMD via ConPTY on Windows. Environment variables (`export`), aliases, Python virtualenvs, `cd`, job control, and interactive full-screen TUI apps (`vim`, `htop`, `less`, `python3`, and even `dream -nw`) all work natively.
+- **Split Panes & Multiple Terminal Groups:**
+  - Press <strong><code>Ctrl+Shift+&#96;</code></strong> (or click **`+`**) to spawn an independent terminal group.
+  - Press **`Ctrl+Shift+5`** (or click the **Split** icon) to split the active terminal into up to 4 side-by-side live PTY panes.
+  - When multiple terminals or splits are open, a VS Code-style terminal list appears on the right with tree-grouped split panes and per-pane kill buttons.
+- **GPU-Painted `vt100` Grid & Dynamic `SIGWINCH` Resize:** Paints truecolor/256-color/16-color cells, bold/italic/underline/inverse attributes, and the cursor directly on GPUI's GPU canvas, resizing the PTY grid dynamically whenever you drag the panel sash or maximize the panel.
+- **Zero-Polling Wakeups & 4,000-Line Scrollback:** Background PTY reader threads feed `vt100::Parser` and wake GPUI via `RedrawCoalescer`. Mouse wheel scrolls smoothly through 4,000 lines of scrollback with a `↓ +N` jump-to-live button.
+- **Leak-Free PTY Key Routing:** While focused, `Ctrl+C`, `Ctrl+Z`, `Ctrl+D`, `Ctrl+A`, `Ctrl+L`, `Ctrl+V` / `Ctrl+Shift+V` (with bracketed paste), `Esc`, `Tab`, and application-cursor arrows go straight to the PTY without triggering editor Undo or Select All.

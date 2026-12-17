@@ -1,0 +1,294 @@
+---
+import fs from 'node:fs';
+import '../styles/home.css';
+import BuildYourIde from '../components/BuildYourIde.astro';
+import BenchmarkRace from '../components/BenchmarkRace.astro';
+import DreamWorkbenchDemo from '../components/DreamWorkbenchDemo.astro';
+import InstallBar from '../components/InstallBar.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const version = fs.readFileSync(new URL('../../../VERSION', import.meta.url), 'utf8').trim();
+const tag = `v${version}`;
+---
+
+<!doctype html>
+<html lang="en" data-dream-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DREAM — Pure-Rust Editor Kernel, Desktop IDE &amp; Terminal Editor</title>
+    <meta
+      name="description"
+      content="One pure-Rust editor kernel, many frontends. Run the unified dream binary for a GPUI desktop IDE + SSH terminal editor, or build your own IDE on dream-sdk."
+    />
+    <link rel="icon" type="image/svg+xml" href={`${base}/favicon.svg`} />
+  </head>
+  <body>
+    <header class="site-nav">
+      <div class="container site-nav-inner">
+        <a href={`${base}/`} class="brand-mark" aria-label="Dream home">
+          <img src={`${base}/logo.jpg`} alt="DREAM" class="nav-wordmark" />
+          <span class="brand-badge">{tag}</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary">
+          <a href={`${base}/getting-started/installation/`}>Docs</a>
+          <a href="#build-your-ide">SDK</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#wasm-live">Live WASM</a>
+          <a href={`${base}/api/dream_sdk/`}>API Ref</a>
+          <a href="https://github.com/magi8101/Dream" target="_blank" rel="noopener">GitHub ↗</a>
+        </nav>
+
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="site-theme-toggle" title="Switch color theme">
+            ☀ Light
+          </button>
+          <a class="btn-primary" href="#install">Get {tag}</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Left-Aligned Editorial Hero -->
+      <section class="hero">
+        <div class="container">
+          <div class="hero-editorial">
+            <div class="hero-copy">
+              <div class="hero-wordmark-wrap">
+                <img src={`${base}/logo.jpg`} alt="DREAM" class="hero-wordmark" />
+              </div>
+              <h1 class="hero-title">One Rust editor kernel.<br />Use our IDE, or build your own.</h1>
+              <p class="hero-sub">
+                Dream is an in-process pure-Rust editor core (<code>#![forbid(unsafe_code)]</code>, zero <code>cc</code>)
+                shaped by QEmacs's raw-byte safety and Xi-Editor's retrospective. Run the single <code>dream</code>
+                binary for a GPUI desktop IDE plus an embedded terminal editor—or pull <code>dream-sdk</code> and
+                <code>dream-workbench</code> into your own crate and put whatever UI you want on top. Opens a 1 GB
+                file in <strong>1.30 ms</strong>.
+              </p>
+              <div class="hero-ctas">
+                <a class="btn-primary" href="#install">Get Dream {tag}</a>
+                <a class="btn-secondary" href={`${base}/sdk/build-your-ide/`}>Build with dream-sdk →</a>
+                <a class="btn-secondary" href={`${base}/getting-started/installation/`}>Read Docs</a>
+              </div>
+              <p class="hero-meta-line">
+                MIT licensed · Linux (Wayland+X11), macOS (Apple Silicon &amp; Intel), Windows ·
+                <a href="#install">SHA-256 &amp; curl install</a>
+              </p>
+            </div>
+
+            <!-- Real Product Capture -->
+            <figure class="hero-capture">
+              <img
+                src={`${base}/screenshots/dream-tui-real.svg`}
+                alt="Actual PTY capture of dream -nw open on crates/dream-sdk/src/lib.rs showing the Folder Explorer and editor buffer"
+                class="capture-img"
+              />
+              <figcaption class="capture-caption">
+                <span>
+                  Actual PTY capture from <code>dream -nw crates/dream-sdk/src/lib.rs</code> (v0.5.1).
+                </span>
+                <span>
+                  Same binary launches the native GPUI desktop window when a display is present.
+                </span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <!-- Lead Thesis: Asymmetric 40/60 SDK & Build Your Own IDE -->
+      <BuildYourIde />
+
+      <!-- Asymmetric 2-Column Split: Desktop + SSH/Terminal in plain human voice -->
+      <section class="section">
+        <div class="container">
+          <div class="two-frontends">
+            <div class="frontend-block desktop-block">
+              <div class="frontend-cmd">dream .</div>
+              <h2>The desktop IDE</h2>
+              <p>
+                Built on GPUI 0.3.0 with zero Chromium and zero polling timers. You get a custom menubar,
+                <code>Ctrl+P</code> quick open and command palette, <code>Ctrl+Shift+F</code> workspace search,
+                multi-caret editing, a multi-session ANSI terminal (<code>Ctrl+`</code>), and six built-in viewers
+                (4 pure-Rust reader crates plus GPUI's image decoder): Markdown with live split preview, streaming CSV,
+                PDF, JSON/TOML, 16-byte Hex, and inline images.
+              </p>
+              <p class="muted-note">
+                Files over 64 MiB open disk-paged and read-only with a byte-proportional scrollbar; press <code>F5</code>
+                to unlock editing. Untouched lines keep their exact raw bytes and line endings.
+              </p>
+            </div>
+
+            <div class="frontend-block ssh-block">
+              <div class="frontend-cmd">dream -nw</div>
+              <h2>The terminal editor</h2>
+              <p>
+                SSH into a box with no display and <code>dream</code> just opens the terminal editor. No flag needed,
+                though <code>-nw</code> forces it. Same kernel, same raw-byte safety, Folder Explorer, <code>F4</code>
+                Hex view, QEmacs keybindings, crash recovery, and <code>--lsp</code> scoped to a single command without
+                trusting the rest of the workspace.
+              </p>
+              <p class="muted-note">
+                Keep it current with <code>dream --update</code> (HTTPS + <code>SHA256SUMS.txt</code> verification, no tokens).
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Benchmarks + Honest Engineering Tradeoffs -->
+      <BenchmarkRace />
+
+      <!-- When Dream, When Not + What Dream Is Not Yet -->
+      <section class="section">
+        <div class="container">
+          <div class="honest-grid">
+            <div class="honest-panel">
+              <h2>When Dream, when not</h2>
+              <table class="compare-table">
+                <tbody>
+                  <tr>
+                    <th>vs VS Code</th>
+                    <td>
+                      Pick Dream when you want native speed, instant huge-file editing, terminal fallback over SSH, or
+                      an embeddable Rust core. Stick with VS Code if you depend on Node.js extensions or integrated
+                      debuggers today.
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>vs Zed</th>
+                    <td>
+                      Zed is a mature GPUI editor with full tree-sitter syntax highlighting and collaboration. Pick
+                      Dream if you want raw-byte safety without <code>mmap</code>, a built-in terminal mode in the same
+                      binary, or a standalone <code>dream-sdk</code> crate to build your own IDE.
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>vs Vim / Neovim</th>
+                    <td>
+                      Dream beats bare Vim on startup, scrolling, search, and multi-hundred-MB RAM—and adds a native
+                      desktop GUI with Markdown/CSV/PDF readers. Stick with Vim/Neovim if you live in modal editing and
+                      a mature Lua plugin ecosystem.
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="honest-panel limits-panel">
+              <h2>What Dream is not yet ({tag})</h2>
+              <ul class="limits-list">
+                <li>
+                  <strong>No built-in syntax highlighting yet.</strong> {tag} renders code in plain text plus LSP
+                  semantic tokens. Downloadable TextMate grammars and declarative <code>.vsix</code> themes arrive in v0.6.0.
+                </li>
+                <li>
+                  <strong>No Node.js extension host.</strong> Dream will not run arbitrary Node extensions; sandboxed JS
+                  extensions (<code>comp-boa</code>) come later with explicit process isolation.
+                </li>
+                <li>
+                  <strong>Prebuilt Linux binaries target x86_64.</strong> Linux ARM64 and FreeBSD build cleanly from source
+                  today; prebuilt ARM64 Linux release artifacts are planned.
+                </li>
+                <li>
+                  <strong>256 MiB dirty-edit cap on &gt;64 MiB files.</strong> Paged files unlock with <code>F5</code>,
+                  capped at 256 MiB of uncommitted edits so a runaway operation cannot OOM your machine.
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Real WebAssembly (wasm32) Live Kernel Workbench -->
+      <section class="section" id="wasm-live">
+        <div class="container">
+          <div class="toy-header">
+            <h2>Try the real kernel in WebAssembly</h2>
+            <p class="section-sub">
+              Not a JavaScript mock: this runs the actual pure-Rust <code>dream-kernel</code> (<code>ByteRope</code>,
+              undo/redo, <code>O(1)</code> snapshots, <code>find_bytes</code>, raw-byte safety) plus
+              <code>comp-markdown</code>, <code>comp-csv</code>, and <code>comp-data</code> compiled to
+              <code>wasm32-unknown-unknown</code> right in your browser.
+            </p>
+          </div>
+          <DreamWorkbenchDemo />
+        </div>
+      </section>
+
+      <!-- What Changed in v0.5.1 + Install -->
+      <InstallBar />
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span><strong>DREAM</strong> · Pure-Rust Editor Microkernel &amp; Unified IDE · MIT License</span>
+        <div class="footer-links">
+          <a href={`${base}/getting-started/installation/`}>Docs</a>
+          <a href={`${base}/sdk/build-your-ide/`}>Build Your IDE</a>
+          <a href={`${base}/sdk/overview/`}>dream-sdk</a>
+          <a href={`${base}/architecture/internals/`}>Architecture</a>
+          <a href={`${base}/api/dream_sdk/`}>API Ref</a>
+          <a href="https://github.com/magi8101/Dream/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/magi8101/Dream" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      import { animate, inView, stagger } from 'motion';
+
+      const htmlEl = document.documentElement;
+      const themeToggle = document.getElementById('site-theme-toggle')!;
+
+      // Button label always says what clicking switches TO (never "Dark" while already dark)
+      function applyTheme(t: 'dark' | 'light') {
+        htmlEl.setAttribute('data-dream-theme', t);
+        themeToggle.textContent = t === 'dark' ? '☀ Light' : '☾ Dark';
+        localStorage.setItem('dream-docs-theme', t);
+      }
+      const saved = localStorage.getItem('dream-docs-theme');
+      applyTheme(saved === 'light' ? 'light' : 'dark');
+
+      themeToggle.addEventListener('click', () => {
+        const cur = htmlEl.getAttribute('data-dream-theme') === 'light' ? 'light' : 'dark';
+        applyTheme(cur === 'dark' ? 'light' : 'dark');
+        animate(themeToggle, { scale: [0.93, 1] }, { duration: 0.16 });
+      });
+
+      // Subtle Motion choreography (respects prefers-reduced-motion)
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reduced) {
+        animate(
+          '.hero-copy > *',
+          { opacity: [0, 1], y: [12, 0] },
+          { duration: 0.38, delay: stagger(0.05), ease: [0.22, 1, 0.36, 1] },
+        );
+        animate(
+          '.hero-capture',
+          { opacity: [0, 1], y: [14, 0] },
+          { duration: 0.42, delay: 0.14, ease: [0.22, 1, 0.36, 1] },
+        );
+        inView(
+          '.sdk-split',
+          (el) => {
+            animate(el, { opacity: [0, 1], y: [14, 0] }, { duration: 0.38, ease: [0.22, 1, 0.36, 1] });
+          },
+          { amount: 'some' },
+        );
+        inView(
+          '.honest-grid',
+          () => {
+            animate(
+              '.honest-panel',
+              { opacity: [0, 1], y: [14, 0] },
+              { duration: 0.38, delay: stagger(0.08), ease: [0.22, 1, 0.36, 1] },
+            );
+          },
+          { amount: 'some' },
+        );
+      }
+    </script>
+  </body>
+</html>

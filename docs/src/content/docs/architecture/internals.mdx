@@ -1,0 +1,29 @@
+---
+title: Internals, Benchmarks & Roadmap
+description: In-process microkernel architecture, ByteRope + PieceTree complexity, measured benchmarks, and v0.6.0 plans.
+---
+
+## Why In-Process?
+
+Learning from [Xi-Editor's retrospective](https://raphlinus.github.io/xi/2020/06/27/xi-retrospective.html), Dream runs its microkernel **in-process** on the UI thread while background workers (file I/O, search, LSP, terminal processes) communicate via explicit, bounded, thread-safe channels. There is zero IPC serialization overhead or state drift between the buffer and the UI.
+
+## Core Data Structures
+
+| Operation | Structure | Measured Median | Complexity |
+|---|---|---:|---|
+| Snapshot creation | `ByteRope` (`Arc::clone` root) | **10.8 ns** (50 MiB) | `O(1)` |
+| Mid-file insert + undo | 4 KiB-paged CoW B-tree | **7.54 µs** (50 MiB) | `O(log N)` |
+| UTF-16 LSP position roundtrip | Cached per-node line index | **4.03 µs** (50 MiB / 1.1M lines) | `O(log N + line)` |
+| Open 1 GB file | `PagedFile` + `PieceTree` | **1.30 ms** (`4.15 MB` RSS) | `O(1)` startup |
+
+## Security & Pure-Rust Guarantees
+
+- `#![forbid(unsafe_code)]` across every Dream workspace crate.
+- Zero `cc` C/C++ build scripts in the core workspace (`cargo tree -i cc` = 0 matches, enforced in CI).
+- `TrustAuthority` is withheld from `dream-sdk` so components cannot forge workspace trust tokens; `TrustedCommand` checks epoch revocation before spawn and during idle watchdogs.
+- All saves guard against parent-directory symlink swaps, `ctime`/SHA-256 external conflicts, and hardlink alias races.
+
+## Roadmap (`v0.6.0+`)
+
+- **Declarative `.vsix` & Downloadable Syntax Highlighting:** Pure-Rust TextMate grammar support, color themes, and language configs loaded from user-installed `.vsix` packages (keeping the core binary lean).
+- **Isolated Extension Host (`comp-boa` / `comp-vscode`):** Sandboxed JavaScript extension execution with explicit process/resource isolation and zero Node.js requirement for declarative extensions.

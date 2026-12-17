@@ -1,0 +1,19 @@
+---
+title: Pure-Rust Readers
+description: Built-in Markdown, streaming CSV, PDF, JSON/TOML, Hex, and Image readers with zero C dependencies.
+---
+
+Dream ships **six built-in viewers** (Markdown, CSV/TSV, PDF, JSON/TOML, 16-byte Hex, and Images) powered by four `#![forbid(unsafe_code)]`, zero-`cc` reader crates plus GPUI's native image decoder — no browser webviews or plugins required.
+
+## Supported Viewers
+
+| Viewer | Backing Crate | Highlights |
+|---|---|---|
+| **Markdown** (`.md`, `.markdown`) | `pulldown-cmark 0.13` (`comp-markdown`) | CommonMark + GFM tables, task lists, live `Ctrl+Alt+V` Split Preview, `words` / `~min read` header bar, and one-click `Copy` buttons on every fenced code block. |
+| **CSV / TSV** (`.csv`, `.tsv`) | BurntSushi `csv 1.4` (`comp-csv`) | Streaming RFC 4180 table viewer with `O(viewport)` RAM on multi-GB CSVs, delimiter auto-detection, numeric column alignment, and `↑ Top` / `+100` quick jumps. |
+| **PDF** (`.pdf`) | `lopdf 0.42` (`comp-pdf`) | Paginated metadata and text extraction reader with smooth vertical scrolling and keyboard page flipping (`Left`/`Right`/`PageUp`/`PageDown`). |
+| **JSON / TOML** (`.json`, `.toml`) | `serde_json` + `toml` (`comp-data`) | Flattened JSON/TOML tree inspector with semantic color coding and invalid-syntax reporting. |
+| **16-Byte Hex** (binaries) | `comp-data` | Streaming `O(viewport)` 16-byte Hex + ASCII inspector (binary files auto-open safely in Hex with zero `U+FFFD` corruption). |
+| **Images** (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`) | Native GPUI decoder | Instant inline image preview right inside editor tabs. |
+
+Press **`Ctrl+Shift+V`** to toggle between Raw Editor and Reader Preview, or **`Ctrl+Alt+V`** for side-by-side Split Live Preview on Markdown, JSON, and TOML files.

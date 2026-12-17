@@ -1,0 +1,65 @@
+---
+title: Build Your Own IDE on Dream
+description: Step-by-step blueprint for building a custom desktop IDE, terminal editor, or browser editor on top of dream-sdk, dream-workbench, and pure-Rust reader components.
+---
+
+Dream is engineered from the ground up so **you don't have to rewrite a rope, large-file pager, atomic saver, crash-recovery journal, or LSP client** just to build your own IDE or specialized editor.
+
+## Step 1 — Pick Your Layer
+
+| What you are building | Recommended starting point | What you get immediately |
+|---|---|---|
+| **Custom Desktop IDE** (GPUI, Iced, Slint, egui, AppKit) | `dream-workbench` + `dream-sdk` + `comp-*` | Tabs, Explorer tree, multi-caret, IME preedit overlays, Quick Open, Command Palette, Find/Replace, Workspace Search, themes, breakpoints, plus Markdown/CSV/PDF/JSON/Hex readers. |
+| **Custom Editor / Domain Tool** (SQL studio, notebook, shader IDE) | `dream-sdk` (`default-features = false`, pick features) | `Kernel`, `ByteRope` / `PieceTree` (`1 GB+` paged), undo/redo, raw-byte safety, `DreamRuntime` async worker pool, `RedrawCoalescer`, `comp-lsp`. |
+| **Terminal / Hybrid CLI + GUI App** | `dream-sdk` with `tui` feature | Embed headless `TuiApp`/`FolderExplorer` into your own `ratatui` layout, or delegate `-nw` / SSH sessions to `dream_sdk::tui::run_cli_with_config`. |
+| **Browser / WebAssembly Editor** | `dream-sdk` (`core`, `workspace`, `extensibility`) | Compiles cleanly to `wasm32-unknown-unknown` with zero `cc` dependencies and identical `ByteRope` / `Kernel` semantics. |
+
+## Step 2 — Keep the Sync Fast-Path Synchronous
+
+Never put `.await` in your keystroke path. Dream splits responsibilities strictly:
+
+1. **UI Thread (Sync, microseconds):** `apply_edit`, `undo`, `redo`, `read_lines` (viewport only), `prev_char_boundary` / `next_char_boundary`, `buffer_editability`, and IME preedit overlays.
+2. **Background Pool (Async, zero-blocking):** `open_file_async`, `save_buffer_async`, `search_buffer_async` (even on `1 GB+` files), `list_directory_async`, `flush_journal_async`, and `comp-lsp`.
+
+## Step 3 — Wire the Zero-Polling UI Wake Bridge
+
+Most desktop GUI contexts (GPUI, winit, Iced, Slint) are `!Send`. Bridge `RedrawCoalescer` through a **bounded(1) channel** so 1,000 LSP diagnostics collapse into a single frame wake without timers or polling:
+
+```rust
+use dream_sdk::async_api::RedrawCoalescer;
+use dream_workbench::Workbench;
+
+// 1. Bounded(1) channel avoids waker storms
+let (tx, rx) = async_channel::bounded::<()>(1);
+let coalescer = RedrawCoalescer::new(move || {
+    let _ = tx.try_send(());
+});
+
+// 2. Attach to Workbench (or DreamRuntime directly)
+let mut workbench = Workbench::new(workspace_root, Some(coalescer.clone()));
+
+// 3. On your UI foreground task:
+// while rx.recv().await.is_ok() {
+//     coalescer.begin_frame();           // Clear BEFORE draining (zero lost wakeups)
+//     if workbench.drain_completions() {
+//         request_ui_repaint();
+//     }
+// }
+```
+
+## Step 4 — Handle IME Preedit, Multi-Caret & Large Files Correctly
+
+- **IME Preedit Never Mutates the Kernel:** Keep composition text in your UI overlay (`workbench.set_ime_preedit(...)`) and only call `apply_edit` when the OS commits the final string (`workbench.commit_ime_text(...)`). That keeps undo/redo and `DRMJRN03` crash-recovery journals clean.
+- **Multi-Caret Undo Grouping:** Apply multi-caret edits inside one transaction so a single `Ctrl+Z` reverts all carets atomically.
+- **Large Files (`>64 MiB`):** Check `BufferInfo.line_count_exact`. While `false` on lazily-paged buffers, size your scrollbar proportionally by byte offset (`first_visible_byte / byte_len`) rather than scanning the whole file, and gate editing behind an explicit unlock (`F5`) using `allow_large_file_editing`.
+
+## Step 5 — Add Pure-Rust Readers Without Pulling C/C++
+
+Every reader component in the Dream repo is `#![forbid(unsafe_code)]` and zero-`cc`:
+
+- `comp-markdown` (`pulldown-cmark`) — CommonMark + GFM blocks & inline spans
+- `comp-csv` (`csv`) — streaming RFC 4180 viewport rows & numeric detection
+- `comp-pdf` (`lopdf`) — paginated metadata & page text extraction
+- `comp-data` (`serde_json` + `toml`) — flattened tree inspector & 16-byte Hex formatting
+
+See [Workspace Crates & Readers](/Dream/sdk/crates-reference/) for exact crate paths and APIs.

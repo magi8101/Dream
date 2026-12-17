@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "dream-wasm-demo"
+version = "0.5.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "WebAssembly (wasm32-unknown-unknown) live browser build of dream-sdk + pure-Rust readers for the Dream docs site."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+comp-csv = { path = "../../crates/comp-csv" }
+comp-data = { path = "../../crates/comp-data" }
+comp-markdown = { path = "../../crates/comp-markdown" }
+dream-sdk = { path = "../../crates/dream-sdk", default-features = false, features = ["core", "workspace", "extensibility"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true

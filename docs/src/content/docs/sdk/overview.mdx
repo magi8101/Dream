@@ -1,0 +1,62 @@
+---
+title: Embedding with dream-sdk
+description: Build custom editors, GUIs, and developer tools on Dream's pure-Rust, zero-cc SDK.
+---
+
+`dream-sdk` is the curated, `#![forbid(unsafe_code)]`, zero-`cc` facade over `dream-platform`, `dream-buffer`, `dream-kernel`, `comp-lsp`, and `dream-tui`.
+
+- **Sync fast-path (`kernel`, `buffer`):** Keystrokes, undo/redo, viewport `read_lines`, and trust epochs run synchronously on the UI thread in microseconds (zero `.await`, zero syscalls per keystroke).
+- **Async GUI bridge (`async_api`):** Disk I/O, 1 GB chunked search, directory scans, and detach-to-completion atomic saves run on a bounded coalescing worker pool with a reserved durable lane (saves never hit `QueueFull`) and zero-polling `RedrawCoalescer` wakeups.
+- **Embeddable TUI (`tui`):** Embed headless `TuiApp`/`FolderExplorer` widgets or launch the full terminal runner via `dream_sdk::tui::run_cli_with_config`.
+
+## Quick Start: Sync Editing
+
+```rust
+use dream_sdk::prelude::*;
+
+let mut kernel = Kernel::new();
+let id = kernel.open_buffer(BufferSource::from_bytes("hello.rs", b"fn main() {}\n"))?;
+
+kernel.apply_edit(id, EditOp::ReplaceBytes {
+    range: 10..11,
+    bytes: b" println!(\"hi\"); ".to_vec(),
+})?;
+assert!(kernel.buffer_info(id)?.is_dirty);
+
+kernel.undo(id)?;
+assert!(!kernel.buffer_info(id)?.is_dirty);
+```
+
+## Quick Start: Async Open + Atomic Save
+
+```rust
+use dream_sdk::prelude::*;
+
+let mut kernel = Kernel::new();
+let runtime = DreamRuntime::new(None);
+
+// 1. Open off-thread (never blocks GUI frame)
+let loaded = block_on(runtime.open_file_async(path.clone())?)?;
+let id = loaded.attach(&mut kernel);
+
+// 2. Edit synchronously on UI thread
+kernel.apply_edit(id, EditOp::ReplaceBytes {
+    range: 0..5,
+    bytes: b"ALPHA".to_vec(),
+})?;
+
+// 3. Atomic save off-thread (supports both <=64 MiB & >64 MiB paged buffers)
+let outcome = block_on(runtime.save_buffer_async(&mut kernel, id)?)?;
+let clean = outcome.commit(&mut kernel)?;
+```
+
+## Feature Flags & `wasm32`
+
+Use `default-features = false` for slim GUIs or `wasm32-unknown-unknown` targets:
+
+```toml
+# From crates.io (v0.4.x) or directly from GitHub tag v0.5.1:
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1", default-features = false, features = ["core", "workspace", "extensibility"] }
+```
+
+See the full auto-generated [Rust API Reference (`/api/dream_sdk/`)](/Dream/api/dream_sdk/), or follow [Build Your Own IDE on Dream](/Dream/sdk/build-your-ide/) for a full architecture walkthrough.

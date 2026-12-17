@@ -16,6 +16,7 @@ use dream_sdk::async_api::{
     AsyncTask, DreamRuntime, LoadedFile, RedrawCoalescer, SaveHandle, SdkError,
 };
 use dream_sdk::buffer::Editability;
+use dream_sdk::buffer::recovery::PendingRecovery;
 use dream_sdk::kernel::{
     BufferId, BufferInfo, BufferSource, ConflictResolution, EditOp, FsEntry, FsEntryKind, Kernel,
     KernelError, LineText, PositionEncoding, TextPosition,
@@ -43,6 +44,34 @@ pub enum WorkbenchEffect {
     ShowNotification { message: String, is_error: bool },
 }
 
+/// Returns the standard cross-OS crash-recovery directory shared with `dream-tui`.
+#[must_use]
+pub fn default_recovery_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.is_empty()
+        && Path::new(&xdg).is_absolute()
+    {
+        return PathBuf::from(xdg).join("dream").join("recovery");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && Path::new(&home).is_absolute()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("dream")
+            .join("recovery");
+    }
+    if let Ok(appdata) = std::env::var("LOCALAPPDATA")
+        && !appdata.is_empty()
+        && Path::new(&appdata).is_absolute()
+    {
+        return PathBuf::from(appdata).join("dream").join("recovery");
+    }
+    std::env::temp_dir().join("dream-recovery")
+}
+
 /// One open editor tab bound to a `dream-kernel` buffer.
 #[derive(Debug)]
 pub struct EditorTab {
@@ -50,6 +79,12 @@ pub struct EditorTab {
     pub view: EditorViewState,
     /// Armed dirty-close guard (first close warns, second confirms discard).
     pub close_confirm_armed: bool,
+    /// Stable crash-recovery document ID used for `DRMJRN03` delta journaling.
+    pub recovery_doc_id: String,
+    /// Latest flushed recovery journal/snapshot path on disk (cleared on clean save/close).
+    pub recovery_snapshot_path: Option<PathBuf>,
+    /// Matching unconsumed crash-recovery snapshot found when opening this file.
+    pub pending_recovery: Option<PendingRecovery>,
 }
 
 /// Flattened Folder Explorer tree row ready for virtualized GUI painting.
@@ -257,10 +292,13 @@ pub struct Workbench {
     pub status_message: String,
     pub quit_confirm_armed: bool,
     pub frame_histogram: FrameTimeHistogram,
+    pub recovery_dir: PathBuf,
+    next_recovery_doc_seq: u64,
 
     // In-flight async handles drained on RedrawCoalescer wakeups
     pending_opens: Vec<AsyncTask<LoadedFile>>,
     pending_saves: HashMap<BufferId, SaveHandle>,
+    pending_journal_flushes: Vec<(BufferId, AsyncTask<PathBuf>)>,
     pending_search: Option<(BufferId, AsyncTask<Option<usize>>)>,
     pending_dir_scans: Vec<(PathBuf, AsyncTask<Vec<FsEntry>>)>,
     pending_effects: Vec<WorkbenchEffect>,
@@ -279,6 +317,7 @@ impl Workbench {
             .expect("empty scratch buffer must open");
         let mut expanded_dirs = HashSet::new();
         expanded_dirs.insert(workspace_root.clone());
+        let initial_doc_id = format!("gui-{}-1", std::process::id());
 
         let mut wb = Self {
             kernel,
@@ -289,6 +328,9 @@ impl Workbench {
                 buffer_id: id,
                 view: EditorViewState::new(),
                 close_confirm_armed: false,
+                recovery_doc_id: initial_doc_id,
+                recovery_snapshot_path: None,
+                pending_recovery: None,
             }],
             active_tab: 0,
             workspace_root: workspace_root.clone(),
@@ -311,14 +353,112 @@ impl Workbench {
             status_message: "Ready".to_owned(),
             quit_confirm_armed: false,
             frame_histogram: FrameTimeHistogram::default(),
+            recovery_dir: default_recovery_dir(),
+            next_recovery_doc_seq: 2,
             pending_opens: Vec::new(),
             pending_saves: HashMap::new(),
+            pending_journal_flushes: Vec::new(),
             pending_search: None,
             pending_dir_scans: Vec::new(),
             pending_effects: Vec::new(),
         };
         wb.request_dir_scan(workspace_root);
         wb
+    }
+
+    /// Overrides the crash-recovery directory (used by isolated tests and embedders).
+    pub fn set_recovery_dir(&mut self, dir: PathBuf) {
+        self.recovery_dir = dir;
+    }
+
+    fn alloc_recovery_doc_id(&mut self) -> String {
+        let seq = self.next_recovery_doc_seq;
+        self.next_recovery_doc_seq = self.next_recovery_doc_seq.wrapping_add(1);
+        format!("gui-{}-{seq}", std::process::id())
+    }
+
+    /// Schedules an off-thread `DRMJRN03` delta journal flush on the reserved durable lane
+    /// so unsaved edits survive `SIGKILL` immediately without stalling the UI thread.
+    pub fn schedule_recovery_flush(&mut self, id: BufferId) {
+        let Some(doc_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.buffer_id == id)
+            .map(|t| t.recovery_doc_id.clone())
+        else {
+            return;
+        };
+        if let Ok(task) = self.runtime.flush_journal_async(
+            &mut self.kernel,
+            id,
+            self.recovery_dir.clone(),
+            doc_id,
+        ) {
+            self.pending_journal_flushes.push((id, task));
+        }
+    }
+
+    fn scan_matching_recovery(&self, opened_path: &Path) -> Option<PendingRecovery> {
+        let canon_opened =
+            std::fs::canonicalize(opened_path).unwrap_or_else(|_| opened_path.to_path_buf());
+        let pending = self.kernel.scan_recoveries(&self.recovery_dir).ok()?;
+        pending.into_iter().find(|r| {
+            let Some(ref rec_path) = r.original_path else {
+                return false;
+            };
+            let canon_rec =
+                std::fs::canonicalize(rec_path).unwrap_or_else(|_| rec_path.clone());
+            canon_rec == canon_opened
+        })
+    }
+
+    /// Restores the active tab's pending crash-recovery snapshot (`DRMJRN03` / `DRMRCV01`),
+    /// replacing the buffer with the recovered unsaved content and clearing the consumed file.
+    pub fn restore_active_recovery(&mut self) -> Result<BufferId, String> {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return Err("no active tab".to_owned());
+        };
+        let Some(rec) = self.tabs[tab_idx].pending_recovery.take() else {
+            return Err("no pending crash recovery for active tab".to_owned());
+        };
+        match self.kernel.restore_recovery(&rec) {
+            Ok(new_id) => {
+                let old_id = self.tabs[tab_idx].buffer_id;
+                self.pending_saves.remove(&old_id);
+                let _ = self.kernel.close_buffer(old_id);
+                let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
+                let tab = &mut self.tabs[tab_idx];
+                tab.buffer_id = new_id;
+                tab.view = EditorViewState::new();
+                tab.close_confirm_armed = false;
+                tab.recovery_snapshot_path = None;
+                self.status_message =
+                    "Recovered unsaved edits from crash journal (Ctrl+S to save)".to_owned();
+                self.schedule_recovery_flush(new_id);
+                Ok(new_id)
+            }
+            Err(e) => {
+                self.tabs[tab_idx].pending_recovery = Some(rec);
+                self.status_message = format!("Recovery failed: {e}");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Discards the active tab's pending crash-recovery snapshot and deletes the journal file.
+    pub fn discard_active_recovery(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(rec) = tab.pending_recovery.take()
+        {
+            let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
+            self.status_message = "Discarded crash-recovery snapshot".to_owned();
+        }
+    }
+
+    /// Returns `true` when durable journal flushes are still in flight.
+    #[must_use]
+    pub fn has_pending_journal_flushes(&self) -> bool {
+        !self.pending_journal_flushes.is_empty()
     }
 
     /// Drains all declarative [`WorkbenchEffect`]s queued for the GUI shell.
@@ -369,10 +509,14 @@ impl Workbench {
             .kernel
             .open_buffer(BufferSource::from_bytes("untitled", b""))
             .expect("empty scratch buffer must open");
+        let doc_id = self.alloc_recovery_doc_id();
         self.tabs.push(EditorTab {
             buffer_id: id,
             view: EditorViewState::new(),
             close_confirm_armed: false,
+            recovery_doc_id: doc_id,
+            recovery_snapshot_path: None,
+            pending_recovery: None,
         });
         self.active_tab = self.tabs.len() - 1;
         self.layout.focus = FocusTarget::Editor;
@@ -767,6 +911,9 @@ impl Workbench {
         }
         let removed = self.tabs.remove(index);
         self.pending_saves.remove(&removed.buffer_id);
+        if let Some(ref snap) = removed.recovery_snapshot_path {
+            let _ = self.kernel.clear_recovery_snapshot(snap);
+        }
         let _ = self.kernel.close_buffer(removed.buffer_id);
         if self.tabs.is_empty() {
             self.active_tab = 0;
@@ -906,6 +1053,7 @@ impl Workbench {
         tab.view
             .record_edit_group(applied, UndoGroupKind::InsertText, is_plain_char, Instant::now());
         self.quit_confirm_armed = false;
+        self.schedule_recovery_flush(id);
     }
 
     /// Backspace across all carets using `Kernel::prev_char_boundary` (strict UTF-8/CRLF step).
@@ -997,6 +1145,7 @@ impl Workbench {
             Instant::now(),
         );
         self.quit_confirm_armed = false;
+        self.schedule_recovery_flush(id);
     }
 
     /// Moves all carets horizontally via `prev_char_boundary` / `next_char_boundary`.
@@ -1099,6 +1248,7 @@ impl Workbench {
         if let Some(focus) = last_focus {
             let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
             self.tabs[tab_idx].view.set_caret(focus.min(len));
+            self.schedule_recovery_flush(id);
         }
     }
 
@@ -1120,6 +1270,7 @@ impl Workbench {
         if let Some(focus) = last_focus {
             let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
             self.tabs[tab_idx].view.set_caret(focus.min(len));
+            self.schedule_recovery_flush(id);
         }
     }
 
@@ -1830,6 +1981,7 @@ impl Workbench {
             tab.view.set_caret(start);
             tab.view
                 .record_edit_group(1, UndoGroupKind::DeleteText, false, Instant::now());
+            self.schedule_recovery_flush(id);
         }
     }
 
@@ -1868,6 +2020,7 @@ impl Workbench {
             tab.view.set_caret(new_caret);
             tab.view
                 .record_edit_group(1, UndoGroupKind::InsertText, false, Instant::now());
+            self.schedule_recovery_flush(id);
         }
     }
 
@@ -1926,6 +2079,7 @@ impl Workbench {
             tab.view.set_caret(new_caret);
             tab.view
                 .record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
         }
     }
 
@@ -1985,6 +2139,7 @@ impl Workbench {
                 tab.view.set_caret(next_off);
                 tab.view
                     .record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+                self.schedule_recovery_flush(id);
                 let q = self.find.query.clone();
                 self.start_find_async(q, next_off, true);
             }
@@ -2047,6 +2202,7 @@ impl Workbench {
                 false,
                 Instant::now(),
             );
+            self.schedule_recovery_flush(id);
             self.find.status = Some(format!("Replaced {applied} occurrence(s)"));
         }
     }
@@ -2215,9 +2371,10 @@ impl Workbench {
         let mut changed = self.kernel.pump_inbox() > 0;
 
         // 1. Drain completed async file opens
-        let mut still_opening = Vec::with_capacity(self.pending_opens.len());
+        let pending_opens = std::mem::take(&mut self.pending_opens);
+        let mut still_opening = Vec::with_capacity(pending_opens.len());
         let mut jump_after_open: Option<usize> = None;
-        for mut task in self.pending_opens.drain(..) {
+        for mut task in pending_opens {
             match task.try_take() {
                 Some(Ok(loaded)) => {
                     let opened_path = loaded.path.clone();
@@ -2233,13 +2390,25 @@ impl Workbench {
                         let old = self.tabs.remove(0);
                         let _ = self.kernel.close_buffer(old.buffer_id);
                     }
+                    let doc_id = self.alloc_recovery_doc_id();
+                    let pending_rec = self.scan_matching_recovery(&opened_path);
+                    let has_rec = pending_rec.is_some();
                     self.tabs.push(EditorTab {
                         buffer_id: id,
                         view: EditorViewState::new(),
                         close_confirm_armed: false,
+                        recovery_doc_id: doc_id,
+                        recovery_snapshot_path: None,
+                        pending_recovery: pending_rec,
                     });
                     self.active_tab = self.tabs.len() - 1;
-                    self.status_message = format!("Opened {path_disp}");
+                    self.status_message = if has_rec {
+                        format!(
+                            "Crash recovery snapshot found for {path_disp} — click Recover or Discard"
+                        )
+                    } else {
+                        format!("Opened {path_disp}")
+                    };
                     self.layout.dismiss_overlay();
                     self.layout.focus = FocusTarget::Editor;
                     if let Some((jump_path, jump_line)) = self.pending_jump_on_open.take() {
@@ -2280,6 +2449,14 @@ impl Workbench {
                 match res {
                     Ok(outcome) => match outcome.commit(&mut self.kernel) {
                         Ok(true) => {
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.buffer_id == id) {
+                                if let Some(snap) = tab.recovery_snapshot_path.take() {
+                                    let _ = self.kernel.clear_recovery_snapshot(&snap);
+                                }
+                                if let Some(rec) = tab.pending_recovery.take() {
+                                    let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
+                                }
+                            }
                             self.status_message = format!("Saved {}", outcome.path.display());
                         }
                         Ok(false) => {
@@ -2304,6 +2481,21 @@ impl Workbench {
                 changed = true;
             }
         }
+
+        // 2b. Drain completed durable crash-recovery journal flushes
+        let mut still_flushing = Vec::with_capacity(self.pending_journal_flushes.len());
+        for (buf_id, mut task) in self.pending_journal_flushes.drain(..) {
+            match task.try_take() {
+                Some(Ok(path)) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.buffer_id == buf_id) {
+                        tab.recovery_snapshot_path = Some(path);
+                    }
+                }
+                Some(Err(_)) => {}
+                None => still_flushing.push((buf_id, task)),
+            }
+        }
+        self.pending_journal_flushes = still_flushing;
 
         // 3. Drain active search
         if let Some((buf_id, mut task)) = self.pending_search.take() {

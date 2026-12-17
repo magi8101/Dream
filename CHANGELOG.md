@@ -2,6 +2,30 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.2] - 2026-12-17
+
+### Added — GUI Crash Recovery, Real PTY Split Terminal, Side-by-Side Split Editor, Vector Icons, Installers & Live WASM Docs Site
+- **GUI Crash-Recovery Journal (`dream-workbench`, `dream-ui`, `DRMJRN03`):**
+  - Wired `dream-sdk`'s reserved durable lane (`DreamRuntime::flush_journal_async`) into `Workbench` so every unsaved edit in the Desktop IDE flushes `DRMJRN03` byte deltas off-thread to the shared OS recovery directory (shared with `dream -nw` so crashes are cross-recoverable between GUI and TUI!).
+  - Reopening a file after an abrupt crash/`SIGKILL` detects the matching canonical-path recovery journal and displays a non-modal **`Recover Unsaved Edits` / `Discard`** banner at the top of the editor; clean saves and explicit tab closes automatically clean up stale recovery files.
+- **Real Cross-OS PTY Integrated Terminal (`crates/dream-ui`, `portable-pty 0.9` + `vt100 0.18.1`, MIT, `#![forbid(unsafe_code)]`):**
+  - Replaced the one-shot piped command runner with a real persistent OS pseudo-terminal (`openpty` on Linux/macOS, ConPTY on Windows) painted directly on GPUI's GPU canvas via a custom `TerminalCanvasElement`.
+  - Full interactive shell persistence (`export`, `alias`, virtualenvs, `cd`, job control) and full-screen TUI app support (`vim`, `htop`, `less`, `python3`, `dream -nw`), dynamic `SIGWINCH`/ConPTY grid resize, truecolor/256-color/bold/italic/underline/inverse rendering, 4,000-line scrollback with `↓ +N` jump-to-live button, zero-polling `RedrawCoalescer` wakeups, and leak-free PTY key routing (`Ctrl+C`, `Ctrl+Z`, `Ctrl+D`, `Ctrl+L`, bracketed paste, application-cursor arrows).
+  - **Split Terminals & VS Code Terminal Chrome:** Up to 4 side-by-side live PTY panes per group (`Ctrl+Shift+5`), multiple terminal groups (`Ctrl+Shift+\``), automatic VS Code-style right-hand terminal list with split tree & per-pane kill buttons, Maximize/Restore panel toggle, clickable Terminal buttons in the Titlebar, Activity Bar (with live green dot), and Status Bar, plus a dedicated **`Terminal`** top-level menubar item.
+- **Side-by-Side Split Editor (`Ctrl+\` / `View > Split Editor Right` / tab-bar split button):**
+  - Split any two open files (or two regions of the same file) side-by-side with a draggable center divider, independent scrolling, secondary-pane tab switcher pills, and click-to-focus live editing on both panes.
+- **VS Code Codicon-Style GPU Vector SVG Icons (`crates/dream-ui/src/icons.rs`):**
+  - Replaced fallback Unicode glyphs across the Activity Bar (dead-center 24×24 vector SVGs + exact 2 px absolute left active indicator bar), Titlebar layout/theme toggles, Explorer tree chevrons/folders/files, Terminal toolbar, and Status Bar with crisp HiDPI GPUI `svg()` icons.
+- **Cross-OS One-Line Installers (`docs/public/install.sh` & `docs/public/install.ps1`):**
+  - Zero-`sudo` / zero-Admin installers that resolve `releases/latest`, verify SHA-256 against `SHA256SUMS.txt`, install `dream` to `~/.local/bin/dream` (Linux/macOS) or `%LOCALAPPDATA%\Programs\Dream\dream.exe` (Windows), automatically and idempotently add Dream to `bash`/`zsh`/`fish`/`profile` or Windows User `PATH`, register a Linux `.desktop` launcher, and support `--uninstall`. Both scripts are now attached to every GitHub Release.
+- **Single External `VERSION` File (`VERSION`, `crates/dream-ui/build.rs`, `dream-tui`):**
+  - Moved release version tracking to one repo-root `VERSION` file driving `dream --version`, `dream -nw --version`, `dream --update`, background update checks, About toast, Astro docs install links, and Release CI tag validation — eliminating lockstep internal crate version bumps.
+- **Documentation Site & Live WebAssembly Kernel Workbench (`docs/`, `docs/wasm-dream/`, `.github/workflows/docs.yml`):**
+  - Built an Astro Starlight + Motion documentation site with 13 guides (including 5 SDK / Build-Your-Own-IDE guides), zero-warning `cargo doc` API reference, honest pyperf benchmark breakdown, and a live browser WebAssembly workbench running the real `dream-kernel` + pure-Rust Markdown/CSV/JSON/TOML readers (`570 KB` `.wasm`), auto-deploying to GitHub Pages.
+
+### Fixed
+- **Terminal deep-scrollback crash (`dream-ui`):** Upgraded `vt100` from `0.15.2` to `0.18.1` to fix an upstream subtraction underflow in `visible_rows()` when scrolling further into scrollback than the viewport height, and added a headless regression test covering deep scrollback + split terminals + split editor.
+
 ## [0.5.1] - 2026-12-17
 
 ### Added — Unified `dream` Binary (Desktop IDE + Embedded TUI) & UI/UX Refinements

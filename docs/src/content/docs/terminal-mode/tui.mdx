@@ -1,0 +1,38 @@
+---
+title: dream -nw, QEmacs & LSP
+description: Using Dream's embedded terminal editor locally, over SSH, and with scoped language servers.
+---
+
+Launch the embedded terminal editor anytime with **`dream -nw`** (or **`dream --tui`** / **`dream --no-window-system`**). On Linux/Unix over SSH without `DISPLAY` or `WAYLAND_DISPLAY`, plain `dream` launches terminal mode automatically.
+
+## Common Invocations
+
+```bash
+dream -nw                       # Scratch buffer + Folder Explorer
+dream -nw path/to/file.rs       # Open file in terminal editor
+dream -nw --hex firmware.bin    # Start directly in 16-byte Hex mode
+dream -nw --no-explorer notes   # Hide Folder Explorer sidebar
+dream -nw --lsp rust-analyzer src/main.rs
+dream -nw --lsp clangd --lsp-arg --background-index main.cpp
+```
+
+## Keybindings
+
+### Global
+- **`F1`** — Toggle in-app Help & Keybindings panel
+- **`Ctrl+B`** — Toggle Folder Explorer sidebar
+- **`F6` / `Ctrl+W`** — Switch focus between Explorer and Editor
+- **`Ctrl+S` / `F2`** — Atomic Save / Save As (workspace-confined)
+- **`F4`** — Toggle Text / Hex view
+- **`F5`** — Unlock editing on `>64 MiB` paged files
+- **`Ctrl+Q`** — Quit (press twice if dirty)
+
+### Editor (Modern + QEmacs)
+- **`Home` / `Ctrl+A`** and **`End` / `Ctrl+E`** — Line start / end
+- **`Ctrl+K` / `Ctrl+U`** — Kill to end of line / Yank from kill ring
+- **`Ctrl+Z` / `Ctrl+Y`** — Undo / Redo
+- **`Ctrl+F` / `F3`** — Streaming Find / Find Next
+- **`Ctrl+G` / `Ctrl+L`** — Go to Line / Recenter viewport
+
+### Scoped LSP Security
+Passing `--lsp <CMD>` grants a revocable, command-scoped `TrustToken` strictly for that executable without globally trusting the workspace. Diagnostics (`E:<n> W:<n>`) and semantic tokens stream off-thread into `KernelInbox` via `comp-lsp`.
