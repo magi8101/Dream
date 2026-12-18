@@ -72,6 +72,29 @@ pub fn default_recovery_dir() -> PathBuf {
     std::env::temp_dir().join("dream-recovery")
 }
 
+/// Returns the standard cross-OS session state file path (`session.conf`).
+#[must_use]
+pub fn default_session_path() -> PathBuf {
+    default_recovery_dir()
+        .parent()
+        .map(|p| p.join("session.conf"))
+        .unwrap_or_else(|| std::env::temp_dir().join("dream-session.conf"))
+}
+
+fn validate_single_entry_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err("invalid file or folder name".to_owned());
+    }
+    Ok(trimmed)
+}
+
 /// One open editor tab bound to a `dream-kernel` buffer.
 #[derive(Debug)]
 pub struct EditorTab {
@@ -432,8 +455,14 @@ impl Workbench {
                 tab.view = EditorViewState::new();
                 tab.close_confirm_armed = false;
                 tab.recovery_snapshot_path = None;
-                self.status_message =
-                    "Recovered unsaved edits from crash journal (Ctrl+S to save)".to_owned();
+                self.status_message = if rec.partial_recovery {
+                    format!(
+                        "WARNING: Partial recovery — journal was truncated/corrupted ({} tail bytes discarded); verify edits before saving (Ctrl+S)",
+                        rec.discarded_tail_bytes
+                    )
+                } else {
+                    "Recovered unsaved edits from crash journal (Ctrl+S to save)".to_owned()
+                };
                 self.schedule_recovery_flush(new_id);
                 Ok(new_id)
             }
@@ -459,6 +488,213 @@ impl Workbench {
     #[must_use]
     pub fn has_pending_journal_flushes(&self) -> bool {
         !self.pending_journal_flushes.is_empty()
+    }
+
+    /// Atomically persists theme, layout dimensions, font size, and open workspace tabs
+    /// to `path` (zero extra dependencies, safe sibling temp-file rename).
+    pub fn save_session(&self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let mut out = String::new();
+        out.push_str(&format!(
+            "theme={}\n",
+            match self.theme.kind {
+                ThemeKind::DarkModern => "dark",
+                ThemeKind::LightModern => "light",
+            }
+        ));
+        out.push_str(&format!("sidebar_visible={}\n", self.layout.sidebar_visible));
+        out.push_str(&format!("sidebar_width={:.1}\n", self.layout.sidebar_width));
+        out.push_str(&format!("panel_visible={}\n", self.layout.panel_visible));
+        out.push_str(&format!(
+            "panel_height_ratio={:.3}\n",
+            self.layout.panel_height_ratio
+        ));
+        out.push_str(&format!(
+            "editor_font_size={:.1}\n",
+            self.layout.editor_font_size
+        ));
+        for tab in self.tabs.iter().take(12) {
+            if let Ok(info) = self.kernel.buffer_info(tab.buffer_id)
+                && let Some(p) = info.path
+            {
+                let s = p.to_string_lossy();
+                if !s.contains('\n') && !s.contains('\r') {
+                    out.push_str(&format!("open_file={s}\n"));
+                }
+            }
+        }
+        let tmp = parent.join(format!(".session.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// Restores theme, layout dimensions, font size, and (when `reopen_files` is true)
+    /// previously open files that still exist on disk.
+    pub fn restore_session(&mut self, path: &Path, reopen_files: bool) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut files_to_open: Vec<PathBuf> = Vec::new();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "theme" => {
+                    self.theme = if v == "light" {
+                        DreamTheme::light_modern()
+                    } else {
+                        DreamTheme::dark_modern()
+                    };
+                }
+                "sidebar_visible" => self.layout.sidebar_visible = v == "true",
+                "sidebar_width" => {
+                    if let Ok(w) = v.parse::<f32>() {
+                        self.layout.sidebar_width = w.clamp(170.0, 520.0);
+                    }
+                }
+                "panel_visible" => self.layout.panel_visible = v == "true",
+                "panel_height_ratio" => {
+                    if let Ok(r) = v.parse::<f32>() {
+                        self.layout.panel_height_ratio = r.clamp(0.15, 0.70);
+                    }
+                }
+                "editor_font_size" => {
+                    if let Ok(sz) = v.parse::<f32>() {
+                        self.layout.editor_font_size = sz.clamp(10.0, 28.0);
+                    }
+                }
+                "open_file" if reopen_files => {
+                    let p = PathBuf::from(v);
+                    if p.is_file() && files_to_open.len() < 12 {
+                        files_to_open.push(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for file in files_to_open {
+            self.open_file_async(file);
+        }
+    }
+
+    fn verify_within_workspace(&self, candidate: &Path) -> Result<(), String> {
+        let root = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let check_dir = if candidate.exists() {
+            std::fs::canonicalize(candidate).map_err(|e| e.to_string())?
+        } else {
+            let parent = candidate
+                .parent()
+                .ok_or_else(|| "path has no parent directory".to_owned())?;
+            std::fs::canonicalize(parent).map_err(|e| e.to_string())?
+        };
+        if !check_dir.starts_with(&root) {
+            return Err("operation must stay inside the open workspace".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Creates a new empty file inside `parent_dir`, refreshes Explorer, and opens it.
+    pub fn explorer_create_file(
+        &mut self,
+        parent_dir: &Path,
+        name: &str,
+    ) -> Result<PathBuf, String> {
+        let name = validate_single_entry_name(name)?;
+        let target = parent_dir.join(name);
+        self.verify_within_workspace(&target)?;
+        if target.exists() {
+            return Err(format!("'{name}' already exists"));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| format!("create file failed: {e}"))?;
+        self.expanded_dirs.insert(parent_dir.to_path_buf());
+        self.request_dir_scan(parent_dir.to_path_buf());
+        self.open_file_async(target.clone());
+        self.status_message = format!("Created {name}");
+        Ok(target)
+    }
+
+    /// Creates a new directory inside `parent_dir`, expands it, and refreshes Explorer.
+    pub fn explorer_create_folder(
+        &mut self,
+        parent_dir: &Path,
+        name: &str,
+    ) -> Result<PathBuf, String> {
+        let name = validate_single_entry_name(name)?;
+        let target = parent_dir.join(name);
+        self.verify_within_workspace(&target)?;
+        if target.exists() {
+            return Err(format!("'{name}' already exists"));
+        }
+        std::fs::create_dir(&target).map_err(|e| format!("create folder failed: {e}"))?;
+        self.expanded_dirs.insert(parent_dir.to_path_buf());
+        self.expanded_dirs.insert(target.clone());
+        self.request_dir_scan(parent_dir.to_path_buf());
+        self.request_dir_scan(target.clone());
+        self.status_message = format!("Created folder {name}");
+        Ok(target)
+    }
+
+    /// Renames `old_path` to `new_name` within its parent directory and refreshes Explorer.
+    pub fn explorer_rename_path(
+        &mut self,
+        old_path: &Path,
+        new_name: &str,
+    ) -> Result<PathBuf, String> {
+        let new_name = validate_single_entry_name(new_name)?;
+        self.verify_within_workspace(old_path)?;
+        let parent = old_path
+            .parent()
+            .ok_or_else(|| "cannot rename workspace root".to_owned())?;
+        let new_path = parent.join(new_name);
+        self.verify_within_workspace(&new_path)?;
+        if new_path.exists() {
+            return Err(format!("'{new_name}' already exists"));
+        }
+        std::fs::rename(old_path, &new_path).map_err(|e| format!("rename failed: {e}"))?;
+        self.request_dir_scan(parent.to_path_buf());
+        self.status_message = format!("Renamed to {new_name}");
+        Ok(new_path)
+    }
+
+    /// Deletes a file or directory inside the workspace (refusing to delete workspace root).
+    pub fn explorer_delete_path(&mut self, target: &Path) -> Result<(), String> {
+        self.verify_within_workspace(target)?;
+        let root = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        if canon == root {
+            return Err("cannot delete workspace root".to_owned());
+        }
+        let parent = target.parent().map(Path::to_path_buf);
+        if target.is_dir() {
+            std::fs::remove_dir_all(target).map_err(|e| format!("delete folder failed: {e}"))?;
+        } else {
+            std::fs::remove_file(target).map_err(|e| format!("delete file failed: {e}"))?;
+        }
+        if let Some(p) = parent {
+            self.request_dir_scan(p);
+        }
+        self.status_message = format!(
+            "Deleted {}",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("item")
+        );
+        Ok(())
     }
 
     /// Drains all declarative [`WorkbenchEffect`]s queued for the GUI shell.

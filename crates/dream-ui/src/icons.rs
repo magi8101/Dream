@@ -59,6 +59,12 @@ pub enum Icon {
     ChevronUp,
     /// Crisp close (`×`) icon.
     Close,
+    /// Explorer new file icon.
+    NewFile,
+    /// Explorer new folder icon.
+    NewFolder,
+    /// Explorer refresh circular arrow icon.
+    Refresh,
 }
 
 impl Icon {
@@ -135,6 +141,15 @@ impl Icon {
 
             // Crisp Close (`×`)
             Self::Close => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round"><path d="m4.25 4.25 7.5 7.5M11.75 4.25l-7.5 7.5"/></svg>"##,
+
+            // Explorer New File
+            Self::NewFile => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.25H4.25A1.25 1.25 0 0 0 3 3.5v9a1.25 1.25 0 0 0 1.25 1.25h4.25"/><path d="M9.25 2.25V6H13v2.5"/><path d="M11.75 10.25v4M9.75 12.25h4"/></svg>"##,
+
+            // Explorer New Folder
+            Self::NewFolder => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.4 1.5h5.1A1.25 1.25 0 0 1 14 5.75V8.5"/><path d="M2 4.25v7.5A1.25 1.25 0 0 0 3.25 13H8"/><path d="M11.75 9.75v4M9.75 11.75h4"/></svg>"##,
+
+            // Explorer Refresh
+            Self::Refresh => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.4-3.45L13 6"/><path d="M13 2.75V6H9.75"/></svg>"##,
         }
     }
 }

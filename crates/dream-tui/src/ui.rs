@@ -64,15 +64,25 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| rec.doc_id.clone());
+                let partial_tag = if rec.partial_recovery {
+                    format!(
+                        " [PARTIAL: {} tail bytes discarded]",
+                        rec.discarded_tail_bytes
+                    )
+                } else {
+                    String::new()
+                };
                 if let Some(ref deltas) = rec.replayed_deltas {
                     format!(
-                        " RECOVERY: Unsaved edits for '{}' ({} delta(s)) — [R]ecover / [D]iscard ",
+                        " RECOVERY{}: Unsaved edits for '{}' ({} delta(s)) — [R]ecover / [D]iscard ",
+                        partial_tag,
                         sanitize_for_terminal(&target_label),
                         deltas.len()
                     )
                 } else {
                     format!(
-                        " RECOVERY: Unsaved snapshot for '{}' ({} bytes) — [R]ecover / [D]iscard ",
+                        " RECOVERY{}: Unsaved snapshot for '{}' ({} bytes) — [R]ecover / [D]iscard ",
+                        partial_tag,
                         sanitize_for_terminal(&target_label),
                         rec.bytes.len()
                     )

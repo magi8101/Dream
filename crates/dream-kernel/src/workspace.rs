@@ -30,12 +30,16 @@ pub enum AsyncSavePlan {
         snapshot: crate::KernelSnapshot,
         expected_fp: Option<DiskFingerprint>,
         stat_unchanged_and_safe: bool,
+        opened_canonical_parent: Option<(PathBuf, bool)>,
+        opened_symlink_target: Option<PathBuf>,
     },
     Paged {
         buffer_id: BufferId,
         saved_rev: dream_buffer::BufferRev,
         path: PathBuf,
         paged_save: dream_buffer::PagedAsyncSave,
+        opened_canonical_parent: Option<(PathBuf, bool)>,
+        opened_symlink_target: Option<PathBuf>,
     },
 }
 
@@ -460,6 +464,16 @@ impl Kernel {
         if same_path {
             return self.save_buffer(id);
         }
+        // Refuse Save As onto an existing symlink so callers (GUI/SDK/TUI) never silently
+        // overwrite an unintended symlink target when saving to a new path.
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(KernelError::Io(
+                "refused Save As: target path is a symlink".to_owned(),
+            ));
+        }
         self.save_buffer_as_inner(id, path)
     }
 
@@ -552,7 +566,7 @@ impl Kernel {
         }
 
         // 1. Kernel-level parent-directory TOCTOU guard (exact match with save_buffer)
-        if let Some((expected_parent, was_symlink_at_open)) = opened_parent {
+        if let Some((expected_parent, was_symlink_at_open)) = &opened_parent {
             let parent = match path.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p,
                 _ => Path::new("."),
@@ -561,7 +575,7 @@ impl Kernel {
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
             let cur_canon = std::fs::canonicalize(parent).ok();
-            let newly_symlinked = !was_symlink_at_open && parent_is_symlink;
+            let newly_symlinked = !*was_symlink_at_open && parent_is_symlink;
             if newly_symlinked || cur_canon.as_deref() != Some(expected_parent.as_path()) {
                 return Err(KernelError::Io(
                     "refused save: parent directory changed or became a symlink".to_owned(),
@@ -614,6 +628,8 @@ impl Kernel {
                 saved_rev,
                 path,
                 paged_save,
+                opened_canonical_parent: opened_parent,
+                opened_symlink_target,
             });
         }
 
@@ -638,6 +654,8 @@ impl Kernel {
             snapshot,
             expected_fp,
             stat_unchanged_and_safe,
+            opened_canonical_parent: opened_parent,
+            opened_symlink_target,
         })
     }
 

@@ -7,7 +7,7 @@
 //! - Native Image Preview (`gpui::img`)
 
 use crate::app::DreamApp;
-use crate::theme_bridge::c;
+use crate::theme_bridge::{c, hsla_color};
 use comp_data::{DataKind, format_hex_rows, parse_json_tree, parse_toml_tree};
 use comp_markdown::{Block, Inline};
 use comp_pdf::PdfDocument;
@@ -15,8 +15,9 @@ use dream_sdk::buffer::Editability;
 use dream_sdk::kernel::{BufferId, LineText};
 use dream_workbench::theme::{DreamTheme, RgbaColor, ThemeKind};
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, ObjectFit, Role, ScrollDelta, ScrollEvent,
-    ScrollHandle, SharedString, div, img, point, prelude::*, px,
+    AnyElement, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, ObjectFit, Role,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
+    UnderlineStyle, div, img, point, prelude::*, px,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -573,51 +574,97 @@ fn render_md_inlines(
     t: DreamTheme,
     link_color: RgbaColor,
     code_bg: RgbaColor,
-) -> gpui::Div {
-    let mut row = div().flex().flex_wrap().items_baseline().gap(px(0.0));
+) -> StyledText {
+    let mut text = String::new();
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     for span in spans {
+        let start = text.len();
         match span {
-            Inline::Text(s) => row = row.child(s.clone()),
+            Inline::Text(s) => text.push_str(s),
             Inline::Bold(s) => {
-                row = row.child(div().font_weight(FontWeight::BOLD).child(s.clone()));
+                text.push_str(s);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
             Inline::Italic(s) => {
-                row = row.child(div().italic().child(s.clone()));
+                text.push_str(s);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
             Inline::Strikethrough(s) => {
-                row = row.child(
-                    div()
-                        .line_through()
-                        .text_color(c(t.description_foreground))
-                        .child(s.clone()),
-                );
+                text.push_str(s);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(hsla_color(t.description_foreground)),
+                            strikethrough: Some(StrikethroughStyle {
+                                thickness: px(1.0),
+                                color: Some(hsla_color(t.description_foreground)),
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
             Inline::Code(s) => {
-                row = row.child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .mx(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(c(code_bg))
-                        .border_1()
-                        .border_color(c(t.border))
-                        .font_family("monospace")
-                        .text_size(px(12.5))
-                        .child(s.clone()),
-                );
+                text.push(' ');
+                text.push_str(s);
+                text.push(' ');
+                let end = text.len();
+                if end > start {
+                    let code_fg = match t.kind {
+                        ThemeKind::DarkModern => RgbaColor::rgb(0xCE9178),
+                        ThemeKind::LightModern => RgbaColor::rgb(0xA31515),
+                    };
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(hsla_color(code_fg)),
+                            background_color: Some(hsla_color(code_bg)),
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
             Inline::Link { label, .. } => {
-                row = row.child(
-                    div()
-                        .text_color(c(link_color))
-                        .underline()
-                        .child(label.clone()),
-                );
+                text.push_str(label);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(hsla_color(link_color)),
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(hsla_color(link_color)),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
         }
     }
-    row
+    StyledText::new(text).with_highlights(highlights)
 }
 
 // ---------------------------------------------------------------------------

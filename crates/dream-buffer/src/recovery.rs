@@ -27,7 +27,10 @@ struct LegacyJournalHeader {
 /// Maximum single recovery snapshot file size scanned on startup (64 MiB).
 pub const MAX_RECOVERY_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Maximum aggregate bytes read across all snapshots during [`scan_pending_recoveries`] (128 MiB).
+/// Maximum single streamed delta journal file size scanned on startup (512 MiB).
+pub const MAX_RECOVERY_JOURNAL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum aggregate bytes read across all full snapshots during [`scan_pending_recoveries`] (128 MiB).
 pub const MAX_TOTAL_RECOVERY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -620,6 +623,11 @@ pub struct PendingRecovery {
     /// deltas instead of materializing hundreds of MiB into `bytes` (zero OOM recovery!).
     pub replayed_deltas: Option<Vec<(usize, usize, Vec<u8>)>>,
     pub snapshot_path: PathBuf,
+    /// `true` when a delta journal stopped early at a truncated or checksum-corrupted tail
+    /// record so frontends can warn the user that the latest unsaved edits may be missing.
+    pub partial_recovery: bool,
+    /// Number of trailing journal bytes discarded when `partial_recovery` is `true`.
+    pub discarded_tail_bytes: u64,
 }
 
 /// Atomically writes a full checksummed crash-recovery snapshot for `buf` inside
@@ -713,7 +721,7 @@ pub fn scan_pending_recoveries(recovery_dir: &Path) -> io::Result<Vec<PendingRec
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file() || meta.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+        if !meta.file_type().is_file() {
             continue;
         }
         // Reject world/group-accessible planted snapshot files (Emacs 0600 auto-save rule)
@@ -724,16 +732,22 @@ pub fn scan_pending_recoveries(recovery_dir: &Path) -> io::Result<Vec<PendingRec
                 continue;
             }
         }
-        if total_read.saturating_add(meta.len()) > MAX_TOTAL_RECOVERY_BYTES {
-            continue;
-        }
-        total_read += meta.len();
-        let Ok(data) = fs::read(&path) else {
-            continue;
-        };
         let parsed = if ext == Some("dream-journal") {
-            parse_and_replay_journal(&data, path)
+            if meta.len() > MAX_RECOVERY_JOURNAL_BYTES {
+                continue;
+            }
+            parse_and_replay_journal_from_file(&path, meta.len())
         } else {
+            if meta.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+                continue;
+            }
+            if total_read.saturating_add(meta.len()) > MAX_TOTAL_RECOVERY_BYTES {
+                continue;
+            }
+            total_read += meta.len();
+            let Ok(data) = fs::read(&path) else {
+                continue;
+            };
             parse_snapshot(&data, path)
         };
         if let Some(rec) = parsed {
@@ -815,28 +829,44 @@ fn legacy_sha256_path(path: &Path) -> io::Result<(u64, [u8; 32])> {
     Ok((total, hasher.finalize()))
 }
 
-fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<PendingRecovery> {
-    if data.len() < 8 + 32 + 4 {
+fn parse_and_replay_journal_from_file(
+    journal_path: &Path,
+    file_len: u64,
+) -> Option<PendingRecovery> {
+    use std::io::Read;
+    const MAX_HEADER_BYTES: usize = 1024 * 1024;
+    const MAX_RECORD_BYTES: usize = 32 * 1024 * 1024;
+
+    if file_len < (8 + 32 + 4) as u64 {
         return None;
     }
-    let is_v3 = &data[..8] == MAGIC_JOURNAL_V3;
-    let is_v2 = &data[..8] == MAGIC_JOURNAL_V2;
-    let is_v1 = &data[..8] == MAGIC_JOURNAL_V1;
+    let file = fs::File::open(journal_path).ok()?;
+    let mut reader = io::BufReader::with_capacity(64 * 1024, file);
+
+    let mut prefix = [0u8; 44];
+    reader.read_exact(&mut prefix).ok()?;
+    let is_v3 = &prefix[..8] == MAGIC_JOURNAL_V3;
+    let is_v2 = &prefix[..8] == MAGIC_JOURNAL_V2;
+    let is_v1 = &prefix[..8] == MAGIC_JOURNAL_V1;
     if !is_v3 && !is_v2 && !is_v1 {
         return None;
     }
-    let stored_hdr_hash = &data[8..40];
-    let hdr_len = u32::from_le_bytes(data[40..44].try_into().ok()?) as usize;
-    let hdr_end = 44usize.checked_add(hdr_len)?;
-    if data.len() < hdr_end {
+    let stored_hdr_hash = &prefix[8..40];
+    let hdr_len = u32::from_le_bytes(prefix[40..44].try_into().ok()?) as usize;
+    if hdr_len > MAX_HEADER_BYTES || (44u64).saturating_add(hdr_len as u64) > file_len {
         return None;
     }
-    if crate::hash::sha256(&data[40..hdr_end]) != stored_hdr_hash {
+    let mut hdr_buf = vec![0u8; 4 + hdr_len];
+    hdr_buf[..4].copy_from_slice(&prefix[40..44]);
+    reader.read_exact(&mut hdr_buf[4..]).ok()?;
+    if crate::hash::sha256(&hdr_buf) != stored_hdr_hash {
         return None;
     }
+    let hdr_json = &hdr_buf[4..];
+    let mut pos: u64 = 44 + hdr_len as u64;
 
     let (doc_id, original_path) = if is_v3 {
-        let header: JournalHeader = serde_json::from_slice(&data[44..hdr_end]).ok()?;
+        let header: JournalHeader = serde_json::from_slice(hdr_json).ok()?;
         let actual_name = journal_path.file_name().and_then(|n| n.to_str())?;
         if actual_name != expected_journal_filename(&header.doc_id) {
             return None;
@@ -845,32 +875,32 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
         // when `original_path` is absolute (never destroy relative journals from another cwd).
         let Ok(on_disk_fp) = DiskFingerprint::from_path(&header.original_path) else {
             if header.original_path.is_absolute() {
-                let _ = clear_snapshot(&journal_path);
+                let _ = clear_snapshot(journal_path);
             }
             return None;
         };
         if on_disk_fp != header.base_fingerprint {
             if header.original_path.is_absolute() {
-                let _ = clear_snapshot(&journal_path);
+                let _ = clear_snapshot(journal_path);
             }
             return None;
         }
         (header.doc_id, header.original_path)
     } else {
-        let header: LegacyJournalHeader = serde_json::from_slice(&data[44..hdr_end]).ok()?;
+        let header: LegacyJournalHeader = serde_json::from_slice(hdr_json).ok()?;
         let actual_name = journal_path.file_name().and_then(|n| n.to_str())?;
         if actual_name != expected_journal_filename(&header.doc_id) {
             return None;
         }
         let Ok((len, sha)) = legacy_sha256_path(&header.original_path) else {
             if header.original_path.is_absolute() {
-                let _ = clear_snapshot(&journal_path);
+                let _ = clear_snapshot(journal_path);
             }
             return None;
         };
         if len != header.base_fingerprint.len || sha != header.base_fingerprint.sha256 {
             if header.original_path.is_absolute() {
-                let _ = clear_snapshot(&journal_path);
+                let _ = clear_snapshot(journal_path);
             }
             return None;
         }
@@ -882,30 +912,46 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
     if is_paged {
         buf.allow_large_file_editing();
     }
-    let mut pos = hdr_end;
     let mut applied_any = false;
+    let mut partial_recovery = false;
     let mut paged_deltas: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     let is_binary_deltas = is_v3 || is_v2;
-    while pos + 36 <= data.len() {
-        let rec_len = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
-        let rec_digest = &data[pos + 4..pos + 36];
-        let payload_start = pos + 36;
-        let Some(payload_end) = payload_start.checked_add(rec_len) else {
-            break;
-        };
-        if payload_end > data.len() {
-            // Cleanly stop at a truncated tail record after a mid-write crash
+    while pos < file_len {
+        if file_len - pos < 36 {
+            // Truncated trailing record header after a mid-write crash
+            partial_recovery = true;
             break;
         }
-        let payload = &data[payload_start..payload_end];
-        if crate::hash::sha256(payload) != rec_digest {
+        let mut rec_hdr = [0u8; 36];
+        if reader.read_exact(&mut rec_hdr).is_err() {
+            partial_recovery = true;
+            break;
+        }
+        let rec_len = u32::from_le_bytes(rec_hdr[..4].try_into().ok()?) as usize;
+        let rec_digest = &rec_hdr[4..36];
+        let payload_end = match pos.checked_add(36).and_then(|p| p.checked_add(rec_len as u64)) {
+            Some(end) if rec_len <= MAX_RECORD_BYTES && end <= file_len => end,
+            _ => {
+                // Cleanly stop at a truncated or oversized corrupt tail record
+                partial_recovery = true;
+                break;
+            }
+        };
+        let mut payload = vec![0u8; rec_len];
+        if reader.read_exact(&mut payload).is_err() {
+            partial_recovery = true;
+            break;
+        }
+        if crate::hash::sha256(&payload) != rec_digest {
+            partial_recovery = true;
             break;
         }
         let Some(deltas) = (if is_binary_deltas {
-            decode_binary_deltas(payload)
+            decode_binary_deltas(&payload)
         } else {
-            serde_json::from_slice::<Vec<JournalDelta>>(payload).ok()
+            serde_json::from_slice::<Vec<JournalDelta>>(&payload).ok()
         }) else {
+            partial_recovery = true;
             break;
         };
         for d in deltas {
@@ -932,13 +978,20 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
     if !applied_any {
         return None;
     }
+    let discarded_tail_bytes = if partial_recovery {
+        file_len.saturating_sub(pos)
+    } else {
+        0
+    };
     if is_paged {
         Some(PendingRecovery {
             doc_id,
             original_path: Some(original_path),
             bytes: Vec::new(),
             replayed_deltas: Some(paged_deltas),
-            snapshot_path: journal_path,
+            snapshot_path: journal_path.to_path_buf(),
+            partial_recovery,
+            discarded_tail_bytes,
         })
     } else {
         Some(PendingRecovery {
@@ -946,7 +999,9 @@ fn parse_and_replay_journal(data: &[u8], journal_path: PathBuf) -> Option<Pendin
             original_path: Some(original_path),
             bytes: buf.raw_bytes(),
             replayed_deltas: None,
-            snapshot_path: journal_path,
+            snapshot_path: journal_path.to_path_buf(),
+            partial_recovery,
+            discarded_tail_bytes,
         })
     }
 }
@@ -977,5 +1032,7 @@ fn parse_snapshot(data: &[u8], snapshot_path: PathBuf) -> Option<PendingRecovery
         bytes,
         replayed_deltas: None,
         snapshot_path,
+        partial_recovery: false,
+        discarded_tail_bytes: 0,
     })
 }

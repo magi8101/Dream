@@ -4,10 +4,21 @@ All notable changes to **Dream** are documented in this file.
 
 ## [0.5.3] - 2026-12-18
 
-### Fixed — Recommended Stability & Cross-OS Binary Compatibility Update
+### Added — Explorer File Management, Session Restore, Monospace Typography & Reader Polish
+- **Explorer File Management (`dream-workbench`, `dream-ui`):** Create files (`New File`), create folders (`New Folder`), `Rename`, and `Delete` directly from crisp vector buttons in the Explorer header or right-click context menu via an inline Explorer prompt bar — workspace-confined against path traversal and refusing to delete the workspace root.
+- **Automatic Session Persistence (`session.conf`):** Atomic write-and-rename session state (`~/.local/state/dream/session.conf` / `%LOCALAPPDATA%\dream\session.conf`) restores your Dark/Light theme, sidebar & terminal panel sizes/visibility, editor font size, and previously open files when launching Dream without explicit file arguments.
+- **Platform Monospace Editor Font & Find Bar `Ctrl+A` Hygiene:** Switched the editor canvas to crisp native monospace fonts (`DejaVu Sans Mono` on Linux, `Menlo` on macOS, `Consolas` on Windows), and wired `Ctrl+A` inside Find/Replace and Explorer inline prompts to select/replace the input query cleanly without touching the editor buffer.
+- **Inline `StyledText` Markdown & Keyboard Reader Paging:** Upgraded Markdown preview inline rendering to native `gpui::StyledText` highlights (true word-wrapped **bold**, *italic*, ~~strikethrough~~, inline `code`, and underlined links) and added `PageUp`/`PageDown` keyboard paging in the CSV, Hex, JSON, and TOML readers.
+
+### Fixed — Recommended Stability, Security & Data-Loss Prevention Update
 - **Broad Linux `glibc <= 2.35` Compatibility (Recommended for all Linux users):** Linux release binaries are now built inside an Ubuntu 22.04 container (`glibc 2.35`) with an automated CI `objdump` symbol-version gate, resolving `GLIBC_2.43 not found` on Pop!_OS 22.04/24.04, Ubuntu 22.04/24.04, Debian 12+, Linux Mint, Fedora, and Arch.
 - **Broad macOS Compatibility (`macOS 11+`):** Release builds now target `MACOSX_DEPLOYMENT_TARGET=11.0` so Apple Silicon and Intel binaries run cleanly across macOS 11 through 15+.
 - **Windows ConPTY Terminal Reliability:** The integrated PTY reader thread now answers VT100 DSR/CPR (`\x1b[6n`, `\x1b[5n`) and DA1 (`\x1b[c`, `\x1b[0c`) queries immediately across chunk boundaries, preventing Windows ConPTY (`conhost.exe`) startup stalls.
+- **Async Save Symlink-Retarget & Parent-Directory TOCTOU Hardening (`dream-kernel`, `dream-sdk`):** `AsyncSavePlan` now carries the opened parent-directory and symlink-target invariants onto the durable worker thread and re-verifies them both before writing and immediately before atomic `rename(2)`, closing the post-dispatch file→symlink swap race.
+- **Save-As Symlink Refusal (`dream-kernel`):** `Kernel::save_buffer_as` now refuses saving onto an existing symlink target uniformly across GUI, SDK, and TUI.
+- **Paged (`>64 MiB`) Atomic Workspace Rollback (`dream-buffer`):** Implemented `PagedFile::rollback_last_transaction` and wired it into `EditBuffer::rollback_last_transaction_with_edit` so a failed multi-buffer `apply_workspace_edit` cleanly rolls back disk-backed `>64 MiB` buffers without leaving partial mutations or arming redo.
+- **Large (`>64 MiB`) Journal Recovery & Partial-Recovery Warnings (`dream-buffer`, `dream-workbench`, `dream-ui`, `dream-tui`):** Upgraded `scan_pending_recoveries` to stream `.dream-journal` records incrementally (supporting journals up to `512 MiB` at bounded RAM instead of skipping `>64 MiB` journals), and added `PendingRecovery::partial_recovery` + `discarded_tail_bytes` so truncated or checksum-corrupted journals surface explicit **⚠ Partial recovery** warnings in both the Desktop IDE and TUI.
+- **Async Task Redraw Ordering (`dream-sdk`):** `TaskShared::complete` now triggers `RedrawCoalescer::notify()` before publishing the completed result and waking waiters, eliminating a completion/notification ordering race.
 
 ## [0.5.2] - 2026-12-17
 

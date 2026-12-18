@@ -486,6 +486,32 @@ impl PagedFile {
         ))
     }
 
+    /// Pops and reverts the most recent paged transaction WITHOUT pushing to `redo_stack`,
+    /// used by atomic multi-buffer workspace edit rollback.
+    pub(crate) fn rollback_last_transaction(&self) -> Option<ByteEdit> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.undo_stack.pop()?;
+        state.undo_mem_bytes = state.undo_mem_bytes.saturating_sub(entry.mem_bytes());
+        let cur_end = entry.start + entry.inserted_len;
+        let restored_len: usize = entry.deleted_pieces.iter().map(Piece::len).sum();
+        let _removed_inserted = state.splice_pieces(entry.start, cur_end, entry.deleted_pieces);
+        let restored_bytes = if restored_len > 0 && restored_len <= 1024 * 1024 {
+            let mut buf = vec![0u8; restored_len];
+            let n = self.read_logical_into(&mut state, entry.start as u64, &mut buf);
+            buf.truncate(n);
+            buf
+        } else {
+            Vec::new()
+        };
+        state.state_id = state.state_id.wrapping_add(1);
+        state.sync_dirty_mem_o1();
+        Some(ByteEdit {
+            deleted_range: entry.start..cur_end,
+            deleted_bytes: Vec::new(),
+            inserted_bytes: restored_bytes,
+        })
+    }
+
     pub(crate) fn redo(&self) -> Option<(CaretSnapshot, ByteEdit)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.redo_stack.pop()?;

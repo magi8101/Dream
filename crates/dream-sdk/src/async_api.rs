@@ -270,15 +270,15 @@ impl<T> TaskShared<T> {
             if guard.result.is_some() {
                 return;
             }
+            if let Some(ref redraw) = self.redraw {
+                redraw.notify();
+            }
             guard.result = Some(value);
             self.cv.notify_all();
             guard.waker.take()
         };
         if let Some(w) = waker {
             w.wake();
-        }
-        if let Some(ref redraw) = self.redraw {
-            redraw.notify();
         }
     }
 }
@@ -818,10 +818,16 @@ impl DreamRuntime {
         snapshot: KernelSnapshot,
     ) -> Result<SaveHandle, SdkError> {
         let saved_rev = snapshot.rev;
+        let expected_symlink_target = resolve_symlink_target_if_differs(&path);
         let task =
             self.submit_durable(Some(CoalesceKey::Save(buffer_id)), Some(buffer_id), move |cancel| {
-                let fingerprint =
-                    atomic_write_cancellable_before_rename(&path, &snapshot.bytes, cancel)?;
+                let fingerprint = atomic_write_cancellable_before_rename(
+                    &path,
+                    &snapshot.bytes,
+                    cancel,
+                    None,
+                    expected_symlink_target.as_deref(),
+                )?;
                 Ok(SaveOutcome {
                     buffer_id,
                     saved_rev,
@@ -860,12 +866,19 @@ impl DreamRuntime {
                 snapshot,
                 expected_fp,
                 stat_unchanged_and_safe,
+                opened_canonical_parent,
+                opened_symlink_target,
             } => {
                 let shared_for_save = Arc::clone(&self.shared);
                 self.submit_durable(
                     Some(CoalesceKey::Save(buffer_id)),
                     Some(buffer_id),
                     move |cancel| {
+                        verify_async_save_path_safety(
+                            &path,
+                            opened_canonical_parent.as_ref(),
+                            opened_symlink_target.as_deref(),
+                        )?;
                         if !stat_unchanged_and_safe
                             && let (Some(expected), Ok(on_disk_fp)) =
                                 (expected_fp, DiskFingerprint::from_path(&path))
@@ -887,6 +900,8 @@ impl DreamRuntime {
                             &path,
                             &snapshot.bytes,
                             cancel,
+                            opened_canonical_parent.as_ref(),
+                            opened_symlink_target.as_deref(),
                         )?;
                         shared_for_save
                             .state
@@ -908,10 +923,17 @@ impl DreamRuntime {
                 saved_rev,
                 path,
                 paged_save,
+                opened_canonical_parent,
+                opened_symlink_target,
             } => self.submit_durable(
                 Some(CoalesceKey::Save(buffer_id)),
                 Some(buffer_id),
                 move |cancel| {
+                    verify_async_save_path_safety(
+                        &path,
+                        opened_canonical_parent.as_ref(),
+                        opened_symlink_target.as_deref(),
+                    )?;
                     let res = paged_save
                         .execute_cancellable(&path, cancel.as_atomic())
                         .map_err(|e| match e {
@@ -1326,21 +1348,77 @@ fn worker_loop(shared: Arc<PoolShared>) {
 
 static ASYNC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn resolve_symlink_target_if_differs(path: &Path) -> Option<PathBuf> {
+    let is_direct_symlink = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let canon = fs::canonicalize(path).ok()?;
+    if is_direct_symlink {
+        return Some(canon);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if canon != abs {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+/// Re-verifies parent-directory TOCTOU and symlink-retarget invariants on the background
+/// worker thread so a file->symlink swap after `save_buffer_async` dispatch cannot
+/// redirect the atomic rename onto an unintended target.
+fn verify_async_save_path_safety(
+    target: &Path,
+    expected_parent: Option<&(PathBuf, bool)>,
+    expected_symlink_target: Option<&Path>,
+) -> Result<(), SdkError> {
+    if let Some((expected_canon, was_symlink_at_open)) = expected_parent {
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_is_symlink = fs::symlink_metadata(parent)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let cur_canon = fs::canonicalize(parent).ok();
+        let newly_symlinked = !*was_symlink_at_open && parent_is_symlink;
+        if newly_symlinked || cur_canon.as_deref() != Some(expected_canon.as_path()) {
+            return Err(SdkError::Io(
+                "refused save: parent directory changed or became a symlink".to_owned(),
+            ));
+        }
+    }
+    let cur_symlink_target = resolve_symlink_target_if_differs(target);
+    if cur_symlink_target.as_deref() != expected_symlink_target {
+        return Err(SdkError::Kernel(KernelError::DiskConflict));
+    }
+    Ok(())
+}
+
 /// Streams `bytes` to an `O_EXCL` `0600` sibling temp file (checking `cancel` every 64 KiB
 /// BEFORE `rename(2)`), syncs, and atomically renames over the resolved target.
 fn atomic_write_cancellable_before_rename(
     target: &Path,
     bytes: &[u8],
     cancel: &CancelToken,
+    expected_parent: Option<&(PathBuf, bool)>,
+    expected_symlink_target: Option<&Path>,
 ) -> Result<DiskFingerprint, SdkError> {
     if cancel.is_cancelled() {
         return Err(SdkError::Cancelled);
     }
-    let resolved = if fs::symlink_metadata(target)
+    verify_async_save_path_safety(target, expected_parent, expected_symlink_target)?;
+    let resolved = if let Some(sym_target) = expected_symlink_target {
+        sym_target.to_path_buf()
+    } else if fs::symlink_metadata(target)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        fs::canonicalize(target)?
+        return Err(SdkError::Kernel(KernelError::DiskConflict));
     } else {
         target.to_path_buf()
     };
@@ -1432,10 +1510,16 @@ fn atomic_write_cancellable_before_rename(
         let _ = fs::set_permissions(&tmp_path, perms);
     }
 
-    // Final pre-commit cancel check right before atomic rename(2)
+    // Final pre-commit cancel + symlink/parent TOCTOU check right before atomic rename(2)
     if cancel.is_cancelled() {
         let _ = fs::remove_file(&tmp_path);
         return Err(SdkError::Cancelled);
+    }
+    if let Err(err) =
+        verify_async_save_path_safety(target, expected_parent, expected_symlink_target)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     // Phase B (point of no return): atomic rename(2) — never torn

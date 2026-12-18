@@ -658,6 +658,18 @@ impl EditBuffer {
     /// Rolls back the last committed transaction WITHOUT arming the redo stack,
     /// returning the inverse [`ByteEdit`] applied.
     pub fn rollback_last_transaction_with_edit(&mut self) -> Option<ByteEdit> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pf) = &self.paged_file {
+            let edit = pf.rollback_last_transaction()?;
+            self.marks
+                .apply_edit(edit.deleted_range.clone(), edit.inserted_bytes.len());
+            self.rev = self.rev.next();
+            self.pending_journal_edits.push(PendingJournalEdit {
+                deleted_range: edit.deleted_range.clone(),
+                inserted: Arc::from(edit.inserted_bytes.as_slice()),
+            });
+            return Some(edit);
+        }
         let node = self.history.pop_rollback()?;
         let inv_range = node.edit.deleted_range.start
             ..node.edit.deleted_range.start + node.edit.inserted_bytes.len();
@@ -2042,5 +2054,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_v053_p1_corrupted_journal_tail_sets_partial_recovery_flag() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        let rec_dir = dir.path().join("rec");
+        std::fs::write(&file, "hello world\n").unwrap();
+
+        let mut buf = EditBuffer::load_path(&file).unwrap();
+        buf.commit_transaction(
+            0..0,
+            b"FIRST ",
+            CaretSnapshot { anchor: 0, focus: 0 },
+            CaretSnapshot { anchor: 6, focus: 6 },
+        )
+        .unwrap();
+        let jpath =
+            recovery::flush_incremental_journal(&rec_dir, "doc_partial", Some(&file), &mut buf)
+                .unwrap();
+
+        // Append a second edit and flush, then corrupt the trailing bytes of the journal
+        buf.commit_transaction(
+            6..6,
+            b"SECOND ",
+            CaretSnapshot { anchor: 6, focus: 6 },
+            CaretSnapshot { anchor: 13, focus: 13 },
+        )
+        .unwrap();
+        let _ = recovery::flush_incremental_journal(&rec_dir, "doc_partial", Some(&file), &mut buf)
+            .unwrap();
+
+        // Corrupt last 12 bytes to simulate a torn/corrupted tail record
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&jpath)
+                .unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
+                .unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let pending = recovery::scan_pending_recoveries(&rec_dir).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            pending[0].partial_recovery,
+            "corrupted/truncated tail must flag partial_recovery = true"
+        );
+        assert_eq!(pending[0].discarded_tail_bytes, 12);
+        assert_eq!(
+            String::from_utf8_lossy(&pending[0].bytes),
+            "FIRST SECOND hello world\n"
+        );
     }
 }

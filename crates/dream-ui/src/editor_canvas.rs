@@ -393,14 +393,20 @@ impl Element for EditorCanvasElement {
         let text_left = bounds.left() + gutter_width + px(12.0);
         let text_origin_x = text_left - px(scroll_x_px);
 
+        let font_family_str = if cfg!(target_os = "macos") {
+            "Menlo"
+        } else if cfg!(windows) {
+            "Consolas"
+        } else {
+            "DejaVu Sans Mono"
+        };
         let editor_font = Font {
-            family: SharedString::from("monospace"),
+            family: SharedString::from(font_family_str),
             features: Default::default(),
             fallbacks: None,
             weight: FontWeight::NORMAL,
             style: Default::default(),
         };
-        let font_family_str = "monospace";
         let fg_hsla = hsla_color(theme.editor_foreground);
         let gutter_fg = hsla_color(theme.editor_line_number_foreground);
         let gutter_active_fg = hsla_color(theme.editor_line_number_active_foreground);

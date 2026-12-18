@@ -253,6 +253,11 @@ fn run_gui(workspace_root: PathBuf, initial_files: Vec<PathBuf>) {
         let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| {
                 let mut app = DreamApp::new(workspace_root, window, cx);
+                let reopen_saved = initial_files.is_empty();
+                app.enable_session_persistence(
+                    dream_workbench::default_session_path(),
+                    reopen_saved,
+                );
                 for file in initial_files {
                     app.workbench.open_file_async(file);
                 }
@@ -1714,6 +1719,209 @@ mod tests {
         });
         assert_eq!(recovered_text, "SIGKILL_SURVIVED original line\n");
         assert!(is_dirty, "recovered buffer should be marked dirty until saved");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn test_v053_explorer_file_ops_session_persistence_and_find_ctrl_a(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let dir = std::env::temp_dir().join(format!("dream-ui-v053-{}", std::process::id()));
+        let session_file = dir.join("session.conf");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dir_c = dir.clone();
+        let window = cx
+            .update(|cx| {
+                register_keybindings(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                            gpui::point(px(0.0), px(0.0)),
+                            gpui::size(px(1280.0), px(800.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |window, cx| cx.new(|cx| DreamApp::new(dir_c, window, cx)),
+                )
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let app = window.root(&mut vcx).unwrap();
+
+        // 1. Explorer NewFile -> Rename -> Delete + workspace confinement check
+        let created_path = dir.join("hello.txt");
+        let renamed_path = dir.join("renamed.txt");
+
+        app.update(&mut vcx, |a, cx| {
+            a.explorer_prompt = Some(crate::app::ExplorerPromptState {
+                kind: crate::app::ExplorerPromptKind::NewFile(dir.clone()),
+                input: "hello.txt".to_string(),
+            });
+            a.commit_explorer_prompt();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(created_path.is_file(), "NewFile should create hello.txt");
+
+        // Reject path traversal outside workspace
+        app.update(&mut vcx, |a, _| {
+            assert!(
+                a.workbench.explorer_create_file(&dir, "../escape.txt").is_err(),
+                "path traversal must be rejected"
+            );
+        });
+
+        app.update(&mut vcx, |a, cx| {
+            a.explorer_prompt = Some(crate::app::ExplorerPromptState {
+                kind: crate::app::ExplorerPromptKind::Rename(created_path.clone()),
+                input: "renamed.txt".to_string(),
+            });
+            a.commit_explorer_prompt();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(!created_path.exists());
+        assert!(renamed_path.is_file(), "Rename should move hello.txt -> renamed.txt");
+
+        // 2. Find Bar Ctrl+A selects & replaces the Find query instead of the editor buffer
+        app.update(&mut vcx, |a, cx| {
+            a.workbench.new_untitled_tab();
+            a.workbench.insert_text("keep this editor text\n", false);
+            a.workbench.open_find(false);
+            a.workbench.find.query = "old_query".to_string();
+            a.find_query_selected_all = false;
+            cx.notify();
+        });
+        vcx.dispatch_action(crate::app::SelectAll);
+        vcx.run_until_parked();
+        assert!(
+            app.read_with(&vcx, |a, _| a.find_query_selected_all),
+            "Ctrl+A in FindInput should arm find_query_selected_all"
+        );
+        app.update_in(&mut vcx, |a, window, cx| {
+            a.replace_text_in_range(None, "new_query", window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            app.read_with(&vcx, |a, _| a.workbench.find.query.clone()),
+            "new_query",
+            "typing after Ctrl+A in FindInput should replace the whole query"
+        );
+        // Editor content must remain intact
+        let editor_text = app.read_with(&vcx, |a, _| {
+            let tab = a.workbench.active_tab().unwrap();
+            let info = a.workbench.kernel.buffer_info(tab.buffer_id).unwrap();
+            let bytes = a
+                .workbench
+                .kernel
+                .read_bytes(tab.buffer_id, None, 0..info.byte_len)
+                .unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        assert_eq!(editor_text, "keep this editor text\n");
+
+        // 3. Session persistence save -> restore roundtrip (theme, sidebar width, font size, open files)
+        app.update(&mut vcx, |a, _| {
+            a.workbench.theme = dream_workbench::theme::DreamTheme::light_modern();
+            a.workbench.layout.sidebar_width = 312.0;
+            a.workbench.layout.editor_font_size = 16.0;
+            a.workbench.open_file_async(renamed_path.clone());
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if app.read_with(&vcx, |a, _| {
+                a.workbench.tabs.iter().any(|t| {
+                    a.workbench
+                        .kernel
+                        .buffer_info(t.buffer_id)
+                        .ok()
+                        .and_then(|i| i.path)
+                        .as_deref()
+                        == Some(renamed_path.as_path())
+                })
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out opening renamed.txt");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.update(&mut vcx, |a, _| {
+            a.workbench.save_session(&session_file);
+        });
+        assert!(session_file.is_file(), "session.conf should be written atomically");
+
+        let dir_c2 = dir.clone();
+        let session_c2 = session_file.clone();
+        let window2 = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                            gpui::point(px(0.0), px(0.0)),
+                            gpui::size(px(1280.0), px(800.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        cx.new(|cx| {
+                            let mut app = DreamApp::new(dir_c2, window, cx);
+                            app.enable_session_persistence(session_c2, true);
+                            app
+                        })
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let mut vcx2 = VisualTestContext::from_window(window2.into(), cx);
+        let app2 = window2.root(&mut vcx2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx2.run_until_parked();
+            if app2.read_with(&vcx2, |a, _| {
+                a.workbench.tabs.iter().any(|t| {
+                    a.workbench
+                        .kernel
+                        .buffer_info(t.buffer_id)
+                        .ok()
+                        .and_then(|i| i.path)
+                        .as_deref()
+                        == Some(renamed_path.as_path())
+                })
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out restoring session file");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app2.read_with(&vcx2, |a, _| {
+            assert_eq!(
+                a.workbench.theme.kind,
+                dream_workbench::theme::ThemeKind::LightModern
+            );
+            assert!((a.workbench.layout.sidebar_width - 312.0).abs() < 0.5);
+            assert!((a.workbench.layout.editor_font_size - 16.0).abs() < 0.5);
+        });
+
+        // 4. Explorer Delete removes renamed.txt cleanly
+        app2.update(&mut vcx2, |a, cx| {
+            a.explorer_prompt = Some(crate::app::ExplorerPromptState {
+                kind: crate::app::ExplorerPromptKind::DeleteConfirm(renamed_path.clone()),
+                input: String::new(),
+            });
+            a.commit_explorer_prompt();
+            cx.notify();
+        });
+        vcx2.run_until_parked();
+        assert!(!renamed_path.exists(), "Delete should remove renamed.txt");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -318,6 +318,21 @@ fn render_keycaps(shortcut: &str, theme: dream_workbench::theme::DreamTheme) -> 
     row
 }
 
+/// Inline prompt shown at the top of the Explorer sidebar for file/folder management.
+#[derive(Debug, Clone)]
+pub enum ExplorerPromptKind {
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
+    DeleteConfirm(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplorerPromptState {
+    pub kind: ExplorerPromptKind,
+    pub input: String,
+}
+
 /// Root GPUI view wrapping [`Workbench`].
 pub struct DreamApp {
     pub workbench: Workbench,
@@ -335,6 +350,10 @@ pub struct DreamApp {
     drag_target: Option<DragTarget>,
     toast: Option<(String, bool)>,
     context_menu: Option<ContextMenuState>,
+    pub explorer_prompt: Option<ExplorerPromptState>,
+    pub find_query_selected_all: bool,
+    pub replace_text_selected_all: bool,
+    session_path: Option<PathBuf>,
     pub reader_states: HashMap<BufferId, ReaderViewState>,
     pub split_ratio: f32,
     pub split_editor_buffer: Option<BufferId>,
@@ -409,6 +428,10 @@ impl DreamApp {
             drag_target: None,
             toast: None,
             context_menu: None,
+            explorer_prompt: None,
+            find_query_selected_all: false,
+            replace_text_selected_all: false,
+            session_path: None,
             reader_states: HashMap::new(),
             split_ratio: 0.5,
             split_editor_buffer: None,
@@ -480,6 +503,48 @@ impl DreamApp {
 
     pub fn show_toast(&mut self, message: String, is_error: bool) {
         self.toast = Some((message, is_error));
+    }
+
+    /// Enables persistent theme/layout/tab session restore & save at `path`.
+    pub fn enable_session_persistence(&mut self, path: PathBuf, reopen_files: bool) {
+        self.workbench.restore_session(&path, reopen_files);
+        self.session_path = Some(path);
+    }
+
+    /// Commits the active inline Explorer prompt (`NewFile`, `NewFolder`, `Rename`, `DeleteConfirm`).
+    pub fn commit_explorer_prompt(&mut self) {
+        let Some(prompt) = self.explorer_prompt.take() else {
+            return;
+        };
+        let res: Result<String, String> = match prompt.kind {
+            ExplorerPromptKind::NewFile(dir) => self
+                .workbench
+                .explorer_create_file(&dir, &prompt.input)
+                .map(|p| format!("Created {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("file"))),
+            ExplorerPromptKind::NewFolder(dir) => self
+                .workbench
+                .explorer_create_folder(&dir, &prompt.input)
+                .map(|p| format!("Created folder {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("folder"))),
+            ExplorerPromptKind::Rename(old) => self
+                .workbench
+                .explorer_rename_path(&old, &prompt.input)
+                .map(|p| format!("Renamed to {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("item"))),
+            ExplorerPromptKind::DeleteConfirm(target) => {
+                let name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("item")
+                    .to_owned();
+                self.workbench
+                    .explorer_delete_path(&target)
+                    .map(|()| format!("Deleted {name}"))
+            }
+        };
+        match res {
+            Ok(msg) => self.show_toast(msg, false),
+            Err(err) => self.show_toast(err, true),
+        }
+        self.workbench.layout.focus = FocusTarget::Editor;
     }
 
     pub fn toggle_active_preview_mode(&mut self) {
@@ -1178,6 +1243,23 @@ impl DreamApp {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.explorer_prompt.is_some() {
+            if let Some(ref mut p) = self.explorer_prompt {
+                p.input.clear();
+            }
+            cx.notify();
+            return;
+        }
+        if self.workbench.layout.focus == FocusTarget::FindInput {
+            self.find_query_selected_all = true;
+            cx.notify();
+            return;
+        }
+        if self.workbench.layout.focus == FocusTarget::ReplaceInput {
+            self.replace_text_selected_all = true;
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::TerminalInput {
             self.terminal.active_mut().write_bytes(b"\x01");
             cx.notify();
@@ -1443,6 +1525,13 @@ impl DreamApp {
     }
 
     fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.explorer_prompt.take().is_some() {
+            self.workbench.layout.focus = FocusTarget::Editor;
+            cx.notify();
+            return;
+        }
+        self.find_query_selected_all = false;
+        self.replace_text_selected_all = false;
         if self.context_menu.take().is_some() {
             cx.notify();
             return;
@@ -1482,10 +1571,24 @@ impl DreamApp {
     }
 
     fn on_backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref mut p) = self.explorer_prompt {
+            p.input.pop();
+            cx.notify();
+            return;
+        }
         match self.workbench.layout.focus {
             FocusTarget::FindInput => {
-                let mut q = self.workbench.find.query.clone();
-                q.pop();
+                let mut q = if self.find_query_selected_all {
+                    self.find_query_selected_all = false;
+                    String::new()
+                } else {
+                    let mut s = self.workbench.find.query.clone();
+                    s.pop();
+                    s
+                };
+                if q.is_empty() && self.workbench.find.query.is_empty() {
+                    q.clear();
+                }
                 let offset = self
                     .workbench
                     .active_tab()
@@ -1494,7 +1597,12 @@ impl DreamApp {
                 self.workbench.start_find_async(q, offset, true);
             }
             FocusTarget::ReplaceInput => {
-                self.workbench.find.replace_text.pop();
+                if self.replace_text_selected_all {
+                    self.replace_text_selected_all = false;
+                    self.workbench.find.replace_text.clear();
+                } else {
+                    self.workbench.find.replace_text.pop();
+                }
             }
             FocusTarget::WorkspaceSearchInput => {
                 self.workbench.workspace_search_query.pop();
@@ -1564,6 +1672,12 @@ impl DreamApp {
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.explorer_prompt.is_some() {
+            self.commit_explorer_prompt();
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
         if self.menubar.is_open() {
             activate_selected_menu_item(self, window, cx);
             return;
@@ -1905,6 +2019,17 @@ impl DreamApp {
             cx.notify();
             return;
         }
+        if let (Some(buf_id), Some(kind), TabViewMode::Preview) = self.active_view_mode()
+            && matches!(
+                kind,
+                ReaderKind::Csv | ReaderKind::Hex | ReaderKind::Json | ReaderKind::Toml
+            )
+        {
+            let state = self.reader_state_mut(buf_id);
+            state.scroll_row = state.scroll_row.saturating_sub(25);
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             let step = self.last_visible_rows.max(10);
             self.workbench.move_vertical(-(step as isize), false);
@@ -1925,6 +2050,17 @@ impl DreamApp {
             cx.notify();
             return;
         }
+        if let (Some(buf_id), Some(kind), TabViewMode::Preview) = self.active_view_mode()
+            && matches!(
+                kind,
+                ReaderKind::Csv | ReaderKind::Hex | ReaderKind::Json | ReaderKind::Toml
+            )
+        {
+            let state = self.reader_state_mut(buf_id);
+            state.scroll_row = state.scroll_row.saturating_add(25);
+            cx.notify();
+            return;
+        }
         if self.workbench.layout.focus == FocusTarget::Editor {
             let step = self.last_visible_rows.max(10);
             self.workbench.move_vertical(step as isize, false);
@@ -1937,6 +2073,14 @@ impl DreamApp {
                 tab.view.scroll_line = tab.view.scroll_line.saturating_add(step).min(max_line);
             }
             cx.notify();
+        }
+    }
+}
+
+impl Drop for DreamApp {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.session_path {
+            self.workbench.save_session(path);
         }
     }
 }
@@ -2000,9 +2144,21 @@ impl EntityInputHandler for DreamApp {
         if new_text.is_empty() {
             return;
         }
+        if let Some(ref mut p) = self.explorer_prompt {
+            if !matches!(p.kind, ExplorerPromptKind::DeleteConfirm(_)) {
+                p.input.push_str(new_text);
+            }
+            cx.notify();
+            return;
+        }
         match self.workbench.layout.focus {
             FocusTarget::FindInput => {
-                let mut q = self.workbench.find.query.clone();
+                let mut q = if self.find_query_selected_all {
+                    self.find_query_selected_all = false;
+                    String::new()
+                } else {
+                    self.workbench.find.query.clone()
+                };
                 q.push_str(new_text);
                 let offset = self
                     .workbench
@@ -2012,6 +2168,10 @@ impl EntityInputHandler for DreamApp {
                 self.workbench.start_find_async(q, offset, true);
             }
             FocusTarget::ReplaceInput => {
+                if self.replace_text_selected_all {
+                    self.replace_text_selected_all = false;
+                    self.workbench.find.replace_text.clear();
+                }
                 self.workbench.find.replace_text.push_str(new_text);
             }
             FocusTarget::WorkspaceSearchInput => {
@@ -2995,45 +3155,82 @@ impl DreamApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .id("sidebar-open-file")
+                                    .id("sidebar-new-file")
+                                    .group("sidebar-new-file")
                                     .role(Role::Button)
-                                    .aria_label("Open File")
-                                    .px_1()
+                                    .aria_label("New File in Workspace")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .rounded(px(3.0))
                                     .hover(|s| s.bg(c(t.list_hover_background)))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workbench.execute_command("file.open");
-                                        this.process_effects(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let dir = this.workbench.workspace_root.clone();
+                                        this.explorer_prompt = Some(ExplorerPromptState {
+                                            kind: ExplorerPromptKind::NewFile(dir),
+                                            input: String::new(),
+                                        });
+                                        this.workbench.layout.focus = FocusTarget::Sidebar;
+                                        window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }))
-                                    .child("+"),
+                                    .child(icon_svg_group_hover(
+                                        Icon::NewFile,
+                                        14.0,
+                                        t.description_foreground,
+                                        t.side_bar_title_foreground,
+                                        "sidebar-new-file",
+                                    )),
                             )
                             .child(
                                 div()
-                                    .id("sidebar-open-folder")
+                                    .id("sidebar-new-folder")
+                                    .group("sidebar-new-folder")
                                     .role(Role::Button)
-                                    .aria_label("Open Folder")
-                                    .px_1()
+                                    .aria_label("New Folder in Workspace")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .rounded(px(3.0))
                                     .hover(|s| s.bg(c(t.list_hover_background)))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workbench.execute_command("file.openFolder");
-                                        this.process_effects(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let dir = this.workbench.workspace_root.clone();
+                                        this.explorer_prompt = Some(ExplorerPromptState {
+                                            kind: ExplorerPromptKind::NewFolder(dir),
+                                            input: String::new(),
+                                        });
+                                        this.workbench.layout.focus = FocusTarget::Sidebar;
+                                        window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }))
-                                    .child("⊞"),
+                                    .child(icon_svg_group_hover(
+                                        Icon::NewFolder,
+                                        14.0,
+                                        t.description_foreground,
+                                        t.side_bar_title_foreground,
+                                        "sidebar-new-folder",
+                                    )),
                             )
                             .child(
                                 div()
                                     .id("sidebar-refresh")
+                                    .group("sidebar-refresh")
                                     .role(Role::Button)
                                     .aria_label("Refresh Explorer")
-                                    .px_1()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .rounded(px(3.0))
                                     .hover(|s| s.bg(c(t.list_hover_background)))
                                     .cursor_pointer()
@@ -3042,10 +3239,78 @@ impl DreamApp {
                                         this.workbench.request_dir_scan(root);
                                         cx.notify();
                                     }))
-                                    .child("↻"),
+                                    .child(icon_svg_group_hover(
+                                        Icon::Refresh,
+                                        14.0,
+                                        t.description_foreground,
+                                        t.side_bar_title_foreground,
+                                        "sidebar-refresh",
+                                    )),
                             ),
                     ),
             )
+            .when_some(self.explorer_prompt.clone(), |el, prompt| {
+                let (title, is_delete) = match &prompt.kind {
+                    ExplorerPromptKind::NewFile(_) => ("New file (Enter / Esc)", false),
+                    ExplorerPromptKind::NewFolder(_) => ("New folder (Enter / Esc)", false),
+                    ExplorerPromptKind::Rename(_) => ("Rename to (Enter / Esc)", false),
+                    ExplorerPromptKind::DeleteConfirm(p) => {
+                        let _ = p;
+                        ("Confirm Delete (Enter / Esc)", true)
+                    }
+                };
+                let display_val = if is_delete {
+                    if let ExplorerPromptKind::DeleteConfirm(ref p) = prompt.kind {
+                        format!(
+                            "Delete '{}'?",
+                            p.file_name().and_then(|n| n.to_str()).unwrap_or("item")
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else if prompt.input.is_empty() {
+                    "type name...".to_owned()
+                } else {
+                    format!("{}|", prompt.input)
+                };
+                el.child(
+                    div()
+                        .id("explorer-inline-prompt")
+                        .mx_2()
+                        .mb_1()
+                        .p(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(c(t.input_background))
+                        .border_1()
+                        .border_color(c(if is_delete {
+                            t.error_foreground
+                        } else {
+                            t.focus_border
+                        }))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(c(t.description_foreground))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(c(if is_delete {
+                                    t.error_foreground
+                                } else if prompt.input.is_empty() {
+                                    t.input_placeholder_foreground
+                                } else {
+                                    t.side_bar_foreground
+                                }))
+                                .truncate()
+                                .child(display_val),
+                        ),
+                )
+            })
             .child(
                 div()
                     .h(px(22.0))
@@ -3506,11 +3771,20 @@ impl DreamApp {
             return container;
         };
 
-        if self
+        if let Some(pending_rec) = self
             .workbench
             .active_tab()
-            .is_some_and(|tab| tab.pending_recovery.is_some())
+            .and_then(|tab| tab.pending_recovery.as_ref())
         {
+            let is_partial = pending_rec.partial_recovery;
+            let banner_msg = if is_partial {
+                format!(
+                    "⚠ Partial crash recovery available (journal truncated/corrupted — {} tail bytes discarded; verify before saving)",
+                    pending_rec.discarded_tail_bytes
+                )
+            } else {
+                "Crash recovery journal found (DRMJRN03) — unsaved edits from a previous session can be restored".to_owned()
+            };
             container = container.child(
                 div()
                     .id("crash-recovery-banner")
@@ -3525,8 +3799,12 @@ impl DreamApp {
                     .border_b_1()
                     .border_color(c(t.border))
                     .text_size(px(12.0))
-                    .text_color(c(t.warning_foreground))
-                    .child("Crash recovery journal found (DRMJRN03) — unsaved edits from a previous session can be restored")
+                    .text_color(c(if is_partial {
+                        t.error_foreground
+                    } else {
+                        t.warning_foreground
+                    }))
+                    .child(banner_msg)
                     .child(
                         div()
                             .flex()
@@ -3544,16 +3822,13 @@ impl DreamApp {
                                     .text_color(c(t.button_foreground))
                                     .hover(|s| s.bg(c(t.button_hover_background)))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         match this.workbench.restore_active_recovery() {
                                             Ok(_) => {
                                                 this.shape_cache.clear();
                                                 this.prune_reader_states();
-                                                this.show_toast(
-                                                    "Recovered unsaved edits (Ctrl+S to save)"
-                                                        .to_owned(),
-                                                    false,
-                                                );
+                                                let msg = this.workbench.status_message.clone();
+                                                this.show_toast(msg, is_partial);
                                             }
                                             Err(err) => {
                                                 this.show_toast(
@@ -3565,7 +3840,11 @@ impl DreamApp {
                                         window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }))
-                                    .child("Recover Unsaved Edits"),
+                                    .child(if is_partial {
+                                        "Recover Partial Edits"
+                                    } else {
+                                        "Recover Unsaved Edits"
+                                    }),
                             )
                             .child(
                                 div()
@@ -4909,6 +5188,22 @@ impl DreamApp {
             ContextMenuTarget::Explorer { path, is_dir } => {
                 let p_open = path.clone();
                 let is_dir_val = *is_dir;
+                let parent_for_new = if is_dir_val {
+                    path.clone()
+                } else {
+                    path.parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.workbench.workspace_root.clone())
+                };
+                let p_new_file = parent_for_new.clone();
+                let p_new_dir = parent_for_new;
+                let p_rename = path.clone();
+                let cur_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let p_delete = path.clone();
                 let fp = path.display().to_string();
                 let rp = path
                     .strip_prefix(&self.workbench.workspace_root)
@@ -4959,6 +5254,55 @@ impl DreamApp {
                             cx.notify();
                         })),
                     )
+                    .child(sep())
+                    .child(row_style("ctx-exp-new-file", "New File...").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.explorer_prompt = Some(ExplorerPromptState {
+                                kind: ExplorerPromptKind::NewFile(p_new_file.clone()),
+                                input: String::new(),
+                            });
+                            this.workbench.layout.focus = FocusTarget::Sidebar;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(row_style("ctx-exp-new-folder", "New Folder...").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.explorer_prompt = Some(ExplorerPromptState {
+                                kind: ExplorerPromptKind::NewFolder(p_new_dir.clone()),
+                                input: String::new(),
+                            });
+                            this.workbench.layout.focus = FocusTarget::Sidebar;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(row_style("ctx-exp-rename", "Rename...").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.explorer_prompt = Some(ExplorerPromptState {
+                                kind: ExplorerPromptKind::Rename(p_rename.clone()),
+                                input: cur_name.clone(),
+                            });
+                            this.workbench.layout.focus = FocusTarget::Sidebar;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(row_style("ctx-exp-delete", "Delete...").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.explorer_prompt = Some(ExplorerPromptState {
+                                kind: ExplorerPromptKind::DeleteConfirm(p_delete.clone()),
+                                input: String::new(),
+                            });
+                            this.workbench.layout.focus = FocusTarget::Sidebar;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    )))
                     .child(sep())
                     .child(row_style("ctx-exp-copy-path", "Copy Path").on_click(cx.listener(
                         move |this, _, window, cx| {

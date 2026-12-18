@@ -727,3 +727,80 @@ fn test_v036_paged_20k_sequential_and_scattered_edits_undo_redo_and_save() {
         .unwrap();
     assert_eq!(&head, b"XSTART");
 }
+
+#[test]
+fn test_v053_p1_save_as_refuses_symlink_and_paged_workspace_rollback() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Save-As must refuse an existing symlink target so precious files are never overwritten
+    #[cfg(unix)]
+    {
+        let mut k = Kernel::new();
+        let src = dir.path().join("src.txt");
+        let precious = dir.path().join("precious.txt");
+        let link = dir.path().join("link_to_precious.txt");
+        std::fs::write(&src, "draft\n").unwrap();
+        std::fs::write(&precious, "DO_NOT_TOUCH\n").unwrap();
+        std::os::unix::fs::symlink(&precious, &link).unwrap();
+
+        let id = k.open_buffer(BufferSource::FilePath(src.clone())).unwrap();
+        let err = k.save_buffer_as(id, link).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink refusal, got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&precious).unwrap(), "DO_NOT_TOUCH\n");
+    }
+
+    // 2. Failed atomic apply_workspace_edit must roll back a >64 MiB paged buffer completely
+    let big = dir.path().join("big_rollback.log");
+    {
+        let mut f = std::fs::File::create(&big).unwrap();
+        let block = vec![b'a'; 1024 * 1024];
+        for _ in 0..65 {
+            f.write_all(&block).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+    let small = dir.path().join("small.txt");
+    std::fs::write(&small, "abc").unwrap();
+
+    let mut k = Kernel::new();
+    let big_id = k.open_buffer(BufferSource::FilePath(big.clone())).unwrap();
+    let small_id = k.open_buffer(BufferSource::FilePath(small.clone())).unwrap();
+    assert!(k.is_file_backed(big_id).unwrap());
+    k.allow_large_file_editing(big_id).unwrap();
+
+    // Edit 1 mutates the paged buffer; Edit 2 intentionally fails (OOB range on small_id)
+    let res = k.apply_workspace_edit(vec![
+        (
+            big_id,
+            EditOp::ReplaceBytes {
+                range: 0..4,
+                bytes: b"MUT!".to_vec(),
+            },
+        ),
+        (
+            small_id,
+            EditOp::ReplaceBytes {
+                range: 0..999,
+                bytes: b"boom".to_vec(),
+            },
+        ),
+    ]);
+    assert!(res.is_err(), "OOB second edit must fail the atomic batch");
+    assert_eq!(
+        k.read_bytes(big_id, None, 0..4).unwrap(),
+        b"aaaa",
+        "paged buffer must be rolled back verbatim on failed atomic workspace edit"
+    );
+    assert!(
+        !k.buffer_info(big_id).unwrap().is_dirty,
+        "rolled-back paged buffer must return to clean state"
+    );
+    assert!(
+        k.redo(big_id).is_err() || k.read_bytes(big_id, None, 0..4).unwrap() == b"aaaa",
+        "rollback must not arm redo stack"
+    );
+}

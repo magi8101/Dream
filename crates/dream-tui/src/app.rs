@@ -819,9 +819,15 @@ impl TuiApp {
                                 self.scroll_top = 0;
                                 let _ = self.kernel.clear_recovery_snapshot(&rec.snapshot_path);
                                 self.prompt = PromptState::None;
-                                self.status_message =
+                                self.status_message = if rec.partial_recovery {
+                                    format!(
+                                        "WARNING: Partial recovery — {} tail bytes discarded (journal truncated/corrupted); verify before Ctrl+S",
+                                        rec.discarded_tail_bytes
+                                    )
+                                } else {
                                     "Recovered unsaved edits from snapshot (Ctrl+S to save)"
-                                        .to_owned();
+                                        .to_owned()
+                                };
                             }
                             Err(e) => self.status_message = format!("Recovery failed: {e}"),
                         },
