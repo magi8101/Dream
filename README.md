@@ -8,7 +8,7 @@
 
 **Dream** is an embeddable, pure-Rust (`#![forbid(unsafe_code)]`) editor core and microkernel that reimagines QEmacs's raw-byte editing model for modern cross-platform applications.
 
-> **Stability:** `v0.5.2` — **One unified `dream` binary** shipping **both** the native GPUI Desktop IDE (GUI `DRMJRN03` crash recovery, real cross-OS PTY & split terminals via `Ctrl+\`` / `Ctrl+Shift+5`, side-by-side Split Editor via `Ctrl+\`, VS Code GPU vector SVG icons, pure-Rust Markdown/CSV/PDF/JSON/TOML/Hex/Image readers, live Find/bracket highlights, `Ctrl+Shift+F` Workspace Search, and right-click context menus) **and** the full embedded `dream-tui` terminal editor (`dream -nw` / `dream --tui`, with automatic headless/SSH TUI fallback on Linux/Unix).
+> **Stability:** `v0.5.3` *(recommended stability update over `v0.5.2` — Linux `glibc 2.35+`, macOS `11+`, and Windows ConPTY fixes)* — **One unified `dream` binary** shipping **both** the native GPUI Desktop IDE (GUI `DRMJRN03` crash recovery, real cross-OS PTY & split terminals via `Ctrl+\`` / `Ctrl+Shift+5`, side-by-side Split Editor via `Ctrl+\`, VS Code GPU vector SVG icons, pure-Rust Markdown/CSV/PDF/JSON/TOML/Hex/Image readers, live Find/bracket highlights, `Ctrl+Shift+F` Workspace Search, and right-click context menus) **and** the full embedded `dream-tui` terminal editor (`dream -nw` / `dream --tui`, with automatic headless/SSH TUI fallback on Linux/Unix).
 >
 > **Docs & Live WebAssembly Kernel Demo:** [magi8101.github.io/Dream](https://magi8101.github.io/Dream/) · **Prebuilt Binaries:** [GitHub Releases](https://github.com/magi8101/Dream/releases) · **Changes:** [CHANGELOG.md](CHANGELOG.md)
 

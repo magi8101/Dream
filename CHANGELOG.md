@@ -2,6 +2,13 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.3] - 2026-12-18
+
+### Fixed — Recommended Stability & Cross-OS Binary Compatibility Update
+- **Broad Linux `glibc <= 2.35` Compatibility (Recommended for all Linux users):** Linux release binaries are now built inside an Ubuntu 22.04 container (`glibc 2.35`) with an automated CI `objdump` symbol-version gate, resolving `GLIBC_2.43 not found` on Pop!_OS 22.04/24.04, Ubuntu 22.04/24.04, Debian 12+, Linux Mint, Fedora, and Arch.
+- **Broad macOS Compatibility (`macOS 11+`):** Release builds now target `MACOSX_DEPLOYMENT_TARGET=11.0` so Apple Silicon and Intel binaries run cleanly across macOS 11 through 15+.
+- **Windows ConPTY Terminal Reliability:** The integrated PTY reader thread now answers VT100 DSR/CPR (`\x1b[6n`, `\x1b[5n`) and DA1 (`\x1b[c`, `\x1b[0c`) queries immediately across chunk boundaries, preventing Windows ConPTY (`conhost.exe`) startup stalls.
+
 ## [0.5.2] - 2026-12-17
 
 ### Added — GUI Crash Recovery, Real PTY Split Terminal, Side-by-Side Split Editor, Vector Icons, Installers & Live WASM Docs Site

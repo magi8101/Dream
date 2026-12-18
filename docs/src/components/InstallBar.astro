@@ -7,11 +7,12 @@ const tag = `v${version}`;
   <div class="container">
     <div class="install-layout">
       <div class="changelog-col">
-        <h2>What shipped in {tag}</h2>
+        <h2>What shipped in v0.5.2 &rarr; {tag}</h2>
         <ul class="changelog-list">
-          <li><strong>Desktop crash recovery (<code>DRMJRN03</code>):</strong> every unsaved GUI edit flushes byte deltas off-thread on the reserved durable lane (survives <code>SIGKILL</code>) with an in-editor <strong>Recover / Discard</strong> banner shared with <code>dream -nw</code>.</li>
-          <li><strong>Real cross-OS PTY &amp; split terminals:</strong> persistent OS shell (<code>portable-pty</code> + <code>vt100</code>, GPU-painted canvas) supporting <code>vim</code>/<code>htop</code>/<code>python3</code>, up to 4 side-by-side split panes (<code>Ctrl+Shift+5</code>), right-side terminal sidebar, and a <code>Terminal</code> top menu.</li>
-          <li><strong>Side-by-side split editor &amp; VS Code vector icons:</strong> press <code>Ctrl+\</code> to edit two files side-by-side, plus crisp HiDPI SVG icons across the Activity Bar, Titlebar, Explorer, Terminal toolbar, and Status Bar.</li>
+          <li><strong>Important stability update ({tag} — recommended for all users):</strong> Linux binaries now target <code>glibc &le; 2.35</code> (fixing Pop!_OS / Ubuntu 22.04–24.04 / Debian 12+ launches), macOS targets <code>11.0+</code>, and Windows ConPTY DSR/CPR terminal handshakes are instant. Update via <code>dream --update</code> or the installer.</li>
+          <li><strong>Desktop crash recovery (<code>DRMJRN03</code>, v0.5.2):</strong> every unsaved GUI edit flushes byte deltas off-thread on the reserved durable lane (survives <code>SIGKILL</code>) with an in-editor <strong>Recover / Discard</strong> banner shared with <code>dream -nw</code>.</li>
+          <li><strong>Real cross-OS PTY &amp; split terminals (v0.5.2):</strong> persistent OS shell (<code>portable-pty</code> + <code>vt100</code>, GPU-painted canvas) supporting <code>vim</code>/<code>htop</code>/<code>python3</code>, up to 4 side-by-side split panes (<code>Ctrl+Shift+5</code>), right-side terminal sidebar, and a <code>Terminal</code> top menu.</li>
+          <li><strong>Side-by-side split editor &amp; VS Code vector icons (v0.5.2):</strong> press <code>Ctrl+\</code> to edit two files side-by-side, plus crisp HiDPI SVG icons across the Activity Bar, Titlebar, Explorer, Terminal toolbar, and Status Bar.</li>
           <li><strong>One-line cross-OS PATH installers &amp; single <code>VERSION</code>:</strong> SHA-256 verified <code>install.sh</code> (<code>bash</code>/<code>zsh</code>/<code>fish</code> + Linux desktop entry) and <code>install.ps1</code> (Windows User PATH), plus unified <code>dream --update</code>.</li>
         </ul>
       </div>
