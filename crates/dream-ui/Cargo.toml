@@ -31,7 +31,7 @@ comp-pdf = { path = "../comp-pdf" }
 dream-sdk = { path = "../dream-sdk", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp", "tui"] }
 dream-workbench = { path = "../dream-workbench" }
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 portable-pty = "0.9"
 vt100 = "0.18"
 

@@ -2,6 +2,12 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.4] - 2026-12-20
+
+### Fixed — macOS Text Rendering & Native Navigation Hotfix
+- **macOS Invisible Text / Missing Glyphs (`dream-ui`):** Enabled `gpui_platform`'s `font-kit` feature in `crates/dream-ui/Cargo.toml` so macOS (Apple Silicon & Intel) compiles GPUI's CoreText + `zed-font-kit` `AppleTextSystem` instead of falling back to `NoopTextSystem`. All macOS users should update immediately via `dream --update`.
+- **macOS Native Navigation Shortcuts (`dream-ui`):** Added `Option+Left`/`Right` (+`Shift`) word jump/select, `Cmd+Left`/`Right` (+`Shift`) line start/end, `Cmd+Up`/`Down` document start/end, `Cmd+Option+Left`/`Right` tab switching, and `Cmd+Option+T` theme toggle alongside all existing `Cmd+*` and `Ctrl+*` shortcuts.
+
 ## [0.5.3] - 2026-12-18
 
 ### Added — Explorer File Management, Session Restore, Monospace Typography & Reader Polish
