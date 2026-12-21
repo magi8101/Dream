@@ -7,13 +7,12 @@ const tag = `v${version}`;
   <div class="container">
     <div class="install-layout">
       <div class="changelog-col">
-        <h2>What shipped in v0.5.2 &rarr; {tag}</h2>
+        <h2>What shipped in {tag}</h2>
         <ul class="changelog-list">
-          <li><strong>Important stability, macOS glyph &amp; security update ({tag} — recommended for all users):</strong> Fixes invisible text on macOS (enables GPUI <code>font-kit</code> / CoreText glyphs), targets Linux <code>glibc &le; 2.35</code> (Pop!_OS / Ubuntu 22.04–24.04 / Debian 12+) &amp; macOS <code>11.0+</code>, hardens async-save/Save-As symlinks &amp; <code>&gt;64 MiB</code> rollback/journal recovery, and adds Explorer file ops, session restore, monospace fonts, Find <code>Ctrl+A</code>, and inline Markdown.</li>
-          <li><strong>Desktop crash recovery (<code>DRMJRN03</code>, v0.5.2):</strong> every unsaved GUI edit flushes byte deltas off-thread on the reserved durable lane (survives <code>SIGKILL</code>) with an in-editor <strong>Recover / Discard</strong> banner shared with <code>dream -nw</code>.</li>
-          <li><strong>Real cross-OS PTY &amp; split terminals (v0.5.2):</strong> persistent OS shell (<code>portable-pty</code> + <code>vt100</code>, GPU-painted canvas) supporting <code>vim</code>/<code>htop</code>/<code>python3</code>, up to 4 side-by-side split panes (<code>Ctrl+Shift+5</code>), right-side terminal sidebar, and a <code>Terminal</code> top menu.</li>
-          <li><strong>Side-by-side split editor &amp; VS Code vector icons (v0.5.2):</strong> press <code>Ctrl+\</code> to edit two files side-by-side, plus crisp HiDPI SVG icons across the Activity Bar, Titlebar, Explorer, Terminal toolbar, and Status Bar.</li>
-          <li><strong>One-line cross-OS PATH installers &amp; single <code>VERSION</code>:</strong> SHA-256 verified <code>install.sh</code> (<code>bash</code>/<code>zsh</code>/<code>fish</code> + Linux desktop entry) and <code>install.ps1</code> (Windows User PATH), plus unified <code>dream --update</code>.</li>
+          <li><strong><code>O(viewport)</code> syntax highlighting &amp; Welcome screen ({tag}):</strong> zero-dep pure-Rust highlighting for 13 languages (64-line checkpoints + <code>&gt;64 MiB</code> bounded lookback), two-column Welcome view with persisted Recent Files, clickable breadcrumbs, time-budgeted Find match counter + <code>Aa</code> toggle, and exact click-to-caret mapping.</li>
+          <li><strong>VS Code editing commands, Codicon SVGs &amp; Open Editors ({tag}):</strong> <code>Ctrl+/</code> comments, smart auto-closing pairs (suppressed in strings/comments), <code>Tab</code>/<code>Shift+Tab</code> indent, sort/case/trim/join commands, scrollable Open Editors popover with per-tab close + Close All, and live Explorer/editor hover highlights.</li>
+          <li><strong>Platform &amp; SDK hardening ({tag}):</strong> canonical-path scoped <code>TrustToken</code> (blocks <code>PATH</code>/<code>LD_PRELOAD</code> injection), socket-verified display probing for headless SSH fallback, Windows sharing-violation retries, explicit paged-buffer <code>try_*</code> APIs, and optional <code>dream-sdk</code> <code>readers</code> feature.</li>
+          <li><strong>Desktop crash recovery, real PTY split terminals &amp; Split Editor:</strong> <code>DRMJRN03</code> off-thread journal recovery shared with <code>dream -nw</code>, GPU-painted <code>portable-pty</code> + <code>vt100</code> split terminals (<code>Ctrl+Shift+5</code>), side-by-side Split Editor (<code>Ctrl+\</code>), and broad Linux <code>glibc &le; 2.35</code> / macOS <code>11+</code> / Windows compatibility.</li>
         </ul>
       </div>
 
@@ -57,7 +56,7 @@ const tag = `v${version}`;
 
 <script>
   const section = document.getElementById('install')!;
-  const tag = section.getAttribute('data-dream-tag') || 'v0.5.1';
+  const tag = section.getAttribute('data-dream-tag') || 'v0.5.5';
   const baseUrl = `https://github.com/magi8101/Dream/releases/download/${tag}`;
   const siteUrl = 'https://magi8101.github.io/Dream';
   const osConfigs: Record<string, { cmd: string; note: string; href: string; scriptHref: string }> = {

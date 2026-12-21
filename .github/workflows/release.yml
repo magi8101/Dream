@@ -230,7 +230,7 @@ jobs:
             rm -f "${log}"
             return 1
           }
-          for crate in dream-platform dream-buffer dream-kernel comp-lsp dream-tui dream-sdk; do
+          for crate in dream-platform dream-buffer dream-kernel comp-lsp dream-tui comp-markdown comp-csv comp-pdf comp-data dream-sdk; do
             publish_one "${crate}"
             if [ "${crate}" != "dream-sdk" ]; then
               sleep 15

@@ -13,6 +13,9 @@ use crate::app::DreamApp;
 use crate::theme_bridge::{c, hsla_color};
 use dream_sdk::kernel::{BufferId, LineText, PositionEncoding, TextPosition};
 use dream_workbench::editor_state::{FrameSample, ShapeCacheKey, cap_line_for_shaping};
+use dream_workbench::syntax::{
+    HighlightSpan, LanguageId, LineState, hash_highlight_spans, tokenize_line,
+};
 use dream_workbench::theme::metrics;
 use gpui::{
     App, Bounds, Element, ElementId, ElementInputHandler, Entity, Font, FontWeight,
@@ -239,13 +242,21 @@ impl Element for EditorCanvasElement {
         let find_query: String;
         let find_active_offset: Option<usize>;
         let bracket_pair: Option<(usize, usize)>;
+        let target_buffer_id: Option<BufferId>;
+        let hovered_line_idx: Option<usize>;
 
         {
             let app = self.app.read(cx);
             theme = app.workbench.theme;
             font_size_f32 = app.workbench.layout.editor_font_size;
             line_height_f32 = app.workbench.layout.line_height_px();
+            hovered_line_idx = if self.secondary.is_none() {
+                app.hovered_editor_line
+            } else {
+                None
+            };
             if let Some((sec_buf, sec_scroll)) = self.secondary {
+                target_buffer_id = Some(sec_buf);
                 is_focused = false;
                 is_dragging_scrollbar = false;
                 is_hovering_scrollbar = false;
@@ -309,6 +320,7 @@ impl Element for EditorCanvasElement {
                 }
 
                 if let Some(tab) = app.workbench.active_tab() {
+                    target_buffer_id = Some(tab.buffer_id);
                     scroll_x_px = tab.view.scroll_x_px;
                     selections = tab.view.selections.clone();
                     preedit = tab.view.preedit.clone();
@@ -370,6 +382,7 @@ impl Element for EditorCanvasElement {
                         None
                     };
                 } else {
+                    target_buffer_id = None;
                     scroll_line = 0;
                     scroll_x_px = 0.0;
                     selections = Vec::new();
@@ -410,7 +423,6 @@ impl Element for EditorCanvasElement {
         let fg_hsla = hsla_color(theme.editor_foreground);
         let gutter_fg = hsla_color(theme.editor_line_number_foreground);
         let gutter_active_fg = hsla_color(theme.editor_line_number_active_foreground);
-        let style_hash = u64::from(theme.editor_foreground.0);
 
         let mut bg_quads = Vec::with_capacity(visible_lines.len() + 8);
         let mut gutter_lines = Vec::with_capacity(visible_lines.len());
@@ -429,6 +441,9 @@ impl Element for EditorCanvasElement {
 
         // Update shape cache in one mutable borrow of DreamApp
         self.app.update(cx, |app, _cx| {
+            let (syntax_lang, mut syntax_state) = target_buffer_id
+                .map(|bid| app.workbench.syntax_entry_state_for_viewport(bid, scroll_line))
+                .unwrap_or((LanguageId::Plain, LineState::Normal));
             let approx_char_px = (font_size_f32 * 0.6).max(4.0);
             let approx_start_byte = (scroll_x_px / approx_char_px).max(0.0) as usize;
             let mut running_byte = first_visible_byte_start;
@@ -466,30 +481,52 @@ impl Element for EditorCanvasElement {
                 }
 
                 let doc_line_idx = scroll_line + row_idx;
-                let (raw_len, owned_lossy);
+                let owned_lossy;
                 let line_str: &str = match line {
-                    LineText::Utf8(s) => {
-                        raw_len = s.len();
-                        s.as_str()
-                    }
+                    LineText::Utf8(s) => s.as_str(),
                     LineText::Raw(b) => {
-                        raw_len = b.len();
                         owned_lossy = String::from_utf8_lossy(b).into_owned();
                         owned_lossy.as_str()
                     }
-                    _ => {
-                        raw_len = 0;
-                        ""
-                    }
+                    _ => "",
                 };
-                let line_start = running_byte;
-                let line_end_raw = running_byte.saturating_add(raw_len);
-                running_byte = line_end_raw;
+                let line_start = target_buffer_id
+                    .and_then(|bid| {
+                        app.workbench
+                            .kernel
+                            .pos_to_byte(
+                                bid,
+                                TextPosition {
+                                    line: doc_line_idx as u32,
+                                    col: 0,
+                                },
+                                PositionEncoding::Utf8Bytes,
+                            )
+                            .ok()
+                    })
+                    .unwrap_or(running_byte);
                 let clean_text = line_str.trim_end_matches(['\r', '\n']);
-                let content_end = line_start + clean_text.len();
+                let content_end = line_start.saturating_add(clean_text.len());
+                let line_end_raw = target_buffer_id
+                    .and_then(|bid| {
+                        app.workbench
+                            .kernel
+                            .pos_to_byte(
+                                bid,
+                                TextPosition {
+                                    line: (doc_line_idx + 1) as u32,
+                                    col: 0,
+                                },
+                                PositionEncoding::Utf8Bytes,
+                            )
+                            .ok()
+                    })
+                    .unwrap_or(content_end)
+                    .max(content_end);
+                running_byte = line_end_raw;
 
                 // Active line highlight (clipped before the 14 px right-edge scrollbar track)
-                // plus subtle 2 px VS Code left-gutter focus accent bar.
+                // with VS Code's crisp top/bottom hairline borders + 2 px left-gutter focus bar.
                 if doc_line_idx == active_line_idx {
                     bg_quads.push(fill(
                         Bounds::new(
@@ -502,19 +539,50 @@ impl Element for EditorCanvasElement {
                         - gutter_width
                         - px(SCROLLBAR_WIDTH_PX + 1.0))
                     .max(px(0.0));
+                    let hl_left = bounds.left() + gutter_width + px(1.0);
+                    bg_quads.push(fill(
+                        Bounds::new(point(hl_left, row_y), size(highlight_w, line_height)),
+                        c(theme.editor_line_highlight),
+                    ));
+                    bg_quads.push(fill(
+                        Bounds::new(point(hl_left, row_y), size(highlight_w, px(1.0))),
+                        c(theme.border),
+                    ));
+                    bg_quads.push(fill(
+                        Bounds::new(
+                            point(hl_left, row_y + line_height - px(1.0)),
+                            size(highlight_w, px(1.0)),
+                        ),
+                        c(theme.border),
+                    ));
+                } else if hovered_line_idx == Some(doc_line_idx) {
+                    let highlight_w = (bounds.size.width
+                        - gutter_width
+                        - px(SCROLLBAR_WIDTH_PX + 1.0))
+                    .max(px(0.0));
+                    let hover_bg = match theme.kind {
+                        dream_workbench::theme::ThemeKind::DarkModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0xFFFFFF09)
+                        }
+                        dream_workbench::theme::ThemeKind::LightModern => {
+                            dream_workbench::theme::RgbaColor::rgba(0x00000006)
+                        }
+                    };
                     bg_quads.push(fill(
                         Bounds::new(
                             point(bounds.left() + gutter_width + px(1.0), row_y),
                             size(highlight_w, line_height),
                         ),
-                        c(theme.editor_line_highlight),
+                        c(hover_bg),
                     ));
                 }
 
                 // Line number in gutter (right-aligned)
                 let num_str =
                     SharedString::from(format!("{:>width$}", doc_line_idx + 1, width = digits));
-                let num_color = if doc_line_idx == active_line_idx {
+                let num_color = if doc_line_idx == active_line_idx
+                    || hovered_line_idx == Some(doc_line_idx)
+                {
                     gutter_active_fg
                 } else {
                     gutter_fg
@@ -537,6 +605,23 @@ impl Element for EditorCanvasElement {
 
                 // Horizontal 8 KiB slice cap for giant minified lines
                 let (sliced, slice_offset) = cap_line_for_shaping(clean_text, approx_start_byte);
+
+                // O(viewport) pure-Rust syntax tokenization with multi-line state carry-over.
+                // Tokenize the capped slice (or full clean_text when <= 8 KiB) so minified
+                // 50 MB single-line files never stall the 120 Hz frame budget.
+                let sliced_spans: Vec<HighlightSpan> = if syntax_lang == LanguageId::Plain {
+                    Vec::new()
+                } else if slice_offset == 0 && sliced.len() == clean_text.len() {
+                    let (spans, next_st) = tokenize_line(syntax_lang, clean_text, syntax_state);
+                    syntax_state = next_st;
+                    spans
+                } else {
+                    let (spans, next_st) = tokenize_line(syntax_lang, sliced, syntax_state);
+                    syntax_state = next_st;
+                    spans
+                };
+                let line_style_hash =
+                    hash_highlight_spans(theme.kind, syntax_lang, &sliced_spans);
 
                 // Check if active IME preedit lands on this line (non-mutating visual splice)
                 let preedit_on_line = preedit.as_ref().and_then(|pre| {
@@ -601,9 +686,11 @@ impl Element for EditorCanvasElement {
                     (shaped, Some(pre_range))
                 } else {
                     // Content-hashed byte-bounded LRU cache lookup (NEVER keyed by BufferRev!)
+                    // `line_style_hash` incorporates theme, language, and multi-line-derived spans
+                    // so editing a block comment/raw string above automatically misses the cache.
                     let key = ShapeCacheKey::for_line(
                         sliced.as_bytes(),
-                        style_hash,
+                        line_style_hash,
                         font_family_str,
                         font_size_f32,
                         "",
@@ -614,21 +701,63 @@ impl Element for EditorCanvasElement {
                         Arc::clone(cached)
                     } else {
                         let shared = SharedString::from(sliced.to_owned());
-                        let run = TextRun {
-                            len: shared.len(),
-                            font: editor_font.clone(),
-                            color: fg_hsla,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
+                        let runs: Vec<TextRun> = if shared.is_empty() {
+                            Vec::new()
+                        } else if sliced_spans.is_empty() {
+                            vec![TextRun {
+                                len: shared.len(),
+                                font: editor_font.clone(),
+                                color: fg_hsla,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }]
+                        } else {
+                            let mut out = Vec::with_capacity(sliced_spans.len());
+                            let mut cursor = 0usize;
+                            for sp in &sliced_spans {
+                                if sp.start > cursor {
+                                    out.push(TextRun {
+                                        len: sp.start - cursor,
+                                        font: editor_font.clone(),
+                                        color: fg_hsla,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    });
+                                }
+                                let seg_len = sp.end.saturating_sub(sp.start);
+                                if seg_len > 0 {
+                                    out.push(TextRun {
+                                        len: seg_len,
+                                        font: editor_font.clone(),
+                                        color: hsla_color(sp.kind.color(&theme)),
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    });
+                                }
+                                cursor = sp.end;
+                            }
+                            if cursor < shared.len() {
+                                out.push(TextRun {
+                                    len: shared.len() - cursor,
+                                    font: editor_font.clone(),
+                                    color: fg_hsla,
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                });
+                            }
+                            out
                         };
                         let t0 = Instant::now();
-                        let new_shaped = Arc::new(if shared.is_empty() {
+                        let new_shaped = Arc::new(if runs.is_empty() {
                             window.text_system().shape_line(shared, font_size, &[], None)
                         } else {
                             window
                                 .text_system()
-                                .shape_line(shared, font_size, &[run], None)
+                                .shape_line(shared, font_size, &runs, None)
                         });
                         shape_ns += t0.elapsed().as_nanos();
                         // Estimate heap bytes: string + ~24 bytes per glyph + layout struct

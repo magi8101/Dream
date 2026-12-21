@@ -151,6 +151,8 @@ pub enum BufferError {
     },
     /// Disk-paged buffer dirty memory ceiling would be exceeded by this edit (atomically refused).
     DirtyMemoryLimitExceeded { limit_bytes: usize },
+    /// Operation requires an in-memory buffer and is unsupported on disk-paged (`>64 MiB`) buffers.
+    PagedBufferUnsupported,
 }
 
 impl fmt::Display for BufferError {
@@ -171,6 +173,12 @@ impl fmt::Display for BufferError {
                     f,
                     "dirty memory limit exceeded ({} MiB); save (Ctrl+S) before more edits",
                     limit_bytes / (1024 * 1024)
+                )
+            }
+            Self::PagedBufferUnsupported => {
+                write!(
+                    f,
+                    "operation requires an in-memory buffer and is unsupported on disk-paged (>64 MiB) buffers; use slice_bytes() or streaming paged APIs"
                 )
             }
         }

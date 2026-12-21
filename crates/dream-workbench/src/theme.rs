@@ -145,6 +145,17 @@ pub struct DreamTheme {
     pub added_foreground: RgbaColor,
     pub description_foreground: RgbaColor,
     pub overlay_scrim: RgbaColor,
+
+    // Syntax highlighting token colors (VS Code Dark+ / Light+ semantic palette)
+    pub syntax_keyword: RgbaColor,
+    pub syntax_control: RgbaColor,
+    pub syntax_type: RgbaColor,
+    pub syntax_string: RgbaColor,
+    pub syntax_comment: RgbaColor,
+    pub syntax_number: RgbaColor,
+    pub syntax_function: RgbaColor,
+    pub syntax_macro: RgbaColor,
+    pub syntax_attribute: RgbaColor,
 }
 
 impl DreamTheme {
@@ -155,7 +166,7 @@ impl DreamTheme {
             kind: ThemeKind::DarkModern,
             editor_background: RgbaColor::rgb(0x1F1F1F),
             editor_foreground: RgbaColor::rgb(0xCCCCCC),
-            editor_line_highlight: RgbaColor::rgba(0xFFFFFF0A),
+            editor_line_highlight: RgbaColor::rgba(0xFFFFFF14),
             editor_selection_background: RgbaColor::rgba(0x264F78AA),
             editor_find_match_background: RgbaColor::rgba(0x9E6A03AA),
             editor_line_number_foreground: RgbaColor::rgb(0x6E7681),
@@ -191,7 +202,7 @@ impl DreamTheme {
             input_background: RgbaColor::rgb(0x313131),
             input_border: RgbaColor::rgb(0x3C3C3C),
             input_placeholder_foreground: RgbaColor::rgb(0x989898),
-            list_hover_background: RgbaColor::rgba(0xFFFFFF10),
+            list_hover_background: RgbaColor::rgb(0x2A2D2E),
             list_active_selection_background: RgbaColor::rgb(0x04395E),
             list_active_selection_foreground: RgbaColor::rgb(0xFFFFFF),
 
@@ -205,6 +216,16 @@ impl DreamTheme {
             added_foreground: RgbaColor::rgb(0x2EA043),
             description_foreground: RgbaColor::rgb(0x9D9D9D),
             overlay_scrim: RgbaColor::rgba(0x00000066),
+
+            syntax_keyword: RgbaColor::rgb(0x569CD6),
+            syntax_control: RgbaColor::rgb(0xC586C0),
+            syntax_type: RgbaColor::rgb(0x4EC9B0),
+            syntax_string: RgbaColor::rgb(0xCE9178),
+            syntax_comment: RgbaColor::rgb(0x6A9955),
+            syntax_number: RgbaColor::rgb(0xB5CEA8),
+            syntax_function: RgbaColor::rgb(0xDCDCAA),
+            syntax_macro: RgbaColor::rgb(0xC586C0),
+            syntax_attribute: RgbaColor::rgb(0x9CDCFE),
         }
     }
 
@@ -215,7 +236,7 @@ impl DreamTheme {
             kind: ThemeKind::LightModern,
             editor_background: RgbaColor::rgb(0xFFFFFF),
             editor_foreground: RgbaColor::rgb(0x3B3B3B),
-            editor_line_highlight: RgbaColor::rgba(0x00000008),
+            editor_line_highlight: RgbaColor::rgba(0x0000000C),
             editor_selection_background: RgbaColor::rgba(0xADD6FF99),
             editor_find_match_background: RgbaColor::rgba(0xBB800966),
             editor_line_number_foreground: RgbaColor::rgb(0x6E7681),
@@ -265,6 +286,16 @@ impl DreamTheme {
             added_foreground: RgbaColor::rgb(0x2EA043),
             description_foreground: RgbaColor::rgb(0x616161),
             overlay_scrim: RgbaColor::rgba(0x00000033),
+
+            syntax_keyword: RgbaColor::rgb(0x0000FF),
+            syntax_control: RgbaColor::rgb(0xAF00DB),
+            syntax_type: RgbaColor::rgb(0x267F99),
+            syntax_string: RgbaColor::rgb(0xA31515),
+            syntax_comment: RgbaColor::rgb(0x008000),
+            syntax_number: RgbaColor::rgb(0x098658),
+            syntax_function: RgbaColor::rgb(0x795E26),
+            syntax_macro: RgbaColor::rgb(0xAF00DB),
+            syntax_attribute: RgbaColor::rgb(0x001080),
         }
     }
 

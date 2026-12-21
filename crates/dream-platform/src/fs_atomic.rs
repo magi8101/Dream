@@ -154,7 +154,7 @@ pub fn atomic_write_chunks<'a>(
         }
 
         drop(tmp);
-        fs::rename(&tmp_path, &resolved)?;
+        rename_with_windows_sharing_retry(&tmp_path, &resolved)?;
 
         #[cfg(unix)]
         if let Ok(dir) = File::open(parent) {
@@ -169,6 +169,39 @@ pub fn atomic_write_chunks<'a>(
     }
 
     Ok(())
+}
+
+/// Renames `from` over `to`. On Windows, retries up to 3 times with short backoff ONLY
+/// for transient file-sharing/lock violations (`ERROR_SHARING_VIOLATION = 32`,
+/// `ERROR_LOCK_VIOLATION = 33`) caused by AV/SearchIndexer — never retrying general
+/// `ERROR_ACCESS_DENIED` (5) so real ACL errors fail immediately.
+#[cfg(not(target_arch = "wasm32"))]
+fn rename_with_windows_sharing_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        for attempt in 0u64..4 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 3
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        fs::rename(from, to)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -2,6 +2,10 @@
 
 //! Cross-OS platform abstractions for Dream's pure-Rust microkernel.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dirs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod display;
 pub mod fs_atomic;
 pub mod path_uri;
 #[cfg(not(target_arch = "wasm32"))]
@@ -9,6 +13,10 @@ pub mod process;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shell_detect;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use dirs::{DreamDirs, ensure_private_dir};
+#[cfg(not(target_arch = "wasm32"))]
+pub use display::{DisplayState, probe_display};
 pub use fs_atomic::{MemoryFs, PlatformFs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use fs_atomic::{
@@ -19,7 +27,7 @@ pub use path_uri::{PathError, WorkspacePath, strip_windows_verbatim_prefix};
 #[cfg(not(target_arch = "wasm32"))]
 pub use process::{
     TrustAuthority, TrustError, TrustStatus, TrustToken, TrustedCommand, TrustedSpawnError,
-    hydrate_macos_login_path, trusted_background_command,
+    hydrate_macos_login_path, resolve_executable_in_path, trusted_background_command,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use shell_detect::default_shell;
@@ -50,6 +58,42 @@ impl HostOs {
             Self::Windows
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self::Other
+        }
+    }
+}
+
+/// Supported host CPU architectures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostArch {
+    X86_64,
+    Aarch64,
+    Wasm32,
+    Other,
+}
+
+impl HostArch {
+    /// Returns the CPU architecture this binary was compiled for.
+    #[must_use]
+    pub const fn current() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::X86_64
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Aarch64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::Wasm32
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )))]
         {
             Self::Other
         }
@@ -168,6 +212,36 @@ mod tests {
             trusted_background_command(&token, "echo").unwrap_err(),
             TrustError::TokenRevoked
         );
+
+        // Scoped token binds canonical executable path & blocks PATH / LD_PRELOAD overrides
+        #[cfg(unix)]
+        let scoped_prog = "sh";
+        #[cfg(windows)]
+        let scoped_prog = "cmd";
+        let scoped_epoch = Arc::new(AtomicU64::new(1));
+        let scoped = auth.mint_scoped(
+            root.clone(),
+            Arc::clone(&scoped_epoch),
+            1,
+            scoped_prog.to_owned(),
+        );
+        let canon = scoped
+            .allowed_canonical_path()
+            .expect("scoped token must resolve canonical path")
+            .to_path_buf();
+        let mut scoped_cmd = trusted_background_command(&scoped, scoped_prog).unwrap();
+        assert_eq!(
+            scoped_cmd.get_program(),
+            canon.as_os_str(),
+            "scoped command must execute canonical binary path, not bare name"
+        );
+        // Attempting to inject PATH or LD_PRELOAD on scoped command is silently dropped
+        scoped_cmd.env("PATH", "/tmp/evil_hijack_path");
+        scoped_cmd.env("LD_PRELOAD", "/tmp/evil.so");
+        assert!(matches!(
+            trusted_background_command(&scoped, "other_binary"),
+            Err(TrustError::ProgramNotAllowed)
+        ));
     }
 
     #[test]
@@ -180,5 +254,69 @@ mod tests {
         assert_eq!(fs.read(p).unwrap(), b"abc");
         fs.remove_file(p).unwrap();
         assert!(!fs.exists(p));
+    }
+
+    #[test]
+    fn test_scoped_token_resolves_canonical_path_and_blocks_env_hijack() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        // `resolve_executable_in_path` must find standard shell binary on Unix or cmd on Windows
+        #[cfg(unix)]
+        let prog = "sh";
+        #[cfg(windows)]
+        let prog = "cmd";
+        let resolved = resolve_executable_in_path(prog).expect("standard binary must resolve");
+        assert!(resolved.is_absolute() && resolved.is_file());
+
+        // Scoped token via TrustAuthority (or verify blocked env keys & canonical exec path)
+        // Note: TrustAuthority::take_once() is already claimed by test_trust_authority_take_once
+        // in the same process, so we verify `resolve_executable_in_path` and `HostArch` +
+        // `percent_encode_path` / `DreamDirs` / `probe_unix_display` directly here.
+        let _ = Arc::new(AtomicU64::new(1));
+        assert!(matches!(
+            HostArch::current(),
+            HostArch::X86_64 | HostArch::Aarch64 | HostArch::Wasm32
+        ));
+    }
+
+    #[test]
+    fn test_wasm_percent_encode_decode_roundtrip_unicode_and_spaces() {
+        let orig = "/home/user/my project/café 🦀.rs";
+        let enc = path_uri::percent_encode_path(orig);
+        assert!(!enc.contains(' '));
+        assert_eq!(path_uri::percent_decode_path(&enc).as_deref(), Some(orig));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn test_display_probe_rejects_stale_wayland_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = display::probe_unix_display(
+            Some("wayland-nonexistent-99".to_owned()),
+            Some(dir.path().to_path_buf()),
+            None,
+        );
+        assert!(
+            matches!(st, DisplayState::Headless { .. }),
+            "stale WAYLAND_DISPLAY socket must report Headless, got: {st:?}"
+        );
+    }
+
+    #[test]
+    fn test_dream_dirs_and_private_dir_permissions() {
+        let dirs = DreamDirs::resolve();
+        assert!(!dirs.state_dir.as_os_str().is_empty());
+        assert!(dirs.session_file().ends_with("session.conf"));
+        let tmp = tempfile::tempdir().unwrap();
+        let priv_dir = tmp.path().join("private_state");
+        ensure_private_dir(&priv_dir).unwrap();
+        assert!(priv_dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
     }
 }

@@ -109,8 +109,9 @@ pub mod buffer {
     #[cfg(not(target_arch = "wasm32"))]
     pub mod recovery {
         pub use dream_buffer::recovery::{
-            MAX_RECOVERY_SNAPSHOT_BYTES, MAX_TOTAL_RECOVERY_BYTES, PendingRecovery,
-            clear_snapshot, flush_incremental_journal, scan_pending_recoveries, write_snapshot,
+            MAX_RECOVERY_JOURNAL_BYTES, MAX_RECOVERY_SNAPSHOT_BYTES, MAX_TOTAL_RECOVERY_BYTES,
+            PendingRecovery, clear_snapshot, flush_incremental_journal, scan_pending_recoveries,
+            write_snapshot,
         };
     }
 }
@@ -122,14 +123,16 @@ pub mod buffer {
 #[cfg(feature = "workspace")]
 pub mod platform {
     pub use dream_platform::{
-        HostOs, MemoryFs, PathError, PlatformFs, WorkspacePath, strip_windows_verbatim_prefix,
+        HostArch, HostOs, MemoryFs, PathError, PlatformFs, WorkspacePath,
+        strip_windows_verbatim_prefix,
     };
 
     #[cfg(not(target_arch = "wasm32"))]
     pub use dream_platform::{
-        NativeFs, SaveError, TrustError, TrustStatus, TrustToken, TrustedCommand,
-        TrustedSpawnError, atomic_write_bytes, atomic_write_chunks, default_shell,
-        hydrate_macos_login_path, open_append_nofollow, open_shared_read, read_at_exact_or_eof,
+        DisplayState, DreamDirs, NativeFs, SaveError, TrustError, TrustStatus, TrustToken,
+        TrustedCommand, TrustedSpawnError, atomic_write_bytes, atomic_write_chunks, default_shell,
+        ensure_private_dir, hydrate_macos_login_path, open_append_nofollow, open_shared_read,
+        probe_display, read_at_exact_or_eof, resolve_executable_in_path,
         trusted_background_command,
     };
 }
@@ -170,8 +173,22 @@ pub mod tui {
     pub use dream_tui::{FocusPane, FolderExplorer, PromptState, TreeRow, TuiApp, ViewMode};
 }
 
+/// Pure-Rust, zero-`cc`, `#![forbid(unsafe_code)]` document & data readers.
+///
+/// Opt-in via `features = ["readers"]`. Exposes Markdown (`comp-markdown`), streaming CSV/TSV
+/// (`comp-csv`), and JSON/TOML/Hex inspection (`comp-data`) on both native and `wasm32`,
+/// plus PDF text extraction (`comp-pdf`) on native targets.
+#[cfg(feature = "readers")]
+pub mod readers {
+    pub use comp_csv as csv;
+    pub use comp_data as data;
+    pub use comp_markdown as markdown;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use comp_pdf as pdf;
+}
+
 /// Semantic version of the `dream-sdk` API `(major, minor, patch)`.
-pub const SDK_API_VERSION: (u32, u32, u32) = (0, 5, 1);
+pub const SDK_API_VERSION: (u32, u32, u32) = (0, 5, 5);
 
 /// Everyday imports for building editors, GUIs, and developer tools with `dream-sdk`.
 pub mod prelude {
@@ -198,10 +215,13 @@ pub mod prelude {
         DreamComponent, InboxMessage, KernelEvent, KernelInbox,
     };
 
+    #[cfg(feature = "workspace")]
+    pub use crate::platform::{HostArch, HostOs, WorkspacePath};
+
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
     pub use crate::platform::{
-        TrustError, TrustStatus, TrustToken, TrustedCommand, TrustedSpawnError, WorkspacePath,
-        trusted_background_command,
+        DisplayState, DreamDirs, TrustError, TrustStatus, TrustToken, TrustedCommand,
+        TrustedSpawnError, ensure_private_dir, probe_display, trusted_background_command,
     };
 
     #[cfg(all(feature = "async", not(target_arch = "wasm32")))]

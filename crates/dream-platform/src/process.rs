@@ -48,6 +48,10 @@ pub struct TrustToken {
     /// When `Some(prog)`, this token only authorizes spawning `prog` (scoped CLI/LSP consent)
     /// without granting blanket workspace trust.
     allowed_program: Option<String>,
+    /// Canonical executable path resolved at `mint_scoped` time (re-resolved per mint so
+    /// toolchain shim updates like `rustup` are picked up, while blocking PATH hijacks
+    /// between mint and spawn).
+    allowed_canonical_path: Option<PathBuf>,
 }
 
 /// Read-only liveness handle for checking whether a [`TrustToken`]'s trust epoch
@@ -96,6 +100,49 @@ impl TrustToken {
     pub fn allowed_program(&self) -> Option<&str> {
         self.allowed_program.as_deref()
     }
+
+    /// Returns the canonical executable path bound to a scoped token at mint time, if resolved.
+    #[must_use]
+    pub fn allowed_canonical_path(&self) -> Option<&Path> {
+        self.allowed_canonical_path.as_deref()
+    }
+}
+
+/// Resolves `program` against the current process `PATH` (or validates an explicit path)
+/// to a canonical executable `PathBuf`. Called fresh per `mint_scoped` — never cached
+/// globally so toolchain updates (e.g. `rustup` shims) stay current.
+#[must_use]
+pub fn resolve_executable_in_path(program: &str) -> Option<PathBuf> {
+    let p = Path::new(program);
+    if p.components().count() > 1 || p.is_absolute() {
+        return std::fs::canonicalize(p).ok().filter(|c| c.is_file());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if candidate.is_file()
+            && let Ok(canon) = std::fs::canonicalize(&candidate)
+            && canon.is_file()
+        {
+            return Some(canon);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{program}.{ext}"));
+                if with_ext.is_file()
+                    && let Ok(canon) = std::fs::canonicalize(&with_ext)
+                    && canon.is_file()
+                {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+    None
 }
 
 impl TrustAuthority {
@@ -128,12 +175,17 @@ impl TrustAuthority {
             current_epoch,
             token_epoch,
             allowed_program: None,
+            allowed_canonical_path: None,
         }
     }
 
     /// Mints a revocable [`TrustToken`] scoped to a single explicitly-authorized
     /// `allowed_program` (e.g. an LSP server passed via `--lsp`), without granting
     /// blanket workspace trust.
+    ///
+    /// Resolves `allowed_program` to its canonical executable path fresh at mint time so
+    /// subsequent `PATH` rewrites cannot hijack the binary, while toolchain updates on
+    /// future mints are picked up cleanly.
     #[must_use]
     pub fn mint_scoped(
         &self,
@@ -142,11 +194,13 @@ impl TrustAuthority {
         token_epoch: u64,
         allowed_program: String,
     ) -> TrustToken {
+        let allowed_canonical_path = resolve_executable_in_path(&allowed_program);
         TrustToken {
             workspace_root,
             current_epoch,
             token_epoch,
             allowed_program: Some(allowed_program),
+            allowed_canonical_path,
         }
     }
 }
@@ -155,22 +209,51 @@ impl TrustAuthority {
 static HYDRATED_MACOS_PATH: OnceLock<String> = OnceLock::new();
 
 /// On macOS GUI `.app` launches where `PATH` is minimal, queries the user's
-/// login shell once off-thread and caches the resulting `PATH`.
+/// login shell once with a strict 500 ms timeout cap (preventing slow `.zshrc`
+/// scripts from hanging startup) and caches the resulting `PATH`.
 ///
 /// No-op on Linux and Windows.
 pub fn hydrate_macos_login_path() {
     #[cfg(target_os = "macos")]
     {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
         let _ = HYDRATED_MACOS_PATH.get_or_init(|| {
             let shell = crate::default_shell();
-            Command::new(shell)
+            let Ok(mut child) = Command::new(shell)
                 .args(["-l", "-c", r#"printf %s "$PATH""#])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return std::env::var("PATH").unwrap_or_default();
+            };
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if status.success()
+                            && let Some(mut out) = child.stdout.take()
+                        {
+                            let mut buf = String::new();
+                            if out.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+                                return buf;
+                            }
+                        }
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+            std::env::var("PATH").unwrap_or_default()
         });
     }
 }
@@ -222,6 +305,26 @@ impl From<io::Error> for TrustedSpawnError {
 pub struct TrustedCommand {
     inner: Command,
     status: TrustStatus,
+    /// `true` when constructed from a scoped `TrustToken` (blocks `PATH`/`LD_PRELOAD`/`DYLD_*`
+    /// env overrides while leaving unscoped workspace/terminal tokens full env freedom).
+    is_scoped: bool,
+}
+
+fn is_blocked_scoped_env_key(key: &OsStr) -> bool {
+    let Some(s) = key.to_str() else {
+        return false;
+    };
+    let upper = s.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "DYLD_FRAMEWORK_PATH"
+    )
 }
 
 impl TrustedCommand {
@@ -262,6 +365,9 @@ impl TrustedCommand {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
+        if self.is_scoped && is_blocked_scoped_env_key(key.as_ref()) {
+            return self;
+        }
         self.inner.env(key, val);
         self
     }
@@ -272,7 +378,12 @@ impl TrustedCommand {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        self.inner.envs(vars);
+        for (k, v) in vars {
+            if self.is_scoped && is_blocked_scoped_env_key(k.as_ref()) {
+                continue;
+            }
+            self.inner.env(k, v);
+        }
         self
     }
 
@@ -341,13 +452,25 @@ pub fn trusted_background_command(
         return Err(TrustError::TokenRevoked);
     }
     let program = program.as_ref();
-    if let Some(allowed) = token.allowed_program()
-        && program != OsStr::new(allowed)
-    {
-        return Err(TrustError::ProgramNotAllowed);
+    let is_scoped = token.allowed_program().is_some();
+    if let Some(allowed) = token.allowed_program() {
+        let name_matches = program == OsStr::new(allowed);
+        let canon_matches = token
+            .allowed_canonical_path()
+            .is_some_and(|c| program == c.as_os_str());
+        if !name_matches && !canon_matches {
+            return Err(TrustError::ProgramNotAllowed);
+        }
     }
 
-    let mut cmd = Command::new(program);
+    // For scoped tokens, execute the canonical executable path resolved at mint time
+    // so subsequent PATH rewrites cannot redirect execution to a spoofed binary.
+    let exec_program: &OsStr = if let Some(canon) = token.allowed_canonical_path() {
+        canon.as_os_str()
+    } else {
+        program
+    };
+    let mut cmd = Command::new(exec_program);
     cmd.current_dir(token.workspace_root());
 
     #[cfg(windows)]
@@ -366,5 +489,6 @@ pub fn trusted_background_command(
     Ok(TrustedCommand {
         inner: cmd,
         status: token.status_handle(),
+        is_scoped,
     })
 }

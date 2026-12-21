@@ -804,4 +804,90 @@ fn test_sdk_async_explorer_fs_ops_disk_check_recovery_and_embedded_tui() {
             "failed SaveHandle must trigger RedrawCoalescer::notify()"
         );
     }
+
+    #[test]
+    fn paged_buffer_refuses_in_memory_only_apis_instead_of_returning_empty() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("paged_70mib.log");
+        let total_len: u64 = 70 * 1024 * 1024;
+        {
+            let mut f = std::fs::File::create(&big).unwrap();
+            f.set_len(total_len).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(b"first_line_ok\nsecond_line_ok\n").unwrap();
+        }
+
+        // Direct EditBuffer contract
+        let mut buf = EditBuffer::load_path(&big).unwrap();
+        assert!(buf.is_file_backed());
+        assert_eq!(buf.decoded_utf8(), None);
+        assert_eq!(
+            buf.try_snapshot().unwrap_err(),
+            BufferError::PagedBufferUnsupported
+        );
+        assert_eq!(
+            buf.try_raw_bytes().unwrap_err(),
+            BufferError::PagedBufferUnsupported
+        );
+        assert!(matches!(
+            buf.try_chunks(),
+            Err(BufferError::PagedBufferUnsupported)
+        ));
+        buf.allow_large_file_editing();
+        assert_eq!(buf.decoded_utf8(), None);
+        assert_eq!(
+            buf.try_snapshot().unwrap_err(),
+            BufferError::PagedBufferUnsupported
+        );
+
+        // Kernel + SDK contract
+        let mut kernel = Kernel::new();
+        let runtime = DreamRuntime::new(None);
+        let loaded = block_on(runtime.open_file_async(big).unwrap()).unwrap();
+        let id = loaded.attach(&mut kernel);
+        assert!(kernel.is_file_backed(id).unwrap());
+        assert_eq!(
+            kernel.snapshot_buffer(id).unwrap_err(),
+            KernelError::NotEditableText
+        );
+        let lines = kernel.read_lines(id, None, 0, 2).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], LineText::Utf8("first_line_ok".to_owned()));
+        assert_eq!(
+            kernel.read_bytes(id, None, 0..14).unwrap(),
+            b"first_line_ok\n"
+        );
+    }
+
+    #[test]
+    fn sdk_version_and_platform_prelude_exports_available() {
+        assert_eq!(SDK_API_VERSION, (0, 5, 5));
+        let _arch: HostArch = HostArch::current();
+        let _os: HostOs = HostOs::current();
+        let _display: DisplayState = probe_display();
+        let _dirs: DreamDirs = DreamDirs::resolve();
+        const {
+            assert!(dream_sdk::buffer::recovery::MAX_RECOVERY_JOURNAL_BYTES > 0);
+        }
+    }
+
+    #[cfg(feature = "readers")]
+    #[test]
+    fn readers_feature_exposes_pure_rust_readers() {
+        let md = dream_sdk::readers::markdown::parse("# Hello Dream\n");
+        assert!(!md.blocks.is_empty());
+
+        let csv = dream_sdk::readers::csv::build_viewport(
+            Some("a,b"),
+            &["1,2".to_owned()],
+            1,
+            Some("sample.csv"),
+        );
+        assert_eq!(csv.headers, vec!["a", "b"]);
+
+        let hex = dream_sdk::readers::data::format_hex_rows(0, b"DREAM");
+        assert_eq!(hex.len(), 1);
+    }
 }

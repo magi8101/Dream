@@ -9,7 +9,7 @@ Dream is organized as a clean dependency DAG where every core crate enforces `#!
 
 | Crate | Role | `wasm32` | Rustdoc |
 |---|---|:-:|---|
-| `dream-platform` | Cross-OS paths/URIs (`\\?\` stripping), single-pass atomic chunked writes, `O_NOFOLLOW`, `TrustedCommand`, `PlatformFs` | Yes | [`dream_platform`](/Dream/api/dream_platform/) |
+| `dream-platform` | Cross-OS paths/URIs (`\\?\` stripping), `DreamDirs`, `probe_display`, single-pass atomic chunked writes, `O_NOFOLLOW`, canonical-path `TrustedCommand`, `PlatformFs` | Yes | [`dream_platform`](/Dream/api/dream_platform/) |
 | `dream-buffer` | `ByteRope` (4 KiB CoW B-tree), `PagedFile` + `PieceTree` (`>64 MiB` / 1 GB+), charset auto-detect, `DRMJRN03` delta recovery, SHA-256 | Yes | [`dream_buffer`](/Dream/api/dream_buffer/) |
 | `dream-kernel` | In-process microkernel, generational handles, multi-workspace trust epochs, atomic multi-file edits, `KernelInbox`, decorations | Yes | [`dream_kernel`](/Dream/api/dream_kernel/) |
 | `comp-lsp` | Trust-gated, bounded-memory background LSP client (`DreamComponent`) | Native | — |
@@ -32,13 +32,13 @@ These workspace crates power Dream's Desktop IDE and can be consumed directly fr
 ## Feature Matrix for `dream-sdk`
 
 ```toml
-# Full native SDK from GitHub v0.5.1 (core + workspace + extensibility + async + lsp + tui)
+# Full native SDK from GitHub v0.5.5 (core + workspace + extensibility + async + lsp + tui)
 # (Latest crates.io release is 0.4.1; v0.5.x is distributed via GitHub tags & Releases)
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1" }
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.5" }
 
-# Slim native GUI (no ratatui/crossterm)
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp"] }
+# Slim native GUI + pure-Rust readers (no ratatui/crossterm)
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.5", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp", "readers"] }
 
 # WebAssembly (wasm32-unknown-unknown)
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.1", default-features = false, features = ["core", "workspace", "extensibility"] }
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.5", default-features = false, features = ["core", "workspace", "extensibility", "readers"] }
 ```

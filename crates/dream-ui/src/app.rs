@@ -74,6 +74,8 @@ actions!(
         DuplicateLine,
         MoveLineUp,
         MoveLineDown,
+        ToggleComment,
+        Outdent,
         ToggleSidebar,
         TogglePanel,
         ToggleTerminal,
@@ -198,6 +200,9 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("shift-alt-down", DuplicateLine, None),
         KeyBinding::new("alt-up", MoveLineUp, None),
         KeyBinding::new("alt-down", MoveLineDown, None),
+        KeyBinding::new("ctrl-/", ToggleComment, None),
+        KeyBinding::new("cmd-/", ToggleComment, None),
+        KeyBinding::new("shift-tab", Outdent, None),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-j", TogglePanel, None),
@@ -379,6 +384,7 @@ pub struct DreamApp {
     editor_scroll_accum: f32,
     explorer_scroll_accum: f32,
     pub wake_count: usize,
+    pub hovered_editor_line: Option<usize>,
     _wake_task: Task<()>,
 }
 
@@ -457,6 +463,7 @@ impl DreamApp {
             editor_scroll_accum: 0.0,
             explorer_scroll_accum: 0.0,
             wake_count: 0,
+            hovered_editor_line: None,
             _wake_task: wake_task,
         }
     }
@@ -815,7 +822,19 @@ impl DreamApp {
     ) {
         if event.pressed_button != Some(MouseButton::Left) {
             self.is_selecting = false;
-            if self.drag_target.take().is_some() {
+            let mut dirty = self.drag_target.take().is_some();
+            let new_hover = self.last_editor_bounds.and_then(|b| {
+                if b.contains(&event.position) {
+                    self.hit_test_row(event.position).map(|r| r.line_idx)
+                } else {
+                    None
+                }
+            });
+            if self.hovered_editor_line != new_hover {
+                self.hovered_editor_line = new_hover;
+                dirty = true;
+            }
+            if dirty {
                 cx.notify();
             }
             return;
@@ -1747,7 +1766,7 @@ impl DreamApp {
                 self.terminal.active_mut().write_bytes(b"\r");
             }
             _ => {
-                self.workbench.insert_text("\n", false);
+                self.workbench.insert_newline_auto_indent();
                 self.sync_caret_scroll();
             }
         }
@@ -1769,11 +1788,27 @@ impl DreamApp {
                 cx.notify();
             }
             FocusTarget::Editor => {
-                self.workbench.insert_text("    ", false);
+                self.workbench.indent_selection();
                 self.sync_caret_scroll();
                 cx.notify();
             }
             _ => {}
+        }
+    }
+
+    fn on_outdent(&mut self, _: &Outdent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.outdent_selection();
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.toggle_line_comment();
+            self.sync_caret_scroll();
+            cx.notify();
         }
     }
 
@@ -2223,7 +2258,7 @@ impl EntityInputHandler for DreamApp {
                 if had_preedit {
                     self.workbench.commit_ime_text(new_text);
                 } else {
-                    self.workbench.insert_text(new_text, true);
+                    self.workbench.insert_text_smart_pairs(new_text);
                 }
                 self.sync_caret_scroll();
             }
@@ -3056,24 +3091,35 @@ impl DreamApp {
                             t.side_bar_foreground,
                         ))
                 } else {
-                    let (badge, color) = file_badge(&name);
-                    if badge == "··" {
-                        div()
-                            .w(px(20.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon_svg(Icon::File, 14.0, color))
-                    } else {
-                        div()
-                            .w(px(20.0))
-                            .flex_none()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c(color))
-                            .child(badge)
-                    }
+                    let (_, color) = file_badge(&name);
+                    div()
+                        .w(px(18.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            match Path::new(&row.entry.name)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "c"
+                                | "h" | "cpp" | "hpp" | "go" | "sh" | "html" | "astro" | "css" => {
+                                    Icon::FileCode
+                                }
+                                "json" | "jsonc" | "toml" | "yaml" | "yml" => Icon::FileJson,
+                                "md" | "mdx" | "markdown" => Icon::FileMarkdown,
+                                "wasm" | "pdf" | "png" | "jpg" | "exe" | "so" | "dll" | "bin" => {
+                                    Icon::FileBinary
+                                }
+                                _ => Icon::File,
+                            },
+                            14.0,
+                            color,
+                        ))
                 };
 
                 let path_ctx = path.clone();
@@ -3083,15 +3129,22 @@ impl DreamApp {
                         .role(Role::TreeItem)
                         .aria_label(SharedString::from(name.clone()))
                         .h(px(metrics::TREE_ROW_HEIGHT))
-                        .w_full()
+                        .mx(px(4.0))
+                        .rounded(px(4.0))
                         .flex_none()
                         .overflow_hidden()
                         .pl(indent)
                         .pr_2()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(5.0))
                         .text_size(px(13.0))
+                        .border_l_2()
+                        .border_color(c(if is_selected {
+                            t.focus_border
+                        } else {
+                            t.side_bar_background
+                        }))
                         .bg(c(if is_selected {
                             t.list_active_selection_background
                         } else {
@@ -3107,6 +3160,8 @@ impl DreamApp {
                                 s
                             } else {
                                 s.bg(c(t.list_hover_background))
+                                    .text_color(c(t.tab_active_foreground))
+                                    .border_color(c(t.list_hover_background))
                             }
                         })
                         .cursor_pointer()
@@ -3258,6 +3313,32 @@ impl DreamApp {
                                         t.description_foreground,
                                         t.side_bar_title_foreground,
                                         "sidebar-refresh",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-collapse-all")
+                                    .group("sidebar-collapse-all")
+                                    .role(Role::Button)
+                                    .aria_label("Collapse Folders in Explorer")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(3.0))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workbench.collapse_all_explorer_folders();
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg_group_hover(
+                                        Icon::CollapseAll,
+                                        14.0,
+                                        t.description_foreground,
+                                        t.side_bar_title_foreground,
+                                        "sidebar-collapse-all",
                                     )),
                             ),
                     ),
@@ -3503,23 +3584,22 @@ impl DreamApp {
                     div()
                         .id(("close-tab", idx))
                         .role(Role::Button)
-                        .aria_label("Close Tab")
-                        .w(px(18.0))
-                        .h(px(18.0))
+                        .aria_label(if *dirty {
+                            "Unsaved Changes — Click to Close Tab"
+                        } else {
+                            "Close Tab"
+                        })
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.0))
-                        .text_size(px(if *dirty { 11.0 } else { 13.0 }))
-                        .text_color(c(if *dirty {
-                            t.focus_border
-                        } else {
-                            t.description_foreground
-                        }))
-                        .hover(|s| {
-                            s.bg(c(t.list_hover_background))
-                                .text_color(c(t.tab_active_foreground))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -3528,7 +3608,19 @@ impl DreamApp {
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child(if *dirty { "●" } else { "×" }),
+                        .child(if *dirty {
+                            icon_svg(Icon::DirtyDot, 12.0, t.focus_border)
+                        } else {
+                            icon_svg(
+                                Icon::Close,
+                                13.0,
+                                if is_active {
+                                    t.tab_active_foreground
+                                } else {
+                                    t.description_foreground
+                                },
+                            )
+                        }),
                 );
             bar = bar.child(tab_el);
         }
@@ -3538,42 +3630,50 @@ impl DreamApp {
                 .id("add-tab-btn")
                 .role(Role::Button)
                 .aria_label("New Untitled Tab (Ctrl+N)")
-                .w(px(28.0))
-                .h(px(28.0))
+                .w(px(26.0))
+                .h(px(26.0))
                 .ml_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.0))
-                .text_size(px(14.0))
-                .text_color(c(t.tab_inactive_foreground))
-                .hover(|s| {
-                    s.bg(c(t.list_hover_background))
-                        .text_color(c(t.tab_active_foreground))
-                })
+                .rounded(px(5.0))
+                .hover(|s| s.bg(c(t.list_hover_background)))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.workbench.new_untitled_tab();
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
-                .child("+"),
+                .child(icon_svg(Icon::Plus, 14.0, t.tab_inactive_foreground)),
         );
 
-        if !overflow.overflow_indices.is_empty() {
-            let count = overflow.overflow_indices.len();
+        if !self.workbench.tabs.is_empty() {
+            let total_tabs = self.workbench.tabs.len();
+            let hidden = overflow.overflow_indices.len();
+            let label = if hidden > 0 {
+                format!("{total_tabs} (+{hidden}) ▾")
+            } else {
+                format!("{total_tabs} ▾")
+            };
             bar = bar.child(
                 div()
                     .id("tab-overflow-btn")
                     .role(Role::Button)
-                    .aria_label("Hidden Tabs Overflow Menu")
+                    .aria_label("Open Tabs Menu")
                     .h_full()
                     .px_2()
                     .flex()
                     .items_center()
-                    .text_size(px(12.0))
-                    .text_color(c(t.tab_inactive_foreground))
-                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .text_size(px(11.5))
+                    .text_color(c(if self.workbench.layout.overlay == OverlayKind::TabOverflowMenu {
+                        t.tab_active_foreground
+                    } else {
+                        t.tab_inactive_foreground
+                    }))
+                    .hover(|s| {
+                        s.bg(c(t.list_hover_background))
+                            .text_color(c(t.tab_active_foreground))
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.workbench.layout.overlay == OverlayKind::TabOverflowMenu {
@@ -3583,7 +3683,7 @@ impl DreamApp {
                         }
                         cx.notify();
                     }))
-                    .child(format!("▾ {count}")),
+                    .child(label),
             );
         }
 
@@ -3759,10 +3859,10 @@ impl DreamApp {
         bar
     }
 
-    fn render_breadcrumbs(&self) -> impl IntoElement {
+    fn render_breadcrumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.workbench.theme;
-        let crumbs = self.workbench.active_breadcrumbs().join("  ›  ");
-        div()
+        let entries = self.workbench.active_breadcrumb_entries();
+        let mut row = div()
             .id("breadcrumbs")
             .h(px(metrics::BREADCRUMBS_HEIGHT))
             .w_full()
@@ -3771,10 +3871,50 @@ impl DreamApp {
             .px_3()
             .flex()
             .items_center()
+            .gap(px(4.0))
             .bg(c(t.editor_background))
             .text_color(c(t.description_foreground))
-            .text_size(px(12.0))
-            .child(div().flex_1().min_w_0().truncate().child(crumbs))
+            .text_size(px(12.0));
+
+        for (i, (label, dir_opt)) in entries.into_iter().enumerate() {
+            if i > 0 {
+                row = row.child(
+                    div()
+                        .text_color(c(t.description_foreground))
+                        .opacity(0.6)
+                        .child("›"),
+                );
+            }
+            if let Some(dir_path) = dir_opt {
+                row = row.child(
+                    div()
+                        .id(("breadcrumb-dir", i))
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(c(t.list_hover_background))
+                                .text_color(c(t.editor_foreground))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.workbench.reveal_dir_in_explorer(&dir_path);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            } else {
+                row = row.child(
+                    div()
+                        .px(px(2.0))
+                        .text_color(c(t.editor_foreground))
+                        .truncate()
+                        .child(label),
+                );
+            }
+        }
+        row
     }
 
     fn render_non_modal_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4085,6 +4225,53 @@ impl DreamApp {
                         }))
                         .child(q_disp),
                 )
+                .child(
+                    div()
+                        .id("find-case-btn")
+                        .role(Role::Button)
+                        .aria_label("Match Case (Aa)")
+                        .px(px(5.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(c(if self.workbench.find.case_sensitive {
+                            t.focus_border
+                        } else {
+                            t.border
+                        }))
+                        .bg(c(if self.workbench.find.case_sensitive {
+                            t.list_active_selection_background
+                        } else {
+                            t.input_background
+                        }))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(if self.workbench.find.case_sensitive {
+                            t.list_active_selection_foreground
+                        } else {
+                            t.description_foreground
+                        }))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.workbench.find.case_sensitive =
+                                !this.workbench.find.case_sensitive;
+                            let q = this.workbench.find.query.clone();
+                            if !q.is_empty() {
+                                let start = this
+                                    .workbench
+                                    .active_tab()
+                                    .map(|tab| tab.view.primary().focus)
+                                    .unwrap_or(0);
+                                this.workbench.start_find_async(q, start, true);
+                            }
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child("Aa"),
+                )
                 .when(!status_txt.is_empty(), |d| {
                     d.child(
                         div()
@@ -4118,7 +4305,7 @@ impl DreamApp {
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child("↓"),
+                        .child(icon_svg(Icon::ArrowDown, 13.0, t.description_foreground)),
                 )
                 .child(
                     div()
@@ -4140,7 +4327,7 @@ impl DreamApp {
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child("×"),
+                        .child(icon_svg(Icon::Close, 13.0, t.description_foreground)),
                 ),
         );
 
@@ -4224,18 +4411,32 @@ impl DreamApp {
         Some(card.into_any_element())
     }
 
-    /// VS Code-style Empty-Editor Watermark when all tabs are closed.
+    /// VS Code-style Welcome & Recent Files view when all tabs are closed.
     fn render_empty_watermark(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.workbench.theme;
-        let entries: [(&str, &str, &str); 5] = [
-            ("Show All Commands", "view.palette", "Ctrl+Shift+P"),
-            ("Go to File...", "file.quickOpen", "Ctrl+P"),
-            ("Open File...", "file.open", "Ctrl+O"),
-            ("Open Folder...", "file.openFolder", "Ctrl+Shift+O"),
-            ("New Untitled File", "file.new", "Ctrl+N"),
+        let mod_k = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        let entries: [(&str, &str, String); 6] = [
+            ("Show All Commands", "view.palette", format!("{mod_k}+Shift+P")),
+            ("Go to File...", "file.quickOpen", format!("{mod_k}+P")),
+            ("Open File...", "file.open", format!("{mod_k}+O")),
+            ("Open Folder...", "file.openFolder", format!("{mod_k}+Shift+O")),
+            ("New Untitled File", "file.new", format!("{mod_k}+N")),
+            ("Toggle Terminal", "view.terminal", format!("{mod_k}+`")),
         ];
 
-        let mut list = div().w(px(340.0)).flex().flex_col().gap(px(4.0));
+        let mut list = div().w(px(330.0)).flex().flex_col().gap(px(4.0)).child(
+            div()
+                .px_3()
+                .pb_1()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(t.description_foreground))
+                .child("START"),
+        );
         for (i, (label, cmd, shortcut)) in entries.into_iter().enumerate() {
             list = list.child(
                 div()
@@ -4253,6 +4454,8 @@ impl DreamApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if cmd == "view.palette" {
                             this.workbench.open_command_palette();
+                        } else if cmd == "view.terminal" {
+                            this.toggle_terminal_panel(window, cx);
                         } else {
                             this.workbench.execute_command(cmd);
                             this.process_effects(cx);
@@ -4263,11 +4466,105 @@ impl DreamApp {
                     .child(
                         div()
                             .text_size(px(13.0))
-                            .text_color(c(t.description_foreground))
+                            .text_color(c(t.editor_foreground))
                             .child(label),
                     )
-                    .child(render_keycaps(shortcut, t)),
+                    .child(render_keycaps(&shortcut, t)),
             );
+        }
+
+        let mut columns = div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_center()
+            .gap_8()
+            .child(list);
+
+        if !self.workbench.recent_files.is_empty() {
+            let mut recent_col = div().w(px(330.0)).flex().flex_col().gap(px(4.0)).child(
+                div()
+                    .px_3()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.description_foreground))
+                            .child("RECENT"),
+                    )
+                    .child(
+                        div()
+                            .id("welcome-clear-recent")
+                            .role(Role::Button)
+                            .aria_label("Clear Recent Files")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(c(t.description_foreground))
+                            .hover(|s| {
+                                s.bg(c(t.list_hover_background))
+                                    .text_color(c(t.editor_foreground))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.clear_recent_files();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("Clear"),
+                    ),
+            );
+            for (i, path) in self.workbench.recent_files.iter().take(8).cloned().enumerate() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let parent_hint = path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(&self.workbench.workspace_root).ok().or(Some(p)))
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                recent_col = recent_col.child(
+                    div()
+                        .id(("welcome-recent", i))
+                        .role(Role::Button)
+                        .aria_label(format!("Open recent file {name}"))
+                        .h(px(28.0))
+                        .px_3()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .hover(|s| s.bg(c(t.list_hover_background)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.workbench.open_file_async(path.clone());
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(c(t.focus_border))
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(c(t.description_foreground))
+                                .truncate()
+                                .child(parent_hint),
+                        ),
+                );
+            }
+            columns = columns.child(recent_col);
         }
 
         div()
@@ -4278,7 +4575,7 @@ impl DreamApp {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_5()
+            .gap_6()
             .bg(c(t.editor_background))
             .child(
                 div()
@@ -4297,10 +4594,13 @@ impl DreamApp {
                         div()
                             .text_size(px(12.0))
                             .text_color(c(t.description_foreground))
-                            .child("Pure-Rust Editor Microkernel · Drop files or folders anywhere"),
+                            .child(format!(
+                                "v{} · Pure-Rust Editor Microkernel · Drop files or folders anywhere",
+                                crate::DREAM_VERSION
+                            )),
                     ),
             )
-            .child(list)
+            .child(columns)
     }
 
     fn render_bottom_panel(&self, height_px: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5484,40 +5784,83 @@ impl DreamApp {
                     .into_any_element(),
             ),
             OverlayKind::TabOverflowMenu => {
-                let mut menu = div()
-                    .id("tab-overflow-menu")
-                    .role(Role::Menu)
-                    .aria_label("Open Tabs Menu")
-                    .w(px(260.0))
-                    .p_1()
-                    .rounded(px(8.0))
-                    .bg(c(t.quick_input_background))
-                    .border_1()
-                    .border_color(c(t.border))
-                    .shadow(floating_shadow())
+                let total_tabs = self.workbench.tabs.len();
+                let active_idx = self.workbench.active_tab;
+                let menu_w = (self.workbench.layout.window_width - 24.0).clamp(260.0, 360.0);
+                let list_max_h = (self.workbench.layout.window_height - 170.0).clamp(160.0, 420.0);
+
+                let mut list = div()
+                    .id("tab-overflow-scroll-list")
+                    .w_full()
+                    .max_h(px(list_max_h))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                    .gap(px(2.0))
+                    .py(px(4.0));
+
                 for (i, tab) in self.workbench.tabs.iter().enumerate() {
-                    let name = self
+                    let (name, path_hint, is_dirty) = self
                         .workbench
                         .kernel
                         .buffer_info(tab.buffer_id)
-                        .map(|b| b.name)
-                        .unwrap_or_else(|_| "untitled".to_owned());
-                    let (badge, badge_col) = file_badge(&name);
-                    menu = menu.child(
+                        .map(|b| {
+                            let hint = b
+                                .path
+                                .as_deref()
+                                .and_then(|p| p.parent())
+                                .map(|parent| {
+                                    parent
+                                        .strip_prefix(&self.workbench.workspace_root)
+                                        .unwrap_or(parent)
+                                        .display()
+                                        .to_string()
+                                })
+                                .unwrap_or_default();
+                            (b.name, hint, b.is_dirty)
+                        })
+                        .unwrap_or_else(|_| ("untitled".to_owned(), String::new(), false));
+                    let (_, badge_col) = file_badge(&name);
+                    let file_icon = match Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "c" | "h"
+                        | "cpp" | "hpp" | "go" | "sh" | "html" | "astro" | "css" => Icon::FileCode,
+                        "json" | "jsonc" | "toml" | "yaml" | "yml" => Icon::FileJson,
+                        "md" | "mdx" | "markdown" => Icon::FileMarkdown,
+                        "wasm" | "pdf" | "png" | "jpg" | "exe" | "so" | "dll" | "bin" => {
+                            Icon::FileBinary
+                        }
+                        _ => Icon::File,
+                    };
+                    let is_active = i == active_idx;
+                    list = list.child(
                         div()
                             .id(("overflow-tab-item", i))
                             .role(Role::MenuItem)
+                            .w_full()
                             .px_2()
-                            .py(px(5.0))
-                            .rounded(px(4.0))
+                            .py(px(6.0))
+                            .rounded(px(5.0))
+                            .border_l_2()
+                            .border_color(c(if is_active {
+                                t.focus_border
+                            } else {
+                                t.quick_input_background
+                            }))
+                            .bg(c(if is_active {
+                                t.list_hover_background
+                            } else {
+                                t.quick_input_background
+                            }))
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .text_size(px(12.0))
-                            .text_color(c(t.quick_input_foreground))
                             .hover(|s| s.bg(c(t.list_hover_background)))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -5528,14 +5871,225 @@ impl DreamApp {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c(badge_col))
-                                    .child(badge),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon_svg(file_icon, 14.0, badge_col))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(if is_active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(c(if is_active {
+                                                        t.tab_active_foreground
+                                                    } else {
+                                                        t.quick_input_foreground
+                                                    }))
+                                                    .truncate()
+                                                    .child(name),
+                                            )
+                                            .when(!path_hint.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.0))
+                                                        .text_color(c(t.description_foreground))
+                                                        .truncate()
+                                                        .child(path_hint),
+                                                )
+                                            }),
+                                    ),
                             )
-                            .child(name),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .when(is_dirty, |d| {
+                                        d.child(icon_svg(Icon::DirtyDot, 11.0, t.focus_border))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("overflow-tab-close", i))
+                                            .role(Role::Button)
+                                            .aria_label("Close Tab")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(c(t.input_background)))
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.workbench.request_close_tab(i);
+                                                this.prune_reader_states();
+                                                if this.workbench.tabs.is_empty() {
+                                                    this.workbench.layout.dismiss_overlay();
+                                                }
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(icon_svg(
+                                                Icon::Close,
+                                                12.0,
+                                                t.description_foreground,
+                                            )),
+                                    ),
+                            ),
                     );
                 }
+
+                let menu = div()
+                    .id("tab-overflow-menu")
+                    .role(Role::Menu)
+                    .aria_label("Open Tabs Menu")
+                    .w(px(menu_w))
+                    .p(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(c(t.quick_input_background))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .shadow(floating_shadow())
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .pb(px(6.0))
+                            .px(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(c(t.border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.description_foreground))
+                                            .child("OPEN EDITORS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(999.0))
+                                            .bg(c(t.input_background))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.tab_active_foreground))
+                                            .child(format!("{total_tabs}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("overflow-close-all-top")
+                                    .role(Role::Button)
+                                    .aria_label("Close All Tabs")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(c(t.input_background))
+                                    .text_size(px(11.0))
+                                    .text_color(c(t.error_foreground))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workbench.close_all_tabs();
+                                        this.prune_reader_states();
+                                        this.workbench.layout.dismiss_overlay();
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Close All"),
+                            ),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .px(px(2.0))
+                            .border_t_1()
+                            .border_color(c(t.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("overflow-new-tab-btn")
+                                    .role(Role::Button)
+                                    .aria_label("New Untitled File")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.quick_input_foreground))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workbench.new_untitled_tab();
+                                        this.workbench.layout.dismiss_overlay();
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(Icon::Plus, 12.0, t.description_foreground))
+                                    .child("New File"),
+                            )
+                            .child(
+                                div()
+                                    .id("overflow-close-all-btn")
+                                    .role(Role::Button)
+                                    .aria_label("Close All Open Tabs")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.error_foreground))
+                                    .hover(|s| s.bg(c(t.list_hover_background)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workbench.close_all_tabs();
+                                        this.prune_reader_states();
+                                        this.workbench.layout.dismiss_overlay();
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(Icon::Close, 12.0, t.error_foreground))
+                                    .child(format!("Close All ({total_tabs})")),
+                            ),
+                    );
+
                 Some(
                     div()
                         .id("tab-overflow-scrim")
@@ -5544,7 +6098,7 @@ impl DreamApp {
                         .flex()
                         .justify_end()
                         .pt(px(72.0))
-                        .pr_4()
+                        .pr_3()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -6252,7 +6806,7 @@ impl Render for DreamApp {
 
             editor_col = editor_col
                 .child(self.render_tabs_bar(active_buf_id, reader_kind, view_mode, cx))
-                .child(self.render_breadcrumbs())
+                .child(self.render_breadcrumbs(cx))
                 .child(self.render_non_modal_banners(cx))
                 .child(workspace_body);
         }
@@ -6353,6 +6907,8 @@ impl Render for DreamApp {
             .on_action(cx.listener(Self::on_duplicate_line))
             .on_action(cx.listener(Self::on_move_line_up))
             .on_action(cx.listener(Self::on_move_line_down))
+            .on_action(cx.listener(Self::on_toggle_comment))
+            .on_action(cx.listener(Self::on_outdent))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_panel))
             .on_action(cx.listener(Self::on_toggle_terminal))

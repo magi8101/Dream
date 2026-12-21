@@ -10,6 +10,7 @@
 
 pub mod editor_state;
 pub mod layout;
+pub mod syntax;
 pub mod theme;
 
 use dream_sdk::async_api::{
@@ -75,10 +76,7 @@ pub fn default_recovery_dir() -> PathBuf {
 /// Returns the standard cross-OS session state file path (`session.conf`).
 #[must_use]
 pub fn default_session_path() -> PathBuf {
-    default_recovery_dir()
-        .parent()
-        .map(|p| p.join("session.conf"))
-        .unwrap_or_else(|| std::env::temp_dir().join("dream-session.conf"))
+    dream_sdk::platform::DreamDirs::resolve().session_file()
 }
 
 fn validate_single_entry_name(name: &str) -> Result<&str, String> {
@@ -108,6 +106,8 @@ pub struct EditorTab {
     pub recovery_snapshot_path: Option<PathBuf>,
     /// Matching unconsumed crash-recovery snapshot found when opening this file.
     pub pending_recovery: Option<PendingRecovery>,
+    /// Per-tab 64-line checkpoint cache for multi-line syntax highlighting state.
+    pub syntax_cache: syntax::SyntaxStateCache,
 }
 
 /// Flattened Folder Explorer tree row ready for virtualized GUI painting.
@@ -209,6 +209,66 @@ pub const BUILTIN_COMMANDS: &[PaletteCommand] = &[
         shortcut: "Alt+Down",
     },
     PaletteCommand {
+        id: "edit.toggleComment",
+        title: "Edit: Toggle Line Comment",
+        shortcut: "Ctrl+/",
+    },
+    PaletteCommand {
+        id: "edit.indent",
+        title: "Edit: Indent Line",
+        shortcut: "Tab",
+    },
+    PaletteCommand {
+        id: "edit.outdent",
+        title: "Edit: Outdent Line",
+        shortcut: "Shift+Tab",
+    },
+    PaletteCommand {
+        id: "edit.transformUpper",
+        title: "Transform to Uppercase",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "edit.transformLower",
+        title: "Transform to Lowercase",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "edit.sortLinesAsc",
+        title: "Sort Lines Ascending",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "edit.sortLinesDesc",
+        title: "Sort Lines Descending",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "edit.trimTrailingWhitespace",
+        title: "Trim Trailing Whitespace",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "edit.joinLines",
+        title: "Edit: Join Lines",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "explorer.collapseAll",
+        title: "Explorer: Collapse Folders in Explorer",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "file.saveAll",
+        title: "File: Save All",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "file.revert",
+        title: "File: Revert File",
+        shortcut: "",
+    },
+    PaletteCommand {
         id: "edit.undo",
         title: "Edit: Undo",
         shortcut: "Ctrl+Z",
@@ -266,15 +326,31 @@ pub const BUILTIN_COMMANDS: &[PaletteCommand] = &[
 ];
 
 /// Find & Replace widget state (supports non-blocking `search_buffer_async` up to 1 GiB+).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FindState {
     pub visible: bool,
     pub replace_visible: bool,
     pub query: String,
     pub replace_text: String,
+    pub case_sensitive: bool,
     pub last_match_offset: Option<usize>,
     pub searching: bool,
     pub status: Option<String>,
+}
+
+impl Default for FindState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            replace_visible: false,
+            query: String::new(),
+            replace_text: String::new(),
+            case_sensitive: true,
+            last_match_offset: None,
+            searching: false,
+            status: None,
+        }
+    }
 }
 
 /// A single match returned by workspace-wide Search in Files (`Ctrl+Shift+F`).
@@ -354,6 +430,7 @@ impl Workbench {
                 recovery_doc_id: initial_doc_id,
                 recovery_snapshot_path: None,
                 pending_recovery: None,
+                syntax_cache: syntax::SyntaxStateCache::new(),
             }],
             active_tab: 0,
             workspace_root: workspace_root.clone(),
@@ -490,6 +567,45 @@ impl Workbench {
         !self.pending_journal_flushes.is_empty()
     }
 
+    /// Resolves `(LanguageId, LineState)` at the start of `start_line` for `buffer_id`,
+    /// using the tab's 64-line checkpoint cache (`<= 64 MiB`) or bounded 64 KiB lookback
+    /// (`> 64 MiB` disk-paged files).
+    pub fn syntax_entry_state_for_viewport(
+        &mut self,
+        buffer_id: BufferId,
+        start_line: usize,
+    ) -> (syntax::LanguageId, syntax::LineState) {
+        let Ok(info) = self.kernel.buffer_info(buffer_id) else {
+            return (syntax::LanguageId::Plain, syntax::LineState::Normal);
+        };
+        let lang = syntax::LanguageId::from_path(info.path.as_deref());
+        if lang == syntax::LanguageId::Plain {
+            return (lang, syntax::LineState::Normal);
+        }
+        let is_file_backed = self.kernel.is_file_backed(buffer_id).unwrap_or(false);
+        let state = if let Some(tab) = self.tabs.iter_mut().find(|t| t.buffer_id == buffer_id) {
+            tab.syntax_cache.entry_state_for_line(
+                &self.kernel,
+                buffer_id,
+                info.rev,
+                lang,
+                start_line,
+                is_file_backed,
+            )
+        } else {
+            let mut ephemeral = syntax::SyntaxStateCache::new();
+            ephemeral.entry_state_for_line(
+                &self.kernel,
+                buffer_id,
+                info.rev,
+                lang,
+                start_line,
+                is_file_backed,
+            )
+        };
+        (lang, state)
+    }
+
     /// Atomically persists theme, layout dimensions, font size, and open workspace tabs
     /// to `path` (zero extra dependencies, safe sibling temp-file rename).
     pub fn save_session(&self, path: &Path) {
@@ -523,15 +639,32 @@ impl Workbench {
                 && let Some(p) = info.path
             {
                 let s = p.to_string_lossy();
-                if !s.contains('\n') && !s.contains('\r') {
+                if s.len() <= 512 && !s.bytes().any(|b| b < 0x20 || b == 0x7F) {
                     out.push_str(&format!("open_file={s}\n"));
                 }
             }
         }
+        // Privacy-capped recent files list: max 10 entries, max 512 bytes each, no control chars
+        for recent in self.recent_files.iter().take(10) {
+            let s = recent.to_string_lossy();
+            if s.len() <= 512 && !s.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                out.push_str(&format!("recent_file={s}\n"));
+            }
+        }
         let tmp = parent.join(format!(".session.tmp-{}", std::process::id()));
         if std::fs::write(&tmp, out).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
             let _ = std::fs::rename(&tmp, path);
         }
+    }
+
+    /// Clears the persisted recent files list (privacy control on Welcome view).
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
     }
 
     /// Restores theme, layout dimensions, font size, and (when `reopen_files` is true)
@@ -572,9 +705,21 @@ impl Workbench {
                     }
                 }
                 "open_file" if reopen_files => {
+                    if v.len() <= 512 && !v.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                        let p = PathBuf::from(v);
+                        if p.is_file() && files_to_open.len() < 12 {
+                            files_to_open.push(p);
+                        }
+                    }
+                }
+                "recent_file"
+                    if v.len() <= 512
+                        && !v.bytes().any(|b| b < 0x20 || b == 0x7F)
+                        && self.recent_files.len() < 10 =>
+                {
                     let p = PathBuf::from(v);
-                    if p.is_file() && files_to_open.len() < 12 {
-                        files_to_open.push(p);
+                    if p.is_file() && !self.recent_files.contains(&p) {
+                        self.recent_files.push(p);
                     }
                 }
                 _ => {}
@@ -753,6 +898,7 @@ impl Workbench {
             recovery_doc_id: doc_id,
             recovery_snapshot_path: None,
             pending_recovery: None,
+            syntax_cache: syntax::SyntaxStateCache::new(),
         });
         self.active_tab = self.tabs.len() - 1;
         self.layout.focus = FocusTarget::Editor;
@@ -1153,6 +1299,9 @@ impl Workbench {
         let _ = self.kernel.close_buffer(removed.buffer_id);
         if self.tabs.is_empty() {
             self.active_tab = 0;
+        } else if index < self.active_tab {
+            // Preserve the exact active tab when closing a tab to its left (no focus steal!)
+            self.active_tab = self.active_tab.saturating_sub(1);
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
@@ -1291,7 +1440,6 @@ impl Workbench {
         self.quit_confirm_armed = false;
         self.schedule_recovery_flush(id);
     }
-
     /// Backspace across all carets using `Kernel::prev_char_boundary` (strict UTF-8/CRLF step).
     pub fn backspace(&mut self) {
         self.delete_step(true);
@@ -1322,7 +1470,19 @@ impl Workbench {
                     .prev_char_boundary(id, sel.focus)
                     .unwrap_or(sel.focus);
                 if prev < sel.focus {
-                    ranges.push(prev..sel.focus);
+                    let mut del_end = sel.focus;
+                    // Smart pair-delete: Backspace between an empty pair `()`, `[]`, `{}`, `""`, `''`
+                    if sels.len() == 1
+                        && sel.focus < len
+                        && let Ok(pair) = self.kernel.read_bytes(id, None, prev..(sel.focus + 1))
+                        && matches!(
+                            pair.as_slice(),
+                            b"()" | b"[]" | b"{}" | b"\"\"" | b"''"
+                        )
+                    {
+                        del_end = sel.focus + 1;
+                    }
+                    ranges.push(prev..del_end);
                 }
             } else {
                 let next = self
@@ -1382,6 +1542,748 @@ impl Workbench {
         );
         self.quit_confirm_armed = false;
         self.schedule_recovery_flush(id);
+    }
+
+    /// Inserts `text` with VS Code smart auto-closing pairs (`()`, `[]`, `{}`, `""`, `''`):
+    /// - Wraps active selection when typing an opening delimiter with text selected.
+    /// - Skips over an existing matching closing delimiter when typing `)`, `]`, `}`, `"`, `'`.
+    /// - Suppresses auto-close inside strings and comments (reusing the syntax tokenizer!).
+    pub fn insert_text_smart_pairs(&mut self, text: &str) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        if text.len() != 1 || self.tabs[tab_idx].view.selections.len() != 1 {
+            self.insert_text(text, false);
+            return;
+        }
+        let b = text.as_bytes()[0];
+        let id = self.tabs[tab_idx].buffer_id;
+        let sel = self.tabs[tab_idx].view.selections[0];
+        let len = self.kernel.buffer_info(id).map(|i| i.byte_len).unwrap_or(0);
+
+        let closing_for = |open: u8| -> Option<u8> {
+            match open {
+                b'(' => Some(b')'),
+                b'[' => Some(b']'),
+                b'{' => Some(b'}'),
+                b'"' => Some(b'"'),
+                b'\'' => Some(b'\''),
+                _ => None,
+            }
+        };
+
+        // 1. Wrap selection when typing an opening delimiter with non-empty selection
+        if !sel.is_empty()
+            && let Some(close_b) = closing_for(b)
+            && let Ok(selected) = self.kernel.read_bytes(id, None, sel.start()..sel.end())
+        {
+            let mut wrapped = Vec::with_capacity(selected.len() + 2);
+            wrapped.push(b);
+            wrapped.extend_from_slice(&selected);
+            wrapped.push(close_b);
+            if self
+                .kernel
+                .apply_edit(
+                    id,
+                    EditOp::ReplaceBytes {
+                        range: sel.start()..sel.end(),
+                        bytes: wrapped,
+                    },
+                )
+                .is_ok()
+            {
+                let tab = &mut self.tabs[tab_idx];
+                tab.view.selections = vec![Selection {
+                    anchor: sel.start() + 1,
+                    focus: sel.end() + 1,
+                }];
+                tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+                self.schedule_recovery_flush(id);
+                return;
+            }
+        }
+
+        // 2. Type-over: if typing a closing delimiter that already sits immediately after caret
+        if sel.is_empty()
+            && matches!(b, b')' | b']' | b'}' | b'"' | b'\'')
+            && sel.focus < len
+            && let Ok(next_b) = self.kernel.read_bytes(id, None, sel.focus..(sel.focus + 1))
+            && next_b.first().copied() == Some(b)
+        {
+            self.tabs[tab_idx].view.set_caret(sel.focus + 1);
+            return;
+        }
+
+        // 3. Auto-close when caret is empty and NOT inside a string/comment (and next char is ws/delim/EOL)
+        if sel.is_empty()
+            && let Some(close_b) = closing_for(b)
+        {
+            let next_ok = if sel.focus >= len {
+                true
+            } else {
+                self.kernel
+                    .read_bytes(id, None, sel.focus..(sel.focus + 1))
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .is_none_or(|nb| {
+                        matches!(
+                            nb,
+                            b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'}' | b',' | b';' | b':'
+                        )
+                    })
+            };
+            let in_str_or_comment = if let Ok(pos) =
+                self.kernel
+                    .byte_to_pos(id, sel.focus, PositionEncoding::Utf8Bytes)
+            {
+                let line_idx = pos.line as usize;
+                let (lang, entry_state) = self.syntax_entry_state_for_viewport(id, line_idx);
+                if let Ok(lines) = self.kernel.read_lines(id, None, line_idx, 1)
+                    && let Some(LineText::Utf8(line_s)) = lines.first()
+                {
+                    syntax::is_offset_in_string_or_comment(
+                        lang,
+                        line_s.as_str(),
+                        entry_state,
+                        pos.col as usize,
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            // Don't auto-close `'` in Rust (lifetimes `'a`) unless surrounded by whitespace/parens
+            let skip_rust_quote = b == b'\''
+                && self
+                    .active_buffer_info()
+                    .and_then(|i| i.path)
+                    .is_some_and(|p| syntax::LanguageId::from_path(Some(&p)) == syntax::LanguageId::Rust);
+
+            if next_ok && !in_str_or_comment && !skip_rust_quote {
+                let pair = [b, close_b];
+                if self
+                    .kernel
+                    .apply_edit(
+                        id,
+                        EditOp::ReplaceBytes {
+                            range: sel.focus..sel.focus,
+                            bytes: pair.to_vec(),
+                        },
+                    )
+                    .is_ok()
+                {
+                    let tab = &mut self.tabs[tab_idx];
+                    tab.view.set_caret(sel.focus + 1);
+                    tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+                    self.schedule_recovery_flush(id);
+                    return;
+                }
+            }
+        }
+
+        self.insert_text(text, false);
+    }
+
+    /// Inserts a newline (`Enter`) preserving the current line's leading whitespace and adding
+    /// one indent level when the line before the caret ends with `{`, `:`, `(`, or `[`.
+    pub fn insert_newline_auto_indent(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        if self.tabs[tab_idx].view.selections.len() != 1 {
+            self.insert_text("\n", false);
+            return;
+        }
+        let id = self.tabs[tab_idx].buffer_id;
+        let caret = self.tabs[tab_idx].view.primary().start();
+        let Ok(pos) = self.kernel.byte_to_pos(id, caret, PositionEncoding::Utf8Bytes) else {
+            self.insert_text("\n", false);
+            return;
+        };
+        let line_idx = pos.line as usize;
+        let Ok(lines) = self.kernel.read_lines(id, None, line_idx, 1) else {
+            self.insert_text("\n", false);
+            return;
+        };
+        let Some(LineText::Utf8(line_s)) = lines.first() else {
+            self.insert_text("\n", false);
+            return;
+        };
+        let col = (pos.col as usize).min(line_s.len());
+        let before = &line_s[..col];
+        let indent: String = before
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let trimmed_before = before.trim_end();
+        let extra = if trimmed_before.ends_with(['{', ':', '(', '[']) {
+            if indent.starts_with('\t') { "\t" } else { "    " }
+        } else {
+            ""
+        };
+        let mut insert = String::with_capacity(1 + indent.len() + extra.len());
+        insert.push('\n');
+        insert.push_str(&indent);
+        insert.push_str(extra);
+        self.insert_text(&insert, false);
+    }
+
+    /// Returns the `(start_line, end_line_inclusive, byte_start, byte_end)` covering the primary selection.
+    fn selected_line_span(&self, id: BufferId, sel: Selection) -> Option<(usize, usize, usize, usize)> {
+        let info = self.kernel.buffer_info(id).ok()?;
+        let start_pos = self
+            .kernel
+            .byte_to_pos(id, sel.start(), PositionEncoding::Utf8Bytes)
+            .ok()?;
+        let end_byte = if !sel.is_empty() && sel.end() > sel.start() {
+            sel.end().saturating_sub(1)
+        } else {
+            sel.end()
+        };
+        let end_pos = self
+            .kernel
+            .byte_to_pos(id, end_byte, PositionEncoding::Utf8Bytes)
+            .ok()?;
+        let start_line = start_pos.line as usize;
+        let end_line = end_pos.line as usize;
+        let byte_start = self
+            .kernel
+            .pos_to_byte(
+                id,
+                TextPosition {
+                    line: start_line as u32,
+                    col: 0,
+                },
+                PositionEncoding::Utf8Bytes,
+            )
+            .ok()?;
+        let byte_end = if end_line + 1 < info.line_count {
+            self.kernel
+                .pos_to_byte(
+                    id,
+                    TextPosition {
+                        line: (end_line + 1) as u32,
+                        col: 0,
+                    },
+                    PositionEncoding::Utf8Bytes,
+                )
+                .unwrap_or(info.byte_len)
+        } else {
+            info.byte_len
+        };
+        Some((start_line, end_line, byte_start, byte_end))
+    }
+
+    /// VS Code `Ctrl+/` / `Cmd+/`: toggles language-aware line comments on the active line or
+    /// multi-line selection in a single atomic undo step.
+    pub fn toggle_line_comment(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let lang = self
+            .active_buffer_info()
+            .and_then(|i| i.path)
+            .map(|p| syntax::LanguageId::from_path(Some(&p)))
+            .unwrap_or(syntax::LanguageId::Rust);
+        let prefix = lang.line_comment_prefix().unwrap_or("//");
+        let block_suffix: Option<&str> = match prefix {
+            "<!--" => Some("-->"),
+            "/*" => Some("*/"),
+            _ => None,
+        };
+        let sel = self.tabs[tab_idx].view.primary();
+        let Some((_, _, byte_start, byte_end)) = self.selected_line_span(id, sel) else {
+            return;
+        };
+        let Ok(raw) = self.kernel.read_bytes(id, None, byte_start..byte_end) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return;
+        };
+        let has_trailing_nl = text.ends_with('\n');
+        let raw_lines: Vec<&str> = text.split('\n').collect();
+        let effective_len = if has_trailing_nl {
+            raw_lines.len().saturating_sub(1)
+        } else {
+            raw_lines.len()
+        };
+        let target_lines = &raw_lines[..effective_len];
+        let all_commented = target_lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| {
+                let t = l.trim();
+                if let Some(suf) = block_suffix {
+                    t.starts_with(prefix) && t.ends_with(suf)
+                } else {
+                    t.starts_with(prefix)
+                }
+            });
+
+        let mut out = String::with_capacity(text.len() + effective_len * 8);
+        for (i, line) in target_lines.iter().enumerate() {
+            let (clean, cr) = if let Some(s) = line.strip_suffix('\r') {
+                (s, "\r")
+            } else {
+                (*line, "")
+            };
+            if clean.trim().is_empty() {
+                out.push_str(clean);
+            } else if all_commented {
+                let ws_len = clean.len() - clean.trim_start().len();
+                let ws = &clean[..ws_len];
+                let rest = clean[ws_len..].trim_end();
+                let mut body = rest.strip_prefix(prefix).unwrap_or(rest);
+                if let Some(b) = body.strip_prefix(' ') {
+                    body = b;
+                }
+                if let Some(suf) = block_suffix {
+                    body = body.strip_suffix(suf).unwrap_or(body);
+                    if let Some(b) = body.strip_suffix(' ') {
+                        body = b;
+                    }
+                }
+                out.push_str(ws);
+                out.push_str(body);
+            } else {
+                let ws_len = clean.len() - clean.trim_start().len();
+                let ws = &clean[..ws_len];
+                let body = &clean[ws_len..];
+                out.push_str(ws);
+                out.push_str(prefix);
+                out.push(' ');
+                out.push_str(body);
+                if let Some(suf) = block_suffix {
+                    out.push(' ');
+                    out.push_str(suf);
+                }
+            }
+            out.push_str(cr);
+            if i + 1 < effective_len || has_trailing_nl {
+                out.push('\n');
+            }
+        }
+        let new_len = out.len();
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: byte_start..byte_end,
+                    bytes: out.into_bytes(),
+                },
+            )
+            .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            if sel.is_empty() {
+                tab.view.set_caret(byte_start);
+            } else {
+                tab.view.selections = vec![Selection {
+                    anchor: byte_start,
+                    focus: byte_start + new_len,
+                }];
+            }
+            tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
+        }
+    }
+
+    /// Indents the active line or all lines in the active selection by 4 spaces (atomic undo).
+    pub fn indent_selection(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let sel = self.tabs[tab_idx].view.primary();
+        if sel.is_empty() {
+            self.insert_text("    ", false);
+            return;
+        }
+        let id = self.tabs[tab_idx].buffer_id;
+        let Some((_, _, byte_start, byte_end)) = self.selected_line_span(id, sel) else {
+            return;
+        };
+        let Ok(raw) = self.kernel.read_bytes(id, None, byte_start..byte_end) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return;
+        };
+        let has_trailing_nl = text.ends_with('\n');
+        let raw_lines: Vec<&str> = text.split('\n').collect();
+        let effective_len = if has_trailing_nl {
+            raw_lines.len().saturating_sub(1)
+        } else {
+            raw_lines.len()
+        };
+        let mut out = String::with_capacity(text.len() + effective_len * 4);
+        for (i, line) in raw_lines[..effective_len].iter().enumerate() {
+            if !line.trim().is_empty() {
+                out.push_str("    ");
+            }
+            out.push_str(line);
+            if i + 1 < effective_len || has_trailing_nl {
+                out.push('\n');
+            }
+        }
+        let new_len = out.len();
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: byte_start..byte_end,
+                    bytes: out.into_bytes(),
+                },
+            )
+            .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.selections = vec![Selection {
+                anchor: byte_start,
+                focus: byte_start + new_len,
+            }];
+            tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
+        }
+    }
+
+    /// Outdents (`Shift+Tab`) the active line or all lines in the active selection by up to 4 spaces or 1 tab.
+    pub fn outdent_selection(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let sel = self.tabs[tab_idx].view.primary();
+        let Some((_, _, byte_start, byte_end)) = self.selected_line_span(id, sel) else {
+            return;
+        };
+        let Ok(raw) = self.kernel.read_bytes(id, None, byte_start..byte_end) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return;
+        };
+        let has_trailing_nl = text.ends_with('\n');
+        let raw_lines: Vec<&str> = text.split('\n').collect();
+        let effective_len = if has_trailing_nl {
+            raw_lines.len().saturating_sub(1)
+        } else {
+            raw_lines.len()
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut removed_any = false;
+        for (i, line) in raw_lines[..effective_len].iter().enumerate() {
+            let trimmed = if let Some(rest) = line.strip_prefix('\t') {
+                removed_any = true;
+                rest
+            } else {
+                let spaces = line.bytes().take(4).take_while(|b| *b == b' ').count();
+                if spaces > 0 {
+                    removed_any = true;
+                }
+                &line[spaces..]
+            };
+            out.push_str(trimmed);
+            if i + 1 < effective_len || has_trailing_nl {
+                out.push('\n');
+            }
+        }
+        if !removed_any {
+            return;
+        }
+        let new_len = out.len();
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: byte_start..byte_end,
+                    bytes: out.into_bytes(),
+                },
+            )
+            .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            if sel.is_empty() {
+                tab.view.set_caret(byte_start);
+            } else {
+                tab.view.selections = vec![Selection {
+                    anchor: byte_start,
+                    focus: byte_start + new_len,
+                }];
+            }
+            tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
+        }
+    }
+
+    /// Transforms the active selection (or current line if no selection) to uppercase or lowercase.
+    pub fn transform_selection_case(&mut self, upper: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let sel = self.tabs[tab_idx].view.primary();
+        let range = if !sel.is_empty() {
+            sel.start()..sel.end()
+        } else if let Some((_, _, s, e)) = self.selected_line_span(id, sel) {
+            s..e
+        } else {
+            return;
+        };
+        let Ok(raw) = self.kernel.read_bytes(id, None, range.clone()) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return;
+        };
+        let transformed = if upper {
+            text.to_uppercase()
+        } else {
+            text.to_lowercase()
+        };
+        let new_len = transformed.len();
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: range.clone(),
+                    bytes: transformed.into_bytes(),
+                },
+            )
+            .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.selections = vec![Selection {
+                anchor: range.start,
+                focus: range.start + new_len,
+            }];
+            tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
+        }
+    }
+
+    /// Sorts selected lines (or entire buffer if no selection and <= 2 MiB) ascending or descending.
+    pub fn sort_lines(&mut self, ascending: bool) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let Ok(info) = self.kernel.buffer_info(id) else {
+            return;
+        };
+        let sel = self.tabs[tab_idx].view.primary();
+        let (byte_start, byte_end) = if !sel.is_empty() {
+            let Some((_, _, s, e)) = self.selected_line_span(id, sel) else {
+                return;
+            };
+            (s, e)
+        } else if info.byte_len <= 2 * 1024 * 1024 {
+            (0, info.byte_len)
+        } else {
+            self.status_message = "Select lines to sort on >2 MiB files".to_owned();
+            return;
+        };
+        let Ok(raw) = self.kernel.read_bytes(id, None, byte_start..byte_end) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return;
+        };
+        let has_trailing_nl = text.ends_with('\n');
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if has_trailing_nl {
+            lines.pop();
+        }
+        lines.sort_by(|a, b| {
+            let ord = a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b));
+            if ascending { ord } else { ord.reverse() }
+        });
+        let mut out = lines.join("\n");
+        if has_trailing_nl {
+            out.push('\n');
+        }
+        let new_len = out.len();
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: byte_start..byte_end,
+                    bytes: out.into_bytes(),
+                },
+            )
+            .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.selections = vec![Selection {
+                anchor: byte_start,
+                focus: byte_start + new_len,
+            }];
+            tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
+            self.status_message = if ascending {
+                "Sorted lines ascending".to_owned()
+            } else {
+                "Sorted lines descending".to_owned()
+            };
+        }
+    }
+
+    /// Trims trailing spaces/tabs from every line in the active buffer (<= 4 MiB).
+    pub fn trim_trailing_whitespace(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let Ok(info) = self.kernel.buffer_info(id) else {
+            return;
+        };
+        if info.byte_len > 4 * 1024 * 1024 {
+            self.status_message = "Trim trailing whitespace skipped on >4 MiB file".to_owned();
+            return;
+        }
+        let Ok(raw) = self.kernel.read_bytes(id, None, 0..info.byte_len) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return;
+        };
+        let has_trailing_nl = text.ends_with('\n');
+        let raw_lines: Vec<&str> = text.split('\n').collect();
+        let effective_len = if has_trailing_nl {
+            raw_lines.len().saturating_sub(1)
+        } else {
+            raw_lines.len()
+        };
+        let mut out = String::with_capacity(text.len());
+        for (i, line) in raw_lines[..effective_len].iter().enumerate() {
+            let (clean, cr) = if let Some(s) = line.strip_suffix('\r') {
+                (s, "\r")
+            } else {
+                (*line, "")
+            };
+            out.push_str(clean.trim_end_matches([' ', '\t']));
+            out.push_str(cr);
+            if i + 1 < effective_len || has_trailing_nl {
+                out.push('\n');
+            }
+        }
+        if out == text {
+            self.status_message = "No trailing whitespace found".to_owned();
+            return;
+        }
+        let new_len = out.len();
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: 0..info.byte_len,
+                    bytes: out.into_bytes(),
+                },
+            )
+            .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.normalize_selections(new_len);
+            tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
+            self.status_message = "Trimmed trailing whitespace".to_owned();
+        }
+    }
+
+    /// Joins the active line with the following line (or joins all selected lines) with a single space.
+    pub fn join_lines(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let Ok(info) = self.kernel.buffer_info(id) else {
+            return;
+        };
+        let sel = self.tabs[tab_idx].view.primary();
+        let Some((start_line, mut end_line, byte_start, _)) = self.selected_line_span(id, sel)
+        else {
+            return;
+        };
+        if start_line == end_line && end_line + 1 < info.line_count {
+            end_line += 1;
+        }
+        let byte_end = if end_line + 1 < info.line_count {
+            self.kernel
+                .pos_to_byte(
+                    id,
+                    TextPosition {
+                        line: (end_line + 1) as u32,
+                        col: 0,
+                    },
+                    PositionEncoding::Utf8Bytes,
+                )
+                .unwrap_or(info.byte_len)
+        } else {
+            info.byte_len
+        };
+        let Ok(raw) = self.kernel.read_bytes(id, None, byte_start..byte_end) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return;
+        };
+        let has_trailing_nl = text.ends_with('\n');
+        let raw_lines: Vec<&str> = text.split('\n').collect();
+        let effective_len = if has_trailing_nl {
+            raw_lines.len().saturating_sub(1)
+        } else {
+            raw_lines.len()
+        };
+        let mut joined = String::with_capacity(text.len());
+        for (i, line) in raw_lines[..effective_len].iter().enumerate() {
+            let clean = line.trim_end_matches('\r');
+            if i == 0 {
+                joined.push_str(clean.trim_end());
+            } else {
+                let t = clean.trim();
+                if !t.is_empty() {
+                    if !joined.is_empty() {
+                        joined.push(' ');
+                    }
+                    joined.push_str(t);
+                }
+            }
+        }
+        if has_trailing_nl {
+            joined.push('\n');
+        }
+        let new_caret = byte_start + joined.trim_end_matches('\n').len();
+        if self
+            .kernel
+            .apply_edit(
+                id,
+                EditOp::ReplaceBytes {
+                    range: byte_start..byte_end,
+                    bytes: joined.into_bytes(),
+                },
+            )
+            .is_ok()
+        {
+            let tab = &mut self.tabs[tab_idx];
+            tab.view.set_caret(new_caret);
+            tab.view.record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
+            self.schedule_recovery_flush(id);
+        }
+    }
+
+    /// Collapses all expanded folders in the Explorer sidebar (keeping workspace root open).
+    pub fn collapse_all_explorer_folders(&mut self) {
+        self.expanded_dirs.clear();
+        self.expanded_dirs.insert(self.workspace_root.clone());
+        self.rebuild_explorer_rows();
     }
 
     /// Moves all carets horizontally via `prev_char_boundary` / `next_char_boundary`.
@@ -1597,6 +2499,60 @@ impl Workbench {
         let Some(id) = self.active_tab().map(|t| t.buffer_id) else {
             return;
         };
+        if !self.find.case_sensitive
+            && !self.kernel.is_file_backed(id).unwrap_or(false)
+            && let Ok(info) = self.kernel.buffer_info(id)
+            && let Ok(bytes) = self.kernel.read_bytes(id, None, 0..info.byte_len)
+        {
+            let q_lower: Vec<u8> = query.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            let find_from = |from: usize, to: usize| -> Option<usize> {
+                if q_lower.is_empty() || to < from + q_lower.len() {
+                    return None;
+                }
+                let mut p = from;
+                while p + q_lower.len() <= to {
+                    if bytes[p..p + q_lower.len()]
+                        .iter()
+                        .zip(&q_lower)
+                        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                    {
+                        return Some(p);
+                    }
+                    p += 1;
+                }
+                None
+            };
+            let found = find_from(start_offset.min(bytes.len()), bytes.len()).or_else(|| {
+                if wrap {
+                    find_from(0, start_offset.min(bytes.len()))
+                } else {
+                    None
+                }
+            });
+            self.pending_search = None;
+            self.find.searching = false;
+            if let Some(offset) = found {
+                self.find.last_match_offset = Some(offset);
+                let status = self.compute_time_budgeted_match_status(id, offset, &query, false);
+                self.find.status = Some(status);
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.buffer_id == id) {
+                    tab.view.selections = vec![Selection {
+                        anchor: offset,
+                        focus: offset.saturating_add(query.len()),
+                    }];
+                    if let Ok(pos) =
+                        self.kernel
+                            .byte_to_pos(id, offset, PositionEncoding::Utf8Bytes)
+                    {
+                        tab.view.scroll_line = (pos.line as usize).saturating_sub(4);
+                    }
+                }
+            } else {
+                self.find.last_match_offset = None;
+                self.find.status = Some("No matches".to_owned());
+            }
+            return;
+        }
         match self.runtime.search_buffer_async(
             &mut self.kernel,
             id,
@@ -2475,6 +3431,16 @@ impl Workbench {
             "edit.duplicateLine" => self.duplicate_active_line(),
             "edit.moveLineUp" => self.move_active_line(true),
             "edit.moveLineDown" => self.move_active_line(false),
+            "edit.toggleComment" => self.toggle_line_comment(),
+            "edit.indent" => self.indent_selection(),
+            "edit.outdent" => self.outdent_selection(),
+            "edit.transformUpper" => self.transform_selection_case(true),
+            "edit.transformLower" => self.transform_selection_case(false),
+            "edit.sortLinesAsc" => self.sort_lines(true),
+            "edit.sortLinesDesc" => self.sort_lines(false),
+            "edit.trimTrailingWhitespace" => self.trim_trailing_whitespace(),
+            "edit.joinLines" => self.join_lines(),
+            "explorer.collapseAll" => self.collapse_all_explorer_folders(),
             "edit.undo" => self.undo(),
             "edit.redo" => self.redo(),
             "view.toggleSidebar" => self.layout.toggle_sidebar(),
@@ -2636,6 +3602,7 @@ impl Workbench {
                         recovery_doc_id: doc_id,
                         recovery_snapshot_path: None,
                         pending_recovery: pending_rec,
+                        syntax_cache: syntax::SyntaxStateCache::new(),
                     });
                     self.active_tab = self.tabs.len() - 1;
                     self.status_message = if has_rec {
@@ -2739,7 +3706,13 @@ impl Workbench {
                 Some(Ok(Some(offset))) => {
                     self.find.searching = false;
                     self.find.last_match_offset = Some(offset);
-                    self.find.status = Some(format!("Match at byte {offset}"));
+                    let status_text = self.compute_time_budgeted_match_status(
+                        buf_id,
+                        offset,
+                        &self.find.query,
+                        self.find.case_sensitive,
+                    );
+                    self.find.status = Some(status_text);
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.buffer_id == buf_id) {
                         let end = offset.saturating_add(self.find.query.len());
                         tab.view.selections = vec![Selection {
@@ -2810,6 +3783,127 @@ impl Workbench {
         rel.components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// Returns clickable breadcrumb entries `(label, Option<directory_path>)` for the active file.
+    /// Parent folder segments carry `Some(dir_path)` so clicking reveals that folder in Explorer.
+    #[must_use]
+    pub fn active_breadcrumb_entries(&self) -> Vec<(String, Option<PathBuf>)> {
+        let Some(info) = self.active_buffer_info() else {
+            return Vec::new();
+        };
+        let Some(path) = info.path else {
+            return vec![(info.name, None)];
+        };
+        let (base, rel) = match path.strip_prefix(&self.workspace_root) {
+            Ok(r) => (self.workspace_root.clone(), r),
+            Err(_) => (PathBuf::new(), path.as_path()),
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let mut out = Vec::with_capacity(parts.len());
+        let mut accum = base;
+        for (idx, part) in parts.iter().enumerate() {
+            accum = accum.join(part);
+            let is_dir = idx + 1 < parts.len();
+            out.push((part.clone(), is_dir.then(|| accum.clone())));
+        }
+        out
+    }
+
+    /// Opens the Explorer sidebar and expands all ancestor directories down to `dir`.
+    pub fn reveal_dir_in_explorer(&mut self, dir: &Path) {
+        self.layout.active_activity = ActivityView::Explorer;
+        self.layout.sidebar_visible = true;
+        if let Ok(rel) = dir.strip_prefix(&self.workspace_root) {
+            let mut accum = self.workspace_root.clone();
+            self.expanded_dirs.insert(accum.clone());
+            for comp in rel.components() {
+                accum = accum.join(comp);
+                self.expanded_dirs.insert(accum.clone());
+            }
+        } else {
+            self.expanded_dirs.insert(dir.to_path_buf());
+        }
+        self.rebuild_explorer_rows();
+    }
+
+    /// Formats a human-readable Find match status (`"3 of 14 · Ln X, Col Y"` or `"Ln X, Col Y"`),
+    /// using a strict 12 ms wall-clock budget (and 10,000 match cap) so Find never stalls even on
+    /// huge files.
+    #[must_use]
+    pub fn compute_time_budgeted_match_status(
+        &self,
+        buf_id: BufferId,
+        match_offset: usize,
+        query: &str,
+        case_sensitive: bool,
+    ) -> String {
+        let loc = self
+            .kernel
+            .byte_to_pos(buf_id, match_offset, PositionEncoding::Utf8Bytes)
+            .map(|p| format!("Ln {}, Col {}", p.line + 1, p.col + 1))
+            .unwrap_or_else(|_| format!("byte {match_offset}"));
+        if query.is_empty() || self.kernel.is_file_backed(buf_id).unwrap_or(false) {
+            return loc;
+        }
+        let Ok(info) = self.kernel.buffer_info(buf_id) else {
+            return loc;
+        };
+        if info.byte_len == 0 {
+            return loc;
+        }
+        let Ok(bytes) = self.kernel.read_bytes(buf_id, None, 0..info.byte_len) else {
+            return loc;
+        };
+        let deadline = Instant::now() + std::time::Duration::from_millis(12);
+        const MAX_COUNT: usize = 10_000;
+        let q_bytes = query.as_bytes();
+        let q_lower: Vec<u8> = if case_sensitive {
+            Vec::new()
+        } else {
+            q_bytes.iter().map(u8::to_ascii_lowercase).collect()
+        };
+        let mut total = 0usize;
+        let mut current_idx = 0usize;
+        let mut pos = 0usize;
+        let mut budget_hit = false;
+        while pos + q_bytes.len() <= bytes.len() {
+            if total.is_multiple_of(128) && Instant::now() >= deadline {
+                budget_hit = true;
+                break;
+            }
+            let matched = if case_sensitive {
+                &bytes[pos..pos + q_bytes.len()] == q_bytes
+            } else {
+                bytes[pos..pos + q_bytes.len()]
+                    .iter()
+                    .zip(&q_lower)
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            };
+            if matched {
+                total += 1;
+                if pos == match_offset {
+                    current_idx = total;
+                }
+                if total >= MAX_COUNT {
+                    budget_hit = true;
+                    break;
+                }
+                pos += q_bytes.len().max(1);
+            } else {
+                pos += 1;
+            }
+        }
+        if budget_hit {
+            format!("{loc} ({total}+)")
+        } else if current_idx > 0 {
+            format!("{current_idx} of {total} · {loc}")
+        } else {
+            format!("{total} matches · {loc}")
+        }
     }
 
     /// Selects a panel tab and ensures the bottom panel is visible.

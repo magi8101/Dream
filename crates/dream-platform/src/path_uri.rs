@@ -84,7 +84,8 @@ impl WorkspacePath {
             if !s.starts_with('/') {
                 return Err(PathError::NotAbsolute(self.0.clone()));
             }
-            url::Url::parse(&format!("file://{s}"))
+            let encoded = percent_encode_path(s);
+            url::Url::parse(&format!("file://{encoded}"))
                 .map_err(|_| PathError::InvalidFileUrl(s.to_owned()))
         }
     }
@@ -103,7 +104,44 @@ impl WorkspacePath {
             if url.scheme() != "file" {
                 return Err(PathError::InvalidFileUrl(url.as_str().to_owned()));
             }
-            Ok(Self(PathBuf::from(url.path())))
+            let decoded = percent_decode_path(url.path())
+                .ok_or_else(|| PathError::InvalidFileUrl(url.as_str().to_owned()))?;
+            Ok(Self(PathBuf::from(decoded)))
         }
     }
+}
+
+/// Percent-encodes a POSIX path for `file://` URLs (preserves `/` separators and unreserved chars).
+#[allow(dead_code)]
+pub(crate) fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Decodes percent-encoded bytes from a `file://` URL path back into a UTF-8 path string.
+#[allow(dead_code)]
+pub(crate) fn percent_decode_path(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }

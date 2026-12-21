@@ -69,16 +69,7 @@ enum LaunchMode {
 }
 
 fn has_graphical_display() -> bool {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        let x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        wayland || x11
-    }
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    {
-        true
-    }
+    dream_sdk::platform::probe_display().is_graphical()
 }
 
 fn resolve_launch_mode(raw_args: &[OsString], has_display: bool) -> LaunchMode {
@@ -226,6 +217,15 @@ fn main() {
             workspace_root,
             files: initial_files,
         } => {
+            if let dream_sdk::platform::DisplayState::Headless { reason } =
+                dream_sdk::platform::probe_display()
+            {
+                eprintln!(
+                    "dream: --gui requested, but no graphical display is reachable ({reason}).\nRun `dream -nw` (or omit `--gui`) for terminal mode."
+                );
+                std::process::exit(1);
+            }
+            dream_sdk::platform::hydrate_macos_login_path();
             run_gui(workspace_root, initial_files);
         }
     }

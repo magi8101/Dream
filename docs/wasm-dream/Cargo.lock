@@ -22,14 +22,14 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "comp-csv"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "csv",
 ]
 
 [[package]]
 name = "comp-data"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "serde_json",
  "toml",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "comp-markdown"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "pulldown-cmark",
 ]
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "dream-buffer"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "dream-platform",
  "encoding_rs",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "dream-kernel"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "dream-buffer",
  "dream-platform",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "dream-platform"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "rustix",
  "url",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "dream-sdk"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "dream-buffer",
  "dream-kernel",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "dream-wasm-demo"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "comp-csv",
  "comp-data",

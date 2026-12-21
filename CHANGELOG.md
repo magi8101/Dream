@@ -2,6 +2,33 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.5] - 2026-12-21
+
+### Added — Syntax Highlighting, Welcome Screen, VS Code Editing Ergonomics, Platform Hardening & SDK Upgrades
+- **`O(viewport)` Pure-Rust Syntax Highlighting (`dream-workbench`, `dream-ui`):**
+  - Zero-dependency, `#![forbid(unsafe_code)]` tokenizer for **13 languages** (Rust, JavaScript, TypeScript, Python, JSON, TOML, Markdown, C, C++, Go, Shell, HTML/Astro/SVG, CSS) with VS Code Dark+ / Light+ token palettes.
+  - Uses 64-line checkpointed `SyntaxStateCache` + bounded 64 KiB lookback for `>64 MiB` paged files, accurately tracking nested Rust block comments (`/* /* */ */`), Rust raw strings (`r##"..."##`), Python raw/triple-quoted strings, JS/TS regex-vs-division and nested template `${ ... }`, non-nested C/C++/Go block comments, Markdown fence lengths, and HTML comments, with automatic shape-cache `style_hash` invalidation on edits.
+- **Welcome Screen, Persisted Recent Files & Find/Breadcrumb Polish (`dream-workbench`, `dream-ui`):**
+  - Two-column Welcome view with OS-aware shortcuts (`Cmd` on macOS, `Ctrl` on Linux/Windows), `Toggle Terminal`, and clickable Recent Files persisted in `session.conf` (`0600` on Unix, capped at 10 entries / 512 bytes per path) with a `Clear` button.
+  - Clickable breadcrumbs revealing parent directories in the Explorer, plus a time-budgeted Find match counter (12 ms budget / 10,000 match cap, `"3 of 14 · Ln X, Col Y"`) and **`Aa`** case-sensitive toggle.
+- **VS Code Commands, Codicon SVGs, Open Editors Popover & Hover Polish (`dream-workbench`, `dream-ui`):**
+  - Added everyday commands & shortcuts: `Ctrl+/` (`ToggleComment`), auto-indent `Enter`, `Tab`/`Shift+Tab` indent/outdent, smart auto-closing pairs (selection wrap, type-over, backspace pair-delete, suppressed inside strings/comments), `Transform to Uppercase/Lowercase`, `Sort Lines Asc/Desc`, `Trim Trailing Whitespace`, `Join Lines`, `Explorer: Collapse Folders`, `File: Save All`, and `File: Revert File`.
+  - Upgraded to crisp Codicon SVGs across tabs, file types, dirty dot, and close buttons; added a responsive scrollable **Open Editors** popover (`N ▾`) with per-tab close and `Close All`; added live hover highlights for Explorer rows, editor lines, and gutter line numbers.
+- **`dream-platform` Cross-OS Primitives (`dream-platform`):**
+  - Added `DreamDirs::resolve()`, `ensure_private_dir()` (`0o700` on Unix), `probe_display() -> DisplayState`, `HostArch`, 500 ms timeout-capped `hydrate_macos_login_path()` (wired into macOS GUI startup), `wasm32` percent-encoded `file://` URIs, and disk-verified Unix `default_shell()`.
+- **`dream-sdk` `v0.5.5` Facade & Optional `readers` Feature (`dream-sdk`):**
+  - Bumped `SDK_API_VERSION` to `(0, 5, 5)` and unified all workspace crate versions to `0.5.5`.
+  - Added optional `features = ["readers"]` exposing `dream_sdk::readers::{markdown, csv, data}` (native + `wasm32`) and `dream_sdk::readers::pdf` (native), re-exported `MAX_RECOVERY_JOURNAL_BYTES` in `dream_sdk::buffer::recovery`, and added `HostArch`, `HostOs`, `DisplayState`, `DreamDirs`, `probe_display`, and `ensure_private_dir` to `dream_sdk::prelude`.
+
+### Fixed — Editor Caret Accuracy, Security, Display Probing, Paged Buffer API & WASM Memory
+- **Editor Click-to-Caret & Edit Offset Drift (`dream-ui`):** Resolved exact `line_start` / `line_end_raw` per visible row via `kernel.pos_to_byte(bid, TextPosition { line, col: 0 }, Utf8Bytes)` instead of summing newline-stripped line lengths, fixing edits landing on the wrong offset on lines below row 0.
+- **Tab-Close Focus Steal (`dream-workbench`):** Closing a tab to the left of the active tab now decrements `active_tab` instead of jumping focus.
+- **Scoped `TrustToken` PATH-Hijack & Env-Injection Hardening (`dream-platform`):** `mint_scoped` now resolves the canonical executable path fresh per mint (supporting `rustup` shim updates) and blocks `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, and `DYLD_*` overrides on scoped commands only (unscoped interactive terminals retain full environment freedom).
+- **Headless `--gui` Hang & Stale Wayland/X11 Socket Fallback (`dream-platform`, `dream-ui`):** `probe_display()` verifies the compositor socket actually exists on Linux so stale `WAYLAND_DISPLAY` auto-falls back to `-nw`, and `--gui` on headless systems exits `1` with a clear diagnostic instead of hanging.
+- **Windows Atomic Save Sharing-Violation Retries (`dream-platform`):** `fs::rename` retries up to 3× (15/30/45 ms) strictly on Windows raw OS error codes `32` (`ERROR_SHARING_VIOLATION`) and `33` (`ERROR_LOCK_VIOLATION`) without masking ACL `PermissionDenied` errors.
+- **Paged-Buffer (`>64 MiB`) Silent-Empty APIs (`dream-buffer`, `dream-sdk`):** `EditBuffer::decoded_utf8()` now returns `None` for disk-backed buffers even after `allow_large_file_editing()`, and new `try_snapshot()`, `try_chunks()`, and `try_raw_bytes()` return `Err(BufferError::PagedBufferUnsupported)` instead of silently returning empty data.
+- **WASM Demo Snapshot Memory Leak (`docs/wasm-dream`):** `DreamWasm::generate_large_buffer` now releases retained snapshots from the replaced buffer and caps snapshot retention at 32.
+
 ## [0.5.4] - 2026-12-20
 
 ### Fixed — macOS Text Rendering & Native Navigation Hotfix

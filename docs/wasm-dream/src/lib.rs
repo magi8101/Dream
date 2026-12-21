@@ -61,7 +61,7 @@ fn main() -> Result<(), KernelError> {
 }
 ";
 
-const INITIAL_BINARY: &[u8] = b"\x7fELF\x02\x01\x01\x00DREAM-v0.5.1\x00\xff\xfe\x00raw-bytes-safe\x00\xde\xad\xbe\xefzero-U+FFFD-corruption!\x00\x01\x02\x03\x04\x05\x06\x07\x08";
+const INITIAL_BINARY: &[u8] = b"\x7fELF\x02\x01\x01\x00DREAM-v0.5.5\x00\xff\xfe\x00raw-bytes-safe\x00\xde\xad\xbe\xefzero-U+FFFD-corruption!\x00\x01\x02\x03\x04\x05\x06\x07\x08";
 
 const INITIAL_LARGE_PLACEHOLDER: &str = "\
 2026-12-17T08:00:00Z [INFO] Click 'Generate 8 MiB Buffer in WASM' above to populate a real 8 MiB ByteRope inside dream-kernel.
@@ -434,6 +434,9 @@ impl DreamWasm {
         if let Some(old_id) = self.buffers.remove("large") {
             let _ = self.kernel.close_buffer(old_id);
         }
+        // Release any retained snapshots from the previous large buffer so repeated
+        // clicks never leak 8–16 MiB `Arc<ByteRope>` roots in WASM linear memory.
+        self.snapshots.remove("large");
         let Ok(id) = self
             .kernel
             .open_buffer(BufferSource::from_bytes("large_8mb.log", &data))
@@ -456,10 +459,11 @@ impl DreamWasm {
             .snapshot_buffer(id)
             .map(|s| {
                 let rev = s.rev.0;
-                self.snapshots
-                    .entry("large".to_owned())
-                    .or_default()
-                    .push(s);
+                let entry = self.snapshots.entry("large".to_owned()).or_default();
+                if entry.len() >= 32 {
+                    entry.remove(0);
+                }
+                entry.push(s);
                 rev
             })
             .unwrap_or(0);

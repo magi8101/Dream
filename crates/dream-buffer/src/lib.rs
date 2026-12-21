@@ -419,6 +419,10 @@ impl EditBuffer {
     }
 
     /// Returns an immutable, `Send + Sync` snapshot in **O(1)** time (`Arc::clone`).
+    ///
+    /// Note: on `>64 MiB` disk-paged buffers (`self.is_file_backed() == true`), the
+    /// in-memory `ByteRope` is empty; prefer [`Self::try_snapshot`] to receive an
+    /// explicit [`BufferError::PagedBufferUnsupported`] instead of an empty snapshot.
     #[must_use]
     pub fn snapshot(&self) -> BufferSnapshot {
         BufferSnapshot {
@@ -427,10 +431,32 @@ impl EditBuffer {
         }
     }
 
+    /// Fallible counterpart to [`Self::snapshot`] that refuses disk-paged (`>64 MiB`)
+    /// buffers with [`BufferError::PagedBufferUnsupported`] instead of returning an
+    /// empty snapshot.
+    pub fn try_snapshot(&self) -> Result<BufferSnapshot, BufferError> {
+        if self.is_file_backed() {
+            return Err(BufferError::PagedBufferUnsupported);
+        }
+        Ok(self.snapshot())
+    }
+
     /// Streams leaf byte chunks (up to 4 KiB each) with zero allocation.
+    ///
+    /// Note: on `>64 MiB` disk-paged buffers (`self.is_file_backed() == true`), the
+    /// in-memory `ByteRope` is empty; prefer [`Self::try_chunks`] or [`Self::slice_bytes`].
     #[must_use]
     pub fn chunks(&self) -> ChunkIter<'_> {
         self.rope.chunks()
+    }
+
+    /// Fallible counterpart to [`Self::chunks`] that refuses disk-paged (`>64 MiB`)
+    /// buffers with [`BufferError::PagedBufferUnsupported`] instead of yielding zero chunks.
+    pub fn try_chunks(&self) -> Result<ChunkIter<'_>, BufferError> {
+        if self.is_file_backed() {
+            return Err(BufferError::PagedBufferUnsupported);
+        }
+        Ok(self.chunks())
     }
 
     /// Returns `true` if this buffer is backed by a lazy disk-paged file (`>256 MiB`)
@@ -510,9 +536,22 @@ impl EditBuffer {
     }
 
     /// Materializes all buffer bytes into a contiguous `Vec<u8>`.
+    ///
+    /// Note: on `>64 MiB` disk-paged buffers (`self.is_file_backed() == true`), the
+    /// in-memory `ByteRope` is empty; prefer [`Self::try_raw_bytes`] or [`Self::slice_bytes`].
     #[must_use]
     pub fn raw_bytes(&self) -> Vec<u8> {
         self.rope.to_bytes()
+    }
+
+    /// Fallible counterpart to [`Self::raw_bytes`] that refuses disk-paged (`>64 MiB`)
+    /// buffers with [`BufferError::PagedBufferUnsupported`] instead of returning an
+    /// empty `Vec`.
+    pub fn try_raw_bytes(&self) -> Result<Vec<u8>, BufferError> {
+        if self.is_file_backed() {
+            return Err(BufferError::PagedBufferUnsupported);
+        }
+        Ok(self.raw_bytes())
     }
 
     /// Returns the underlying rope root pointer (for verifying O(1) snapshot sharing).
@@ -700,10 +739,13 @@ impl EditBuffer {
         self.disk_fingerprint = fp;
     }
 
-    /// Returns the decoded UTF-8 string if the buffer is [`Editability::EditableText`].
+    /// Returns the decoded UTF-8 string if the buffer is in-memory [`Editability::EditableText`].
+    ///
+    /// Returns `None` for disk-paged (`>64 MiB`) buffers even after [`Self::allow_large_file_editing`]
+    /// so callers never silently receive an empty string or materialize multi-GiB files in RAM.
     #[must_use]
     pub fn decoded_utf8(&self) -> Option<String> {
-        if self.editability != Editability::EditableText {
+        if self.is_file_backed() || self.editability != Editability::EditableText {
             return None;
         }
         decode_bytes_lossless(self.charset, &self.rope.to_bytes()).ok()
@@ -1906,10 +1948,37 @@ mod tests {
         );
 
         // Piece-Table F5 opt-in: >64 MiB / 300 MiB files can now be edited with OOM safety!
-        // Recovery snapshots remain refused on file-backed buffers.
+        // Recovery snapshots and in-memory-only APIs remain explicitly refused on file-backed buffers.
+        assert_eq!(
+            buf.try_snapshot().unwrap_err(),
+            BufferError::PagedBufferUnsupported
+        );
+        assert_eq!(
+            buf.try_raw_bytes().unwrap_err(),
+            BufferError::PagedBufferUnsupported
+        );
+        assert!(matches!(
+            buf.try_chunks(),
+            Err(BufferError::PagedBufferUnsupported)
+        ));
+        assert_eq!(buf.decoded_utf8(), None);
         assert!(recovery::write_snapshot(dir.path(), "big", Some(&big), &buf).is_err());
         buf.allow_large_file_editing();
         assert_eq!(buf.editability(), Editability::EditableText);
+        // Even after unlocking editing, decoded_utf8() and try_* must NOT silently return empty!
+        assert_eq!(buf.decoded_utf8(), None);
+        assert_eq!(
+            buf.try_snapshot().unwrap_err(),
+            BufferError::PagedBufferUnsupported
+        );
+        assert_eq!(
+            buf.try_raw_bytes().unwrap_err(),
+            BufferError::PagedBufferUnsupported
+        );
+        assert!(matches!(
+            buf.try_chunks(),
+            Err(BufferError::PagedBufferUnsupported)
+        ));
 
         // Select-all-delete on 300 MiB + Undo must work in O(1) RAM via Piece::Disk undo!
         buf.commit_transaction(
