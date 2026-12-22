@@ -42,6 +42,8 @@ GENERAL OPTIONS:
     -h, --help              Print this help (use `dream -nw --help` for full TUI keybindings)
     -V, --version           Print version and dream-kernel ABI version
         --update            Download and install the latest unified `dream` GitHub Release
+        --install-desktop   Register user app launcher, icon & 'Open with Dream' context menu
+        --uninstall-desktop Remove user app launcher, icon & 'Open with Dream' context menu
         --                  End of options (allows filenames starting with '-')
 
 TERMINAL (TUI) OPTIONS (auto-select embedded TUI mode):
@@ -58,6 +60,8 @@ TERMINAL (TUI) OPTIONS (auto-select embedded TUI mode):
 enum LaunchMode {
     Help,
     Version,
+    InstallDesktop { force: bool },
+    UninstallDesktop,
     UnknownOption(String),
     Tui {
         forwarded_args: Vec<OsString>,
@@ -114,6 +118,13 @@ fn resolve_launch_mode(raw_args: &[OsString], has_display: bool) -> LaunchMode {
                         continue;
                     }
                     return LaunchMode::Version;
+                }
+                "--install-desktop" => {
+                    let force = raw_args.iter().any(|a| a == "--force");
+                    return LaunchMode::InstallDesktop { force };
+                }
+                "--uninstall-desktop" => {
+                    return LaunchMode::UninstallDesktop;
                 }
                 "--hex"
                 | "--no-explorer"
@@ -193,6 +204,52 @@ fn main() {
                 "dream {} (GPUI desktop + embedded dream-tui, dream-kernel ABI {maj}.{min}.{pat})",
                 DREAM_VERSION
             );
+        }
+        LaunchMode::InstallDesktop { force } => {
+            let exe = std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .unwrap_or_else(|_| PathBuf::from("dream"));
+            let spec = dream_sdk::platform::DesktopAppSpec::dream();
+            match dream_sdk::platform::install_desktop_integration(&spec, &exe, force) {
+                Ok(report) => {
+                    if report.skipped_headless {
+                        println!("dream: skipped desktop integration (headless environment).");
+                    } else {
+                        println!(
+                            "dream: installed desktop integration ({} item(s)):",
+                            report.touched.len()
+                        );
+                        for item in &report.touched {
+                            println!("  + {item}");
+                        }
+                    }
+                    for note in &report.notes {
+                        println!("  note: {note}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("dream: failed to install desktop integration: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        LaunchMode::UninstallDesktop => {
+            let spec = dream_sdk::platform::DesktopAppSpec::dream();
+            match dream_sdk::platform::uninstall_desktop_integration(&spec) {
+                Ok(report) => {
+                    println!(
+                        "dream: removed desktop integration ({} item(s)):",
+                        report.touched.len()
+                    );
+                    for item in &report.touched {
+                        println!("  - {item}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("dream: failed to uninstall desktop integration: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
         LaunchMode::UnknownOption(opt) => {
             eprintln!(
@@ -1290,6 +1347,20 @@ mod tests {
             resolve_launch_mode(&os(&[]), true),
             LaunchMode::Gui { ref files, .. } if files.is_empty()
         ));
+
+        // Desktop integration flags dispatch before GUI/TUI
+        assert_eq!(
+            resolve_launch_mode(&os(&["--install-desktop"]), false),
+            LaunchMode::InstallDesktop { force: false }
+        );
+        assert_eq!(
+            resolve_launch_mode(&os(&["--install-desktop", "--force"]), false),
+            LaunchMode::InstallDesktop { force: true }
+        );
+        assert_eq!(
+            resolve_launch_mode(&os(&["--uninstall-desktop"]), true),
+            LaunchMode::UninstallDesktop
+        );
 
         // Headless (no display) -> automatic fallback to embedded TUI
         assert_eq!(

@@ -61,7 +61,7 @@ fn main() -> Result<(), KernelError> {
 }
 ";
 
-const INITIAL_BINARY: &[u8] = b"\x7fELF\x02\x01\x01\x00DREAM-v0.5.5\x00\xff\xfe\x00raw-bytes-safe\x00\xde\xad\xbe\xefzero-U+FFFD-corruption!\x00\x01\x02\x03\x04\x05\x06\x07\x08";
+const INITIAL_BINARY: &[u8] = b"\x7fELF\x02\x01\x01\x00DREAM-v0.5.6\x00\xff\xfe\x00raw-bytes-safe\x00\xde\xad\xbe\xefzero-U+FFFD-corruption!\x00\x01\x02\x03\x04\x05\x06\x07\x08";
 
 const INITIAL_LARGE_PLACEHOLDER: &str = "\
 2026-12-17T08:00:00Z [INFO] Click 'Generate 8 MiB Buffer in WASM' above to populate a real 8 MiB ByteRope inside dream-kernel.

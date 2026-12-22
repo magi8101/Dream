@@ -63,7 +63,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
         <div class="install-body">
           <div class="sdk-code-head">
-            <span id="sdk-code-title">Compiles directly against dream-sdk v0.5.5</span>
+            <span id="sdk-code-title">Compiles directly against dream-sdk v0.5.6</span>
             <button type="button" class="mini-pill" id="sdk-copy-btn">Copy</button>
           </div>
           <pre class="sdk-pre"><code id="sdk-code-block"></code></pre>
@@ -134,7 +134,7 @@ assert_eq!(app.focus, FocusPane::Editor);`,
       title: 'Zero-cc wasm32-unknown-unknown build',
       code: `# Cargo.toml
 [dependencies]
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.5", default-features = false, features = [
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.6", default-features = false, features = [
     "core", "workspace", "extensibility"
 ] }
 

@@ -497,6 +497,16 @@ pub fn run_self_update_with_version(
         "Updated {binary_name} {current_tag} -> {latest_tag} ({})",
         exe_path.display()
     );
+    // Best-effort refresh of OS desktop integration (launcher icon + "Open with Dream").
+    // Never fails or rolls back an already-succeeded binary update.
+    if binary_name == "dream" {
+        let _ = Command::new(&exe_path)
+            .arg("--install-desktop")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     Ok(())
 }
 

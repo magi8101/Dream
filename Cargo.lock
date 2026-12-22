@@ -211,14 +211,14 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "comp-csv"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "csv",
 ]
 
 [[package]]
 name = "comp-data"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "serde_json",
  "toml",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "comp-lsp"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "dream-kernel",
  "dream-platform",
@@ -237,14 +237,14 @@ dependencies = [
 
 [[package]]
 name = "comp-markdown"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "pulldown-cmark",
 ]
 
 [[package]]
 name = "comp-pdf"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "lopdf",
 ]
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "dream-buffer"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "criterion",
  "dream-platform",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "dream-kernel"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "dream-buffer",
  "dream-platform",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "dream-platform"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "rustix",
  "tempfile",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "dream-sdk"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "comp-csv",
  "comp-data",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "dream-tui"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "comp-lsp",
  "crossterm",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "dream-workbench"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "dream-sdk",
  "serde",

@@ -65,9 +65,16 @@ EOF
 done
 
 if [ "$UNINSTALL" -eq 1 ]; then
+  if [ -x "$INSTALL_DIR/dream" ]; then
+    "$INSTALL_DIR/dream" --uninstall-desktop >/dev/null 2>&1 || true
+  fi
   rm -f "$INSTALL_DIR/dream"
   rm -f "$HOME/.local/share/applications/dream.desktop"
-  printf 'Removed %s/dream\n' "$INSTALL_DIR"
+  rm -f "$HOME/.local/share/icons/hicolor/scalable/apps/dream.svg"
+  rm -f "$HOME/.local/share/kio/servicemenus/dream.desktop"
+  rm -f "$HOME/.local/share/nautilus/scripts/Open with Dream"
+  rm -rf "$HOME/Applications/Dream.app" "$HOME/Library/Services/Open with Dream.workflow"
+  printf 'Removed %s/dream and desktop integration\n' "$INSTALL_DIR"
   exit 0
 fi
 
@@ -156,24 +163,8 @@ mkdir -p "$INSTALL_DIR"
 chmod 0755 "${TMP_DIR}/${ASSET}"
 mv -f "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/dream"
 
-# On Linux desktops, also register a user-level .desktop launcher so Dream appears in app menus
-if [ "$OS" = "linux" ] && [ -n "${HOME:-}" ]; then
-  APP_DIR="$HOME/.local/share/applications"
-  if [ -d "$APP_DIR" ] || [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-    mkdir -p "$APP_DIR"
-    cat > "${APP_DIR}/dream.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Dream
-Comment=Pure-Rust Desktop IDE & Terminal Editor
-Exec=${INSTALL_DIR}/dream %F
-Terminal=false
-Categories=Development;IDE;TextEditor;
-MimeType=text/plain;
-StartupNotify=true
-EOF
-  fi
-fi
+# Register user-scoped desktop launcher, icon & "Open with Dream" (auto-skips on headless SSH)
+"${INSTALL_DIR}/dream" --install-desktop >/dev/null 2>&1 || true
 
 # Add INSTALL_DIR to shell PATH idempotently when not already on PATH
 append_path_line() {

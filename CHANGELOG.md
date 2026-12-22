@@ -2,6 +2,22 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.6] - 2026-12-22
+
+### Added — Cross-OS Desktop Integration ("Open with Dream"), Git Branch Pill & Multi-Caret Editing Polish
+- **Cross-OS Zero-Privilege Desktop Integration (`dream-platform`, `dream-sdk`, `dream-ui`, `dream-tui`, installers):**
+  - Added `dream_platform::desktop` (`DesktopAppSpec`, `DesktopInstallReport`, `install_desktop_integration`, `uninstall_desktop_integration`, re-exported in `dream_sdk::platform`) plus unified CLI flags **`dream --install-desktop`** and **`dream --uninstall-desktop`**.
+  - **Windows (zero Admin):** Creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Dream.lnk` via `WScript.Shell` COM and registers exact user-scoped `HKCU\Software\Classes\{*,Directory,Directory\Background}\shell\Dream` (`"Open with Dream"`) entries; uninstall deletes only those exact 3 keys.
+  - **macOS (zero `sudo`):** Creates `~/Applications/Dream.app` (`Info.plist` with `CFBundleDocumentTypes` for files & folders + POSIX launcher + best-effort `lsregister`) and a Finder Quick Action (`~/Library/Services/Open with Dream.workflow`).
+  - **Linux (zero `sudo`):** Installs `~/.local/share/icons/hicolor/scalable/apps/dream.svg`, `~/.local/share/applications/dream.desktop` (`MimeType=text/plain;inode/directory;`), a Nautilus right-click script, and a KDE Dolphin ServiceMenu (auto-skips cleanly on headless SSH hosts unless `--force`).
+  - **Automatic for `dream --update` users:** `dream --update` runs `<new_binary> --install-desktop` best-effort right after replacing the binary (never failing an update), and `install.sh` / `install.ps1` delegate directly to `dream --install-desktop` / `--uninstall-desktop`.
+- **Zero-Dep Git Branch Status Pill (`dream-workbench`, `dream-ui`):**
+  - Reads `.git/HEAD` directly in pure Rust (handling standard repos, worktrees & submodules via `gitdir:` files, detached HEAD short SHAs, and nested subdirectories) and displays `⎇ <branch>` in the bottom-left status bar.
+- **Multi-Caret Move/Duplicate Lines, Bracket Jump & Sleek Tab/Status Polish (`dream-workbench`, `dream-ui`):**
+  - Upgraded `Alt+Up`/`Alt+Down` (`move_active_line`) and `Shift+Alt+Down` + new `Shift+Alt+Up` (`duplicate_active_lines`) to operate across all active carets as contiguous blocks with **single-step atomic undo**.
+  - Added **Jump to Matching Bracket (`Ctrl+Shift+\`)** using the shared `±8 KiB` bounded bracket matcher (`O(1)` even on 1 GiB files).
+  - Double-clicking empty space on the tab bar opens a new untitled tab; `Ctrl+=`/`Ctrl+-`/`Ctrl+0` zoom now clears the shape cache, updates the status bar with a clickable font-size pill (`14px` to reset), and persists immediately to `session.conf`.
+
 ## [0.5.5] - 2026-12-21
 
 ### Added — Syntax Highlighting, Welcome Screen, VS Code Editing Ergonomics, Platform Hardening & SDK Upgrades

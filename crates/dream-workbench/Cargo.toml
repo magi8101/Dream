@@ -12,7 +12,7 @@ keywords = ["editor", "ide", "workbench", "dream", "text-editor"]
 categories = ["text-editors", "development-tools"]
 
 [dependencies]
-dream-sdk = { version = "0.5.5", path = "../dream-sdk", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp"] }
+dream-sdk = { version = "0.5.6", path = "../dream-sdk", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp"] }
 serde.workspace = true
 
 [dev-dependencies]

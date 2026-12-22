@@ -30,21 +30,21 @@ irm https://magi8101.github.io/Dream/install.ps1 | iex
 - Adds the folder permanently to your **User `PATH`** and refreshes the current PowerShell session so `dream` works immediately.
 - Uninstall anytime: `& ([scriptblock]::Create((irm https://magi8101.github.io/Dream/install.ps1))) -Uninstall`.
 
-## Manual Prebuilt Releases (v0.5.5)
+## Manual Prebuilt Releases (v0.5.6)
 
-Prefer downloading directly without running a script? Grab the signed asset from [GitHub Releases](https://github.com/magi8101/Dream/releases/tag/v0.5.5) (broad Linux `glibc 2.35+`, macOS `11+`, and Windows ConPTY compatibility):
+Prefer downloading directly without running a script? Grab the signed asset from [GitHub Releases](https://github.com/magi8101/Dream/releases/tag/v0.5.6) (broad Linux `glibc 2.35+`, macOS `11+`, and Windows ConPTY compatibility):
 
 | Platform | Binary | Archive |
 |---|---|---|
-| Linux x86_64 (`glibc 2.35+`, Wayland + X11) | `dream-v0.5.5-x86_64-linux` | `.tar.gz` |
-| macOS Apple Silicon (`macOS 11+`, M1–M4) | `dream-v0.5.5-aarch64-macos` | `.tar.gz` |
-| macOS Intel (`macOS 11+`) | `dream-v0.5.5-x86_64-macos` | `.tar.gz` |
-| Windows x64 | `dream-v0.5.5-x86_64-windows.exe` | `.zip` |
+| Linux x86_64 (`glibc 2.35+`, Wayland + X11) | `dream-v0.5.6-x86_64-linux` | `.tar.gz` |
+| macOS Apple Silicon (`macOS 11+`, M1–M4) | `dream-v0.5.6-aarch64-macos` | `.tar.gz` |
+| macOS Intel (`macOS 11+`) | `dream-v0.5.6-x86_64-macos` | `.tar.gz` |
+| Windows x64 | `dream-v0.5.6-x86_64-windows.exe` | `.zip` |
 
 ### Verify Checksum Manually
 
 ```bash
-curl -fsSLO https://github.com/magi8101/Dream/releases/download/v0.5.5/SHA256SUMS.txt
+curl -fsSLO https://github.com/magi8101/Dream/releases/download/v0.5.6/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 

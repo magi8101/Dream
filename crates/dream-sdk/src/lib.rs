@@ -129,11 +129,12 @@ pub mod platform {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub use dream_platform::{
-        DisplayState, DreamDirs, NativeFs, SaveError, TrustError, TrustStatus, TrustToken,
-        TrustedCommand, TrustedSpawnError, atomic_write_bytes, atomic_write_chunks, default_shell,
-        ensure_private_dir, hydrate_macos_login_path, open_append_nofollow, open_shared_read,
-        probe_display, read_at_exact_or_eof, resolve_executable_in_path,
-        trusted_background_command,
+        DesktopAppSpec, DesktopInstallReport, DisplayState, DreamDirs, NativeFs, SaveError,
+        TrustError, TrustStatus, TrustToken, TrustedCommand, TrustedSpawnError, atomic_write_bytes,
+        atomic_write_chunks, default_shell, ensure_private_dir, hydrate_macos_login_path,
+        install_desktop_integration, open_append_nofollow, open_shared_read, probe_display,
+        read_at_exact_or_eof, resolve_executable_in_path, trusted_background_command,
+        uninstall_desktop_integration,
     };
 }
 
@@ -188,7 +189,7 @@ pub mod readers {
 }
 
 /// Semantic version of the `dream-sdk` API `(major, minor, patch)`.
-pub const SDK_API_VERSION: (u32, u32, u32) = (0, 5, 5);
+pub const SDK_API_VERSION: (u32, u32, u32) = (0, 5, 6);
 
 /// Everyday imports for building editors, GUIs, and developer tools with `dream-sdk`.
 pub mod prelude {

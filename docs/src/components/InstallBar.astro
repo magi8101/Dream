@@ -9,10 +9,10 @@ const tag = `v${version}`;
       <div class="changelog-col">
         <h2>What shipped in {tag}</h2>
         <ul class="changelog-list">
-          <li><strong><code>O(viewport)</code> syntax highlighting &amp; Welcome screen ({tag}):</strong> zero-dep pure-Rust highlighting for 13 languages (64-line checkpoints + <code>&gt;64 MiB</code> bounded lookback), two-column Welcome view with persisted Recent Files, clickable breadcrumbs, time-budgeted Find match counter + <code>Aa</code> toggle, and exact click-to-caret mapping.</li>
-          <li><strong>VS Code editing commands, Codicon SVGs &amp; Open Editors ({tag}):</strong> <code>Ctrl+/</code> comments, smart auto-closing pairs (suppressed in strings/comments), <code>Tab</code>/<code>Shift+Tab</code> indent, sort/case/trim/join commands, scrollable Open Editors popover with per-tab close + Close All, and live Explorer/editor hover highlights.</li>
-          <li><strong>Platform &amp; SDK hardening ({tag}):</strong> canonical-path scoped <code>TrustToken</code> (blocks <code>PATH</code>/<code>LD_PRELOAD</code> injection), socket-verified display probing for headless SSH fallback, Windows sharing-violation retries, explicit paged-buffer <code>try_*</code> APIs, and optional <code>dream-sdk</code> <code>readers</code> feature.</li>
-          <li><strong>Desktop crash recovery, real PTY split terminals &amp; Split Editor:</strong> <code>DRMJRN03</code> off-thread journal recovery shared with <code>dream -nw</code>, GPU-painted <code>portable-pty</code> + <code>vt100</code> split terminals (<code>Ctrl+Shift+5</code>), side-by-side Split Editor (<code>Ctrl+\</code>), and broad Linux <code>glibc &le; 2.35</code> / macOS <code>11+</code> / Windows compatibility.</li>
+          <li><strong>Cross-OS &ldquo;Open with Dream&rdquo; &amp; App Launcher ({tag}):</strong> zero-privilege Start Menu shortcut + right-click context menu on Windows, <code>~/Applications/Dream.app</code> + Finder Quick Action on macOS, and SVG icon + <code>.desktop</code>/Nautilus/Dolphin on Linux — auto-registered on install and <code>dream --update</code> (or via <code>dream --install-desktop</code>).</li>
+          <li><strong>Git branch pill, multi-caret line editing &amp; bracket jump ({tag}):</strong> zero-dep <code>.git/HEAD</code> branch indicator (supports worktrees &amp; detached HEAD), multi-caret <code>Alt+Up/Down</code> &amp; <code>Shift+Alt+Up/Down</code> with single-step atomic undo, <code>Ctrl+Shift+\</code> jump to matching bracket, double-click empty tab bar for new tab, and persisted <code>Ctrl+=/−/0</code> font zoom.</li>
+          <li><strong><code>O(viewport)</code> syntax highlighting &amp; Welcome screen (v0.5.5):</strong> zero-dep pure-Rust highlighting for 13 languages (64-line checkpoints + <code>&gt;64 MiB</code> bounded lookback), Welcome view with persisted Recent Files, clickable breadcrumbs, time-budgeted Find + <code>Aa</code> toggle, and scrollable Open Editors popover.</li>
+          <li><strong>Platform, SDK &amp; PTY core:</strong> canonical-path scoped <code>TrustToken</code>, socket-verified headless SSH fallback, explicit paged-buffer <code>try_*</code> APIs, optional <code>dream-sdk</code> <code>readers</code> feature, <code>DRMJRN03</code> crash recovery, and GPU-painted <code>portable-pty</code> + <code>vt100</code> split terminals.</li>
         </ul>
       </div>
 
@@ -56,7 +56,7 @@ const tag = `v${version}`;
 
 <script>
   const section = document.getElementById('install')!;
-  const tag = section.getAttribute('data-dream-tag') || 'v0.5.5';
+  const tag = section.getAttribute('data-dream-tag') || 'v0.5.6';
   const baseUrl = `https://github.com/magi8101/Dream/releases/download/${tag}`;
   const siteUrl = 'https://magi8101.github.io/Dream';
   const osConfigs: Record<string, { cmd: string; note: string; href: string; scriptHref: string }> = {

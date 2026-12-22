@@ -72,8 +72,10 @@ actions!(
         SelectLine,
         DeleteLine,
         DuplicateLine,
+        DuplicateLineUp,
         MoveLineUp,
         MoveLineDown,
+        JumpToMatchingBracket,
         ToggleComment,
         Outdent,
         ToggleSidebar,
@@ -198,8 +200,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-k", DeleteLine, None),
         KeyBinding::new("cmd-shift-k", DeleteLine, None),
         KeyBinding::new("shift-alt-down", DuplicateLine, None),
+        KeyBinding::new("shift-alt-up", DuplicateLineUp, None),
         KeyBinding::new("alt-up", MoveLineUp, None),
         KeyBinding::new("alt-down", MoveLineDown, None),
+        KeyBinding::new("ctrl-shift-\\", JumpToMatchingBracket, None),
+        KeyBinding::new("cmd-shift-\\", JumpToMatchingBracket, None),
         KeyBinding::new("ctrl-/", ToggleComment, None),
         KeyBinding::new("cmd-/", ToggleComment, None),
         KeyBinding::new("shift-tab", Outdent, None),
@@ -1364,7 +1369,28 @@ impl DreamApp {
 
     fn on_duplicate_line(&mut self, _: &DuplicateLine, _: &mut Window, cx: &mut Context<Self>) {
         if self.workbench.layout.focus == FocusTarget::Editor {
-            self.workbench.duplicate_active_line();
+            self.workbench.duplicate_active_lines(false);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_duplicate_line_up(&mut self, _: &DuplicateLineUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.duplicate_active_lines(true);
+            self.sync_caret_scroll();
+            cx.notify();
+        }
+    }
+
+    fn on_jump_to_matching_bracket(
+        &mut self,
+        _: &JumpToMatchingBracket,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench.layout.focus == FocusTarget::Editor {
+            self.workbench.jump_to_matching_bracket();
             self.sync_caret_scroll();
             cx.notify();
         }
@@ -1533,16 +1559,34 @@ impl DreamApp {
 
     fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
         self.workbench.layout.zoom_in();
+        self.shape_cache.clear();
+        self.workbench.status_message =
+            format!("Font size: {:.0}px", self.workbench.layout.editor_font_size);
+        if let Some(ref path) = self.session_path {
+            self.workbench.save_session(path);
+        }
         cx.notify();
     }
 
     fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
         self.workbench.layout.zoom_out();
+        self.shape_cache.clear();
+        self.workbench.status_message =
+            format!("Font size: {:.0}px", self.workbench.layout.editor_font_size);
+        if let Some(ref path) = self.session_path {
+            self.workbench.save_session(path);
+        }
         cx.notify();
     }
 
     fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
         self.workbench.layout.zoom_reset();
+        self.shape_cache.clear();
+        self.workbench.status_message =
+            format!("Font size: {:.0}px (reset)", self.workbench.layout.editor_font_size);
+        if let Some(ref path) = self.session_path {
+            self.workbench.save_session(path);
+        }
         cx.notify();
     }
 
@@ -3688,7 +3732,24 @@ impl DreamApp {
         }
 
         // Right-aligned VS Code Editor Actions strip (Code / Split / Native Pure-Rust Reader)
-        bar = bar.child(div().flex_1());
+        // Double-clicking the empty tab-bar spacer opens a fresh untitled tab (VS Code behavior).
+        bar = bar.child(
+            div()
+                .id("tab-bar-empty-spacer")
+                .flex_1()
+                .h_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                        if ev.click_count >= 2 {
+                            this.workbench.new_untitled_tab();
+                            this.workbench.layout.focus = FocusTarget::Editor;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }
+                    }),
+                ),
+        );
         if let Some(buf_id) = active_buf_id {
             let preview_label = reader_kind
                 .map(ReaderKind::button_label)
@@ -5240,6 +5301,22 @@ impl DreamApp {
             .flex()
             .items_center()
             .gap_2();
+        if let Some(ref branch) = self.workbench.git_branch {
+            left = left.child(
+                div()
+                    .id("status-git-branch")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .px(px(7.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(|s| s.bg(c(t.list_hover_background)))
+                    .child(format!("⎇ {branch}")),
+            );
+        }
         for item in left_items {
             left = left.child(
                 div()
@@ -5276,6 +5353,33 @@ impl DreamApp {
         } else {
             "Terminal"
         };
+        right = right.child(
+            div()
+                .id("status-font-size-btn")
+                .role(Role::Button)
+                .aria_label("Editor Font Size (Click to Reset Zoom)")
+                .flex_none()
+                .whitespace_nowrap()
+                .px(px(6.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(t.list_hover_background)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workbench.layout.zoom_reset();
+                    this.shape_cache.clear();
+                    this.workbench.status_message = format!(
+                        "Font size: {:.0}px (reset)",
+                        this.workbench.layout.editor_font_size
+                    );
+                    if let Some(ref path) = this.session_path {
+                        this.workbench.save_session(path);
+                    }
+                    cx.notify();
+                }))
+                .child(format!("{:.0}px", self.workbench.layout.editor_font_size)),
+        );
         right = right.child(
             div()
                 .id("status-terminal-btn")
@@ -6905,8 +7009,10 @@ impl Render for DreamApp {
             .on_action(cx.listener(Self::on_select_line))
             .on_action(cx.listener(Self::on_delete_line))
             .on_action(cx.listener(Self::on_duplicate_line))
+            .on_action(cx.listener(Self::on_duplicate_line_up))
             .on_action(cx.listener(Self::on_move_line_up))
             .on_action(cx.listener(Self::on_move_line_down))
+            .on_action(cx.listener(Self::on_jump_to_matching_bracket))
             .on_action(cx.listener(Self::on_toggle_comment))
             .on_action(cx.listener(Self::on_outdent))
             .on_action(cx.listener(Self::on_toggle_sidebar))

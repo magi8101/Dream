@@ -863,7 +863,7 @@ fn test_sdk_async_explorer_fs_ops_disk_check_recovery_and_embedded_tui() {
 
     #[test]
     fn sdk_version_and_platform_prelude_exports_available() {
-        assert_eq!(SDK_API_VERSION, (0, 5, 5));
+        assert_eq!(SDK_API_VERSION, (0, 5, 6));
         let _arch: HostArch = HostArch::current();
         let _os: HostOs = HostOs::current();
         let _display: DisplayState = probe_display();

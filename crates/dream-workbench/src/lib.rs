@@ -314,6 +314,16 @@ pub const BUILTIN_COMMANDS: &[PaletteCommand] = &[
         shortcut: "Ctrl+0",
     },
     PaletteCommand {
+        id: "edit.duplicateLineUp",
+        title: "Editor: Copy Line Up",
+        shortcut: "Shift+Alt+Up",
+    },
+    PaletteCommand {
+        id: "edit.jumpToBracket",
+        title: "Go: Jump to Matching Bracket",
+        shortcut: "Ctrl+Shift+\\",
+    },
+    PaletteCommand {
         id: "view.toggleTelemetry",
         title: "Developer: Toggle 120 Hz Frame Telemetry",
         shortcut: "F12",
@@ -385,6 +395,7 @@ pub struct Workbench {
     pub workspace_search_query: String,
     pub workspace_search_results: Vec<WorkspaceSearchMatch>,
     pub workspace_search_status: Option<String>,
+    pub git_branch: Option<String>,
     pending_jump_on_open: Option<(PathBuf, usize)>,
     pub palette_query: String,
     pub palette_selected: usize,
@@ -447,6 +458,7 @@ impl Workbench {
             workspace_search_query: String::new(),
             workspace_search_results: Vec::new(),
             workspace_search_status: None,
+            git_branch: resolve_git_branch(&workspace_root),
             pending_jump_on_open: None,
             palette_query: String::new(),
             palette_selected: 0,
@@ -2600,6 +2612,7 @@ impl Workbench {
     pub fn set_workspace_root(&mut self, root: PathBuf) {
         self.record_recent_folder(root.clone());
         self.workspace_root = root.clone();
+        self.git_branch = resolve_git_branch(&root);
         self.explorer_rows.clear();
         self.explorer_scroll_row = 0;
         self.dir_cache.clear();
@@ -3177,102 +3190,304 @@ impl Workbench {
         }
     }
 
-    /// VS Code `Shift+Alt+Down`: duplicates the active line below.
+    /// VS Code `Shift+Alt+Down`: duplicates the active line(s) below (multi-caret + atomic undo).
     pub fn duplicate_active_line(&mut self) {
+        self.duplicate_active_lines(false);
+    }
+
+    /// VS Code `Shift+Alt+Up` / `Shift+Alt+Down`: duplicates the line(s) under all active
+    /// carets above (`up == true`) or below (`up == false`) as a single atomic undo step.
+    pub fn duplicate_active_lines(&mut self, up: bool) {
         let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
             return;
         };
         let id = self.tabs[tab_idx].buffer_id;
-        let focus = self.tabs[tab_idx].view.primary().focus;
-        let Ok(pos) = self
-            .kernel
-            .byte_to_pos(id, focus, PositionEncoding::Utf8Bytes)
-        else {
+        let orig_carets = self.tabs[tab_idx].view.selections.clone();
+        if orig_carets.is_empty() {
             return;
-        };
-        let Some((start, content_end, _, text)) = self.line_bounds(id, pos.line as usize) else {
-            return;
-        };
-        let clean = text.trim_end_matches(['\r', '\n']);
-        let insert = format!("\n{clean}");
-        if self
-            .kernel
-            .apply_edit(
-                id,
-                EditOp::ReplaceBytes {
-                    range: content_end..content_end,
-                    bytes: insert.as_bytes().to_vec(),
-                },
-            )
-            .is_ok()
-        {
-            let rel = focus.saturating_sub(start).min(clean.len());
-            let new_caret = content_end + 1 + rel;
-            let tab = &mut self.tabs[tab_idx];
-            tab.view.set_caret(new_caret);
-            tab.view
-                .record_edit_group(1, UndoGroupKind::InsertText, false, Instant::now());
-            self.schedule_recovery_flush(id);
         }
+
+        // Collect unique sorted 0-based line indices across all carets.
+        let mut line_indices: Vec<usize> = Vec::with_capacity(orig_carets.len());
+        let mut caret_line_col: Vec<(usize, usize)> = Vec::with_capacity(orig_carets.len());
+        for c in &orig_carets {
+            let Ok(pos) = self
+                .kernel
+                .byte_to_pos(id, c.focus, PositionEncoding::Utf8Bytes)
+            else {
+                continue;
+            };
+            let line_idx = pos.line as usize;
+            let line_start = self
+                .line_bounds(id, line_idx)
+                .map(|(s, _, _, _)| s)
+                .unwrap_or(c.focus);
+            let rel = c.focus.saturating_sub(line_start);
+            caret_line_col.push((line_idx, rel));
+            line_indices.push(line_idx);
+        }
+        line_indices.sort_unstable();
+        line_indices.dedup();
+        if line_indices.is_empty() {
+            return;
+        }
+
+        // Gather `(line_idx, content_end, clean_text)` before mutating.
+        let mut plan: Vec<(usize, usize, String)> = Vec::with_capacity(line_indices.len());
+        for line_idx in &line_indices {
+            if let Some((_, content_end, _, text)) = self.line_bounds(id, *line_idx) {
+                let clean = text.trim_end_matches(['\r', '\n']).to_owned();
+                plan.push((*line_idx, content_end, clean));
+            }
+        }
+        if plan.is_empty() {
+            return;
+        }
+
+        // Apply bottom-to-top so earlier byte offsets stay valid, grouped as one undo step.
+        let mut applied_ops = 0usize;
+        for (_, content_end, clean) in plan.iter().rev() {
+            let insert = format!("\n{clean}");
+            if self
+                .kernel
+                .apply_edit(
+                    id,
+                    EditOp::ReplaceBytes {
+                        range: *content_end..*content_end,
+                        bytes: insert.into_bytes(),
+                    },
+                )
+                .is_ok()
+            {
+                applied_ops += 1;
+            }
+        }
+        if applied_ops == 0 {
+            return;
+        }
+
+        // Recompute every caret's updated byte offset.
+        let mut updated_carets: Vec<Selection> = Vec::with_capacity(caret_line_col.len());
+        for (line_idx, rel) in caret_line_col {
+            // How many duplicated lines sit strictly above `line_idx`?
+            let inserted_above = plan.iter().filter(|(l, _, _)| *l < line_idx).count();
+            let target_line = if up {
+                line_idx + inserted_above
+            } else {
+                line_idx + inserted_above + 1
+            };
+            if let Some((start, content_end, _, _)) = self.line_bounds(id, target_line) {
+                let offset = start + rel.min(content_end.saturating_sub(start));
+                updated_carets.push(Selection::caret(offset));
+            }
+        }
+        let max_len = self
+            .kernel
+            .buffer_info(id)
+            .map(|i| i.byte_len)
+            .unwrap_or(usize::MAX);
+        let tab = &mut self.tabs[tab_idx];
+        if !updated_carets.is_empty() {
+            tab.view.selections = updated_carets;
+            tab.view.normalize_selections(max_len);
+        }
+        tab.view.record_edit_group(
+            applied_ops,
+            UndoGroupKind::Other,
+            false,
+            Instant::now(),
+        );
+        self.schedule_recovery_flush(id);
     }
 
-    /// VS Code `Alt+Up` / `Alt+Down`: swaps the active line with the adjacent line.
+    /// VS Code `Alt+Up` / `Alt+Down`: moves the line(s) under all active carets up or down
+    /// as contiguous blocks in a single atomic undo step.
     pub fn move_active_line(&mut self, up: bool) {
         let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
             return;
         };
         let id = self.tabs[tab_idx].buffer_id;
-        let focus = self.tabs[tab_idx].view.primary().focus;
-        let Ok(pos) = self
-            .kernel
-            .byte_to_pos(id, focus, PositionEncoding::Utf8Bytes)
-        else {
+        let orig_carets = self.tabs[tab_idx].view.selections.clone();
+        if orig_carets.is_empty() {
             return;
-        };
-        let line_idx = pos.line as usize;
+        }
         let total_lines = self
             .kernel
             .buffer_info(id)
             .map(|i| i.line_count)
             .unwrap_or(0);
-        let (first_idx, second_idx) = if up {
-            if line_idx == 0 {
-                return;
-            }
-            (line_idx - 1, line_idx)
-        } else {
-            if line_idx + 1 >= total_lines {
-                return;
-            }
-            (line_idx, line_idx + 1)
-        };
-        let Some((s1, _, _, t1)) = self.line_bounds(id, first_idx) else {
+        if total_lines < 2 {
             return;
-        };
-        let Some((_, c2, _, t2)) = self.line_bounds(id, second_idx) else {
-            return;
-        };
-        let l1 = t1.trim_end_matches(['\r', '\n']);
-        let l2 = t2.trim_end_matches(['\r', '\n']);
-        let swapped = format!("{l2}\n{l1}");
-        if self
-            .kernel
-            .apply_edit(
-                id,
-                EditOp::ReplaceBytes {
-                    range: s1..c2,
-                    bytes: swapped.as_bytes().to_vec(),
-                },
-            )
-            .is_ok()
-        {
-            let new_caret = if up { s1 } else { s1 + l2.len() + 1 };
-            let tab = &mut self.tabs[tab_idx];
-            tab.view.set_caret(new_caret);
-            tab.view
-                .record_edit_group(1, UndoGroupKind::Other, false, Instant::now());
-            self.schedule_recovery_flush(id);
         }
+
+        let mut line_indices: Vec<usize> = Vec::with_capacity(orig_carets.len());
+        let mut caret_line_col: Vec<(usize, usize)> = Vec::with_capacity(orig_carets.len());
+        for c in &orig_carets {
+            let Ok(pos) = self
+                .kernel
+                .byte_to_pos(id, c.focus, PositionEncoding::Utf8Bytes)
+            else {
+                continue;
+            };
+            let line_idx = pos.line as usize;
+            let line_start = self
+                .line_bounds(id, line_idx)
+                .map(|(s, _, _, _)| s)
+                .unwrap_or(c.focus);
+            let rel = c.focus.saturating_sub(line_start);
+            caret_line_col.push((line_idx, rel));
+            line_indices.push(line_idx);
+        }
+        line_indices.sort_unstable();
+        line_indices.dedup();
+        if line_indices.is_empty() {
+            return;
+        }
+
+        // Refuse partial moves if any caret is already at the boundary.
+        if up && line_indices[0] == 0 {
+            return;
+        }
+        if !up && *line_indices.last().unwrap_or(&0) + 1 >= total_lines {
+            return;
+        }
+
+        // Merge contiguous line indices into `[start..=end]` blocks.
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        for ln in line_indices {
+            if let Some(last) = blocks.last_mut()
+                && ln == last.1 + 1
+            {
+                last.1 = ln;
+            } else {
+                blocks.push((ln, ln));
+            }
+        }
+
+        // Process blocks bottom-to-top so earlier byte ranges remain untouched.
+        let mut applied_ops = 0usize;
+        for &(b_start, b_end) in blocks.iter().rev() {
+            if up {
+                let Some((s_prev, _, _, t_prev)) = self.line_bounds(id, b_start - 1) else {
+                    continue;
+                };
+                let Some((s_blk, _, _, _)) = self.line_bounds(id, b_start) else {
+                    continue;
+                };
+                let Some((_, c_end, _, _)) = self.line_bounds(id, b_end) else {
+                    continue;
+                };
+                let Ok(blk_bytes) = self.kernel.read_bytes(id, None, s_blk..c_end) else {
+                    continue;
+                };
+                let prev_clean = t_prev.trim_end_matches(['\r', '\n']);
+                let mut swapped = Vec::with_capacity(blk_bytes.len() + 1 + prev_clean.len());
+                swapped.extend_from_slice(&blk_bytes);
+                swapped.push(b'\n');
+                swapped.extend_from_slice(prev_clean.as_bytes());
+                if self
+                    .kernel
+                    .apply_edit(
+                        id,
+                        EditOp::ReplaceBytes {
+                            range: s_prev..c_end,
+                            bytes: swapped,
+                        },
+                    )
+                    .is_ok()
+                {
+                    applied_ops += 1;
+                }
+            } else {
+                let Some((s_blk, _, _, _)) = self.line_bounds(id, b_start) else {
+                    continue;
+                };
+                let Some((_, c_blk_end, _, _)) = self.line_bounds(id, b_end) else {
+                    continue;
+                };
+                let Some((_, c_next, _, t_next)) = self.line_bounds(id, b_end + 1) else {
+                    continue;
+                };
+                let Ok(blk_bytes) = self.kernel.read_bytes(id, None, s_blk..c_blk_end) else {
+                    continue;
+                };
+                let next_clean = t_next.trim_end_matches(['\r', '\n']);
+                let mut swapped = Vec::with_capacity(next_clean.len() + 1 + blk_bytes.len());
+                swapped.extend_from_slice(next_clean.as_bytes());
+                swapped.push(b'\n');
+                swapped.extend_from_slice(&blk_bytes);
+                if self
+                    .kernel
+                    .apply_edit(
+                        id,
+                        EditOp::ReplaceBytes {
+                            range: s_blk..c_next,
+                            bytes: swapped,
+                        },
+                    )
+                    .is_ok()
+                {
+                    applied_ops += 1;
+                }
+            }
+        }
+        if applied_ops == 0 {
+            return;
+        }
+
+        let mut updated_carets: Vec<Selection> = Vec::with_capacity(caret_line_col.len());
+        for (line_idx, rel) in caret_line_col {
+            let target_line = if up {
+                line_idx.saturating_sub(1)
+            } else {
+                line_idx.saturating_add(1)
+            };
+            if let Some((start, content_end, _, _)) = self.line_bounds(id, target_line) {
+                let offset = start + rel.min(content_end.saturating_sub(start));
+                updated_carets.push(Selection::caret(offset));
+            }
+        }
+        let max_len = self
+            .kernel
+            .buffer_info(id)
+            .map(|i| i.byte_len)
+            .unwrap_or(usize::MAX);
+        let tab = &mut self.tabs[tab_idx];
+        if !updated_carets.is_empty() {
+            tab.view.selections = updated_carets;
+            tab.view.normalize_selections(max_len);
+        }
+        tab.view.record_edit_group(
+            applied_ops,
+            UndoGroupKind::Other,
+            false,
+            Instant::now(),
+        );
+        self.schedule_recovery_flush(id);
+    }
+
+    /// VS Code `Ctrl+Shift+\`: jumps primary caret to the matching `()`, `[]`, or `{}` bracket
+    /// within a bounded ±8 KiB scan window (`O(1)` even on 1 GiB files).
+    pub fn jump_to_matching_bracket(&mut self) {
+        let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
+            return;
+        };
+        let id = self.tabs[tab_idx].buffer_id;
+        let caret = self.tabs[tab_idx].view.primary().focus;
+        let Ok(info) = self.kernel.buffer_info(id) else {
+            return;
+        };
+        let win_start = caret.saturating_sub(8 * 1024);
+        let win_end = (caret + 8 * 1024).min(info.byte_len);
+        let Ok(bytes) = self.kernel.read_bytes(id, None, win_start..win_end) else {
+            return;
+        };
+        let Some((a, b)) = find_matching_bracket_in_window(&bytes, win_start, caret) else {
+            return;
+        };
+        let target = if caret == a || caret == a + 1 { b } else { a };
+        self.tabs[tab_idx].view.set_caret(target);
+        self.ensure_caret_visible(24);
     }
 
     /// Opens Find (`Ctrl+F`) or Find & Replace (`Ctrl+H`), auto-seeding query from active selection.
@@ -3429,8 +3644,10 @@ impl Workbench {
             "edit.selectLine" => self.expand_select_line(),
             "edit.deleteLine" => self.delete_active_line(),
             "edit.duplicateLine" => self.duplicate_active_line(),
+            "edit.duplicateLineUp" => self.duplicate_active_lines(true),
             "edit.moveLineUp" => self.move_active_line(true),
             "edit.moveLineDown" => self.move_active_line(false),
+            "edit.jumpToBracket" => self.jump_to_matching_bracket(),
             "edit.toggleComment" => self.toggle_line_comment(),
             "edit.indent" => self.indent_selection(),
             "edit.outdent" => self.outdent_selection(),
@@ -3977,6 +4194,112 @@ fn fuzzy_subseq(needle: &str, haystack: &str) -> bool {
     false
 }
 
+/// Zero-dependency Git branch reader supporting standard `.git/HEAD`, worktrees & submodules
+/// (`.git` file with `gitdir:` prefix, relative or absolute), detached HEAD (7-char SHA),
+/// and nested subdirectories (walks up to 16 parents).
+#[must_use]
+pub fn resolve_git_branch(start_dir: &Path) -> Option<String> {
+    let mut current = if start_dir.is_file() {
+        start_dir.parent()?.to_path_buf()
+    } else {
+        start_dir.to_path_buf()
+    };
+
+    for _ in 0..16 {
+        let dot_git = current.join(".git");
+        if dot_git.is_dir() {
+            return parse_git_head_file(&dot_git.join("HEAD"));
+        }
+        if dot_git.is_file()
+            && let Ok(content) = std::fs::read_to_string(&dot_git)
+            && let Some(first_line) = content.lines().next()
+            && let Some(raw_dir) = first_line.trim().strip_prefix("gitdir:")
+        {
+            let target = PathBuf::from(raw_dir.trim());
+            let git_dir = if target.is_absolute() {
+                target
+            } else {
+                current.join(target)
+            };
+            return parse_git_head_file(&git_dir.join("HEAD"));
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn parse_git_head_file(head_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(head_path).ok()?;
+    let line = raw.lines().next()?.trim();
+    if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
+        let b = branch.trim();
+        return (!b.is_empty()).then(|| b.to_owned());
+    }
+    if let Some(tag_or_ref) = line.strip_prefix("ref: refs/") {
+        let r = tag_or_ref.trim();
+        return (!r.is_empty()).then(|| r.to_owned());
+    }
+    // Detached HEAD: 40-char (or 64-char SHA-256) hex object ID -> 7-char short hash
+    if line.len() >= 7 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(line[..7].to_owned());
+    }
+    None
+}
+
+/// Finds a matching `()`, `[]`, or `{}` bracket pair around `caret` inside a bounded
+/// byte slice `window_bytes` starting at document offset `window_start`.
+#[must_use]
+pub fn find_matching_bracket_in_window(
+    window_bytes: &[u8],
+    window_start: usize,
+    caret: usize,
+) -> Option<(usize, usize)> {
+    let rel = caret.checked_sub(window_start)?;
+    let probe = |idx: usize| -> Option<(usize, u8, u8, bool)> {
+        let b = *window_bytes.get(idx)?;
+        match b {
+            b'(' => Some((idx, b'(', b')', true)),
+            b'[' => Some((idx, b'[', b']', true)),
+            b'{' => Some((idx, b'{', b'}', true)),
+            b')' => Some((idx, b')', b'(', false)),
+            b']' => Some((idx, b']', b'[', false)),
+            b'}' => Some((idx, b'}', b'{', false)),
+            _ => None,
+        }
+    };
+    let (start_idx, open_b, close_b, forward) =
+        probe(rel).or_else(|| rel.checked_sub(1).and_then(probe))?;
+
+    let mut depth = 0usize;
+    if forward {
+        for (i, &b) in window_bytes.iter().enumerate().skip(start_idx) {
+            if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((window_start + start_idx, window_start + i));
+                }
+            }
+        }
+    } else {
+        for i in (0..=start_idx).rev() {
+            let b = window_bytes[i];
+            if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((window_start + i, window_start + start_idx));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4193,5 +4516,107 @@ mod tests {
         // Clean quit emits QuitApp directly
         wb.request_quit();
         assert_eq!(wb.take_effects(), vec![WorkbenchEffect::QuitApp]);
+    }
+
+    #[test]
+    fn test_resolve_git_branch_repo_worktree_and_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Standard .git/HEAD branch + nested subdir lookup
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src/nested")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/v056\n").unwrap();
+        assert_eq!(
+            resolve_git_branch(&repo.join("src/nested")).as_deref(),
+            Some("feat/v056")
+        );
+
+        // 2. Detached HEAD (40-char SHA) -> 7-char short hash
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "89ac87c1234567890abcdef1234567890abcdef1\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_git_branch(&repo).as_deref(), Some("89ac87c"));
+
+        // 3. Worktree / submodule `.git` file pointing via relative `gitdir:`
+        let wt = dir.path().join("worktree");
+        let real_gitdir = dir.path().join("real-wt-git");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&real_gitdir).unwrap();
+        std::fs::write(real_gitdir.join("HEAD"), "ref: refs/heads/worktree-main\n").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../real-wt-git\n").unwrap();
+        assert_eq!(resolve_git_branch(&wt).as_deref(), Some("worktree-main"));
+    }
+
+    #[test]
+    fn test_multi_caret_move_and_duplicate_lines_atomic_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = Workbench::new(dir.path().to_path_buf(), None);
+        wb.insert_text("zero\none\ntwo\nthree\nfour", false);
+        let id = wb.active_tab().unwrap().buffer_id;
+
+        // Place two carets: line 1 ("one", offset 5) and line 3 ("three", offset 13)
+        wb.active_tab_mut().unwrap().view.selections =
+            vec![Selection::caret(5), Selection::caret(13)];
+        wb.active_tab_mut().unwrap().view.normalize_selections(100);
+
+        // Move both lines up atomically
+        wb.move_active_line(true);
+        let text = String::from_utf8(
+            wb.kernel
+                .read_bytes(id, None, 0..wb.kernel.buffer_info(id).unwrap().byte_len)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(text, "one\nzero\nthree\ntwo\nfour");
+        assert_eq!(wb.active_tab().unwrap().view.selections.len(), 2);
+
+        // Single undo must revert BOTH moved lines atomically!
+        wb.undo();
+        let reverted = String::from_utf8(
+            wb.kernel
+                .read_bytes(id, None, 0..wb.kernel.buffer_info(id).unwrap().byte_len)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reverted, "zero\none\ntwo\nthree\nfour");
+
+        // Multi-caret duplicate down + single atomic undo
+        wb.active_tab_mut().unwrap().view.selections =
+            vec![Selection::caret(5), Selection::caret(13)];
+        wb.duplicate_active_lines(false);
+        let duped = String::from_utf8(
+            wb.kernel
+                .read_bytes(id, None, 0..wb.kernel.buffer_info(id).unwrap().byte_len)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(duped, "zero\none\none\ntwo\nthree\nthree\nfour");
+        assert_eq!(wb.active_tab().unwrap().view.selections.len(), 2);
+
+        wb.undo();
+        let after_dup_undo = String::from_utf8(
+            wb.kernel
+                .read_bytes(id, None, 0..wb.kernel.buffer_info(id).unwrap().byte_len)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_dup_undo, "zero\none\ntwo\nthree\nfour");
+    }
+
+    #[test]
+    fn test_jump_to_matching_bracket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = Workbench::new(dir.path().to_path_buf(), None);
+        wb.insert_text("fn f() { let x = (1 + 2); }", false);
+        // Caret on `{` at offset 7
+        wb.active_tab_mut().unwrap().view.set_caret(7);
+        wb.jump_to_matching_bracket();
+        assert_eq!(wb.active_tab().unwrap().view.primary().focus, 26);
+        // Jump back from `}`
+        wb.jump_to_matching_bracket();
+        assert_eq!(wb.active_tab().unwrap().view.primary().focus, 7);
     }
 }

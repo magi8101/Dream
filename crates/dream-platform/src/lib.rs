@@ -3,6 +3,8 @@
 //! Cross-OS platform abstractions for Dream's pure-Rust microkernel.
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod desktop;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod dirs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
@@ -13,6 +15,11 @@ pub mod process;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shell_detect;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use desktop::{
+    DesktopAppSpec, DesktopInstallReport, install_desktop_integration,
+    uninstall_desktop_integration,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use dirs::{DreamDirs, ensure_private_dir};
 #[cfg(not(target_arch = "wasm32"))]

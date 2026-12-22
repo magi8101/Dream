@@ -19,6 +19,7 @@ $ExePath = Join-Path $InstallDir "dream.exe"
 
 if ($Uninstall) {
     if (Test-Path $ExePath) {
+        try { & $ExePath --uninstall-desktop | Out-Null } catch {}
         Remove-Item -Force $ExePath
         Write-Host "Removed $ExePath"
     }
@@ -109,6 +110,7 @@ if (-not $NoModifyPath) {
 }
 
 Write-Host ""
+try { & $ExePath --install-desktop | Out-Null } catch {}
 Write-Host "Installed Dream to $ExePath"
 & $ExePath --version
 Write-Host ""

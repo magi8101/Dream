@@ -72,57 +72,6 @@ pub fn scrollbar_geometry(
     }
 }
 
-/// Finds a matching `()`, `[]`, or `{}` bracket pair around `caret` inside a bounded
-/// byte slice `window_bytes` starting at document offset `window_start`.
-fn find_matching_bracket(
-    window_bytes: &[u8],
-    window_start: usize,
-    caret: usize,
-) -> Option<(usize, usize)> {
-    let rel = caret.checked_sub(window_start)?;
-    let probe = |idx: usize| -> Option<(usize, u8, u8, bool)> {
-        let b = *window_bytes.get(idx)?;
-        match b {
-            b'(' => Some((idx, b'(', b')', true)),
-            b'[' => Some((idx, b'[', b']', true)),
-            b'{' => Some((idx, b'{', b'}', true)),
-            b')' => Some((idx, b')', b'(', false)),
-            b']' => Some((idx, b']', b'[', false)),
-            b'}' => Some((idx, b'}', b'{', false)),
-            _ => None,
-        }
-    };
-    let (start_idx, open_b, close_b, forward) = probe(rel)
-        .or_else(|| rel.checked_sub(1).and_then(probe))?;
-
-    let mut depth = 0usize;
-    if forward {
-        for (i, &b) in window_bytes.iter().enumerate().skip(start_idx) {
-            if b == open_b {
-                depth += 1;
-            } else if b == close_b {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some((window_start + start_idx, window_start + i));
-                }
-            }
-        }
-    } else {
-        for i in (0..=start_idx).rev() {
-            let b = window_bytes[i];
-            if b == open_b {
-                depth += 1;
-            } else if b == close_b {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some((window_start + i, window_start + start_idx));
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Cached per-row paint geometry retained on [`DreamApp`] for exact mouse hit-testing.
 #[derive(Clone)]
 pub struct PaintedLineLayout {
@@ -377,7 +326,13 @@ impl Element for EditorCanvasElement {
                             .kernel
                             .read_bytes(tab.buffer_id, None, win_start..win_end)
                             .ok()
-                            .and_then(|bytes| find_matching_bracket(&bytes, win_start, primary.focus))
+                            .and_then(|bytes| {
+                                dream_workbench::find_matching_bracket_in_window(
+                                    &bytes,
+                                    win_start,
+                                    primary.focus,
+                                )
+                            })
                     } else {
                         None
                     };
