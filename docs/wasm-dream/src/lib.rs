@@ -519,6 +519,11 @@ fn render_inlines(out: &mut String, spans: &[Inline]) {
                 out.push_str(&escape_html(t));
                 out.push_str("</em>");
             }
+            Inline::BoldItalic(t) => {
+                out.push_str("<strong><em>");
+                out.push_str(&escape_html(t));
+                out.push_str("</em></strong>");
+            }
             Inline::Strikethrough(t) => {
                 out.push_str("<del>");
                 out.push_str(&escape_html(t));
@@ -528,6 +533,11 @@ fn render_inlines(out: &mut String, spans: &[Inline]) {
                 out.push_str("<code>");
                 out.push_str(&escape_html(t));
                 out.push_str("</code>");
+            }
+            Inline::Kbd(t) => {
+                out.push_str("<kbd>");
+                out.push_str(&escape_html(t));
+                out.push_str("</kbd>");
             }
             Inline::Link { label, url } => {
                 let safe_url = if url.starts_with("https://") || url.starts_with("http://") {
@@ -539,6 +549,21 @@ fn render_inlines(out: &mut String, spans: &[Inline]) {
                     "<a href=\"{safe_url}\" target=\"_blank\" rel=\"noopener\">{}</a>",
                     escape_html(label)
                 ));
+            }
+            Inline::Image { alt, url } => {
+                let label = if alt.is_empty() { url } else { alt };
+                out.push_str("<code>[IMG: ");
+                out.push_str(&escape_html(label));
+                out.push_str("]</code>");
+            }
+            Inline::Badge { label, message, .. } => {
+                out.push_str("<code>");
+                out.push_str(&escape_html(label));
+                if !message.is_empty() {
+                    out.push_str(": ");
+                    out.push_str(&escape_html(message));
+                }
+                out.push_str("</code>");
             }
         }
     }
@@ -573,6 +598,13 @@ fn render_block(out: &mut String, block: &Block) {
             }
             out.push_str("</blockquote>");
         }
+        Block::Alert { kind, blocks } => {
+            out.push_str(&format!("<blockquote><p><strong>{kind:?}</strong></p>"));
+            for child in blocks {
+                render_block(out, child);
+            }
+            out.push_str("</blockquote>");
+        }
         Block::List {
             ordered_start,
             items,
@@ -585,11 +617,14 @@ fn render_block(out: &mut String, block: &Block) {
                     out.push_str(if checked { "[x] " } else { "[ ] " });
                 }
                 render_inlines(out, &item.spans);
+                for child in &item.children {
+                    render_block(out, child);
+                }
                 out.push_str("</li>");
             }
             out.push_str(&format!("</{tag}>"));
         }
-        Block::Table { headers, rows } => {
+        Block::Table { headers, rows, .. } => {
             out.push_str("<table class=\"csv-table\"><thead><tr>");
             for h in headers {
                 out.push_str("<th>");
@@ -607,6 +642,21 @@ fn render_block(out: &mut String, block: &Block) {
                 out.push_str("</tr>");
             }
             out.push_str("</tbody></table>");
+        }
+        Block::HtmlImage { src, alt, .. } => {
+            let label = if alt.is_empty() { src } else { alt };
+            out.push_str("<p><code>[IMG: ");
+            out.push_str(&escape_html(label));
+            out.push_str("]</code></p>");
+        }
+        Block::Details { summary, blocks } => {
+            out.push_str("<details><summary>");
+            out.push_str(&escape_html(summary));
+            out.push_str("</summary>");
+            for child in blocks {
+                render_block(out, child);
+            }
+            out.push_str("</details>");
         }
         Block::ThematicBreak => out.push_str("<hr />"),
     }
