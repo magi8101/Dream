@@ -40,9 +40,9 @@ if (-not $Version) {
     $finalUri = $resp.ResponseUri.AbsoluteUri
     $resp.Close()
     $Version = ($finalUri.TrimEnd('/') -split '/')[-1]
-    if ($Version -notmatch '^v\d+\.\d+\.\d+') {
-        throw "Failed to resolve latest Dream release tag (got '$Version')."
-    }
+}
+if ($Version -notmatch '^v\d+\.\d+\.\d+$') {
+    throw "Invalid Dream release tag (expected vX.Y.Z, got '$Version')."
 }
 
 $Asset = "dream-$Version-x86_64-windows.exe"

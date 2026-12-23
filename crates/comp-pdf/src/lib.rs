@@ -14,6 +14,8 @@ use std::path::Path;
 pub const MAX_PDF_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum pages extracted per document.
 pub const MAX_PAGES: usize = 2_000;
+/// Maximum allowed PDF array/dictionary nesting depth before rejecting as adversarial.
+pub const MAX_PDF_NESTING_DEPTH: usize = 128;
 
 /// Extracted `/Info` dictionary metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -57,8 +59,85 @@ pub fn read_pdf_file(path: &Path) -> Result<PdfDocument, String> {
     parse_pdf_bytes(&bytes)
 }
 
+/// Pre-scans raw PDF bytes in O(N) time (skipping binary stream bodies) to reject
+/// pathologically nested `[` / `<<` structures before handing them to `lopdf`.
+fn check_pdf_nesting_depth(data: &[u8]) -> Result<(), String> {
+    let mut depth: usize = 0;
+    let mut i = 0;
+    let mut in_paren_string: usize = 0;
+    while i < data.len() {
+        let b = data[i];
+        if in_paren_string > 0 {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'(' {
+                in_paren_string += 1;
+            } else if b == b')' {
+                in_paren_string -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Skip binary `stream ... endstream` payloads so arbitrary compressed bytes don't trip nesting checks.
+        if data[i..].starts_with(b"stream")
+            && (i == 0 || data[i - 1].is_ascii_whitespace())
+            && data
+                .get(i + 6)
+                .is_some_and(|c| *c == b'\r' || *c == b'\n')
+        {
+            if let Some(pos) = data[i + 6..]
+                .windows(9)
+                .position(|w| w == b"endstream")
+            {
+                i = i + 6 + pos + 9;
+                continue;
+            }
+            break;
+        }
+        match b {
+            b'(' => in_paren_string = 1,
+            b'%' => {
+                while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'[' => {
+                depth += 1;
+                if depth > MAX_PDF_NESTING_DEPTH {
+                    return Err(format!(
+                        "PDF rejected: nesting depth exceeds {MAX_PDF_NESTING_DEPTH} levels"
+                    ));
+                }
+            }
+            b']' => depth = depth.saturating_sub(1),
+            b'<' if data.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                if depth > MAX_PDF_NESTING_DEPTH {
+                    return Err(format!(
+                        "PDF rejected: nesting depth exceeds {MAX_PDF_NESTING_DEPTH} levels"
+                    ));
+                }
+                i += 2;
+                continue;
+            }
+            b'>' if data.get(i + 1) == Some(&b'>') => {
+                depth = depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Parses raw PDF bytes using `lopdf` into a [`PdfDocument`].
 pub fn parse_pdf_bytes(data: &[u8]) -> Result<PdfDocument, String> {
+    check_pdf_nesting_depth(data)?;
     let doc = Document::load_mem(data).map_err(|e| format!("Failed to parse PDF: {e}"))?;
     let encrypted = doc.is_encrypted();
     let mut warnings = Vec::new();
@@ -223,5 +302,40 @@ mod tests {
         assert_eq!(parsed.metadata.author.as_deref(), Some("Magi"));
         assert_eq!(parsed.pages.len(), 1);
         assert!(parsed.pages[0].text.contains("Hello Dream PDF"));
+    }
+
+    #[test]
+    fn rejects_deeply_nested_pdf_arrays_and_dicts_without_stack_overflow() {
+        let mut nested_arrays = b"%PDF-1.7\n1 0 obj\n".to_vec();
+        nested_arrays.extend(std::iter::repeat_n(b'[', MAX_PDF_NESTING_DEPTH + 128));
+        nested_arrays.extend(std::iter::repeat_n(b']', MAX_PDF_NESTING_DEPTH + 128));
+        nested_arrays.extend_from_slice(b"\nendobj\n%%EOF\n");
+        let err = parse_pdf_bytes(&nested_arrays).unwrap_err();
+        assert!(err.contains("nesting depth"), "unexpected error: {err}");
+
+        let mut nested_dicts = b"%PDF-1.7\n1 0 obj\n".to_vec();
+        for _ in 0..(MAX_PDF_NESTING_DEPTH + 128) {
+            nested_dicts.extend_from_slice(b"<< /A ");
+        }
+        nested_dicts.extend_from_slice(b"1");
+        for _ in 0..(MAX_PDF_NESTING_DEPTH + 128) {
+            nested_dicts.extend_from_slice(b" >>");
+        }
+        nested_dicts.extend_from_slice(b"\nendobj\n%%EOF\n");
+        let err = parse_pdf_bytes(&nested_dicts).unwrap_err();
+        assert!(err.contains("nesting depth"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn ignores_brackets_inside_binary_streams_and_strings() {
+        let mut payload = b"%PDF-1.7\n1 0 obj\n<< /Length 300 >>\nstream\n".to_vec();
+        payload.extend(std::iter::repeat_n(b'[', 300));
+        payload.extend_from_slice(b"\nendstream\nendobj\n");
+        assert!(check_pdf_nesting_depth(&payload).is_ok());
+
+        let mut in_string = b"%PDF-1.7\n1 0 obj\n(".to_vec();
+        in_string.extend(std::iter::repeat_n(b'[', 300));
+        in_string.extend_from_slice(b")\nendobj\n");
+        assert!(check_pdf_nesting_depth(&in_string).is_ok());
     }
 }

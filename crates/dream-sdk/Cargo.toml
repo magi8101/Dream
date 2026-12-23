@@ -21,17 +21,17 @@ tui = ["workspace", "extensibility", "lsp", "dep:dream-tui"]
 readers = ["dep:comp-markdown", "dep:comp-csv", "dep:comp-pdf", "dep:comp-data"]
 
 [dependencies]
-dream-buffer = { version = "0.5.6", path = "../dream-buffer" }
-dream-kernel = { version = "0.5.6", path = "../dream-kernel", default-features = false }
-dream-platform = { version = "0.5.6", path = "../dream-platform", optional = true }
-comp-markdown = { version = "0.5.6", path = "../comp-markdown", optional = true }
-comp-csv = { version = "0.5.6", path = "../comp-csv", optional = true }
-comp-data = { version = "0.5.6", path = "../comp-data", optional = true }
+dream-buffer = { version = "0.5.7", path = "../dream-buffer" }
+dream-kernel = { version = "0.5.7", path = "../dream-kernel", default-features = false }
+dream-platform = { version = "0.5.7", path = "../dream-platform", optional = true }
+comp-markdown = { version = "0.5.7", path = "../comp-markdown", optional = true }
+comp-csv = { version = "0.5.7", path = "../comp-csv", optional = true }
+comp-data = { version = "0.5.7", path = "../comp-data", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-comp-lsp = { version = "0.5.6", path = "../comp-lsp", optional = true }
-comp-pdf = { version = "0.5.6", path = "../comp-pdf", optional = true }
-dream-tui = { version = "0.5.6", path = "../dream-tui", optional = true }
+comp-lsp = { version = "0.5.7", path = "../comp-lsp", optional = true }
+comp-pdf = { version = "0.5.7", path = "../comp-pdf", optional = true }
+dream-tui = { version = "0.5.7", path = "../dream-tui", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

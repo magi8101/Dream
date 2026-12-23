@@ -28,6 +28,26 @@ pub fn sanitize_for_terminal(s: &str) -> String {
     out
 }
 
+/// Truncates `s` to at most `max_chars` Unicode scalar values, appending `…` when
+/// truncated so TUI sidebar rows, banners, and status bars never hard-clip mid-word
+/// into borders.
+#[must_use]
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 /// Renders the active `TuiApp` state (optional banner, folder explorer sidebar,
 /// text/hex editor viewport, and status bar) into a `ratatui::Frame`.
 pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
@@ -176,6 +196,7 @@ pub fn render(app: &mut TuiApp, frame: &mut Frame<'_>) {
                 None => String::new(),
             },
         };
+        let banner_text = truncate_with_ellipsis(&banner_text, usize::from(b_area.width));
         let banner = Paragraph::new(banner_text).style(
             Style::default()
                 .fg(Color::Black)
@@ -286,6 +307,9 @@ fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
             .unwrap_or_else(|| app.explorer.root.display().to_string()),
     );
 
+    let max_title = usize::from(area.width).saturating_sub(3).max(1);
+    let root_label = truncate_with_ellipsis(&root_label, max_title);
+
     let block = Block::default()
         .title(format!(" {root_label} "))
         .borders(Borders::RIGHT)
@@ -294,6 +318,9 @@ fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(block, area);
 
     let visible_height = usize::from(inner.height).max(1);
+    let inner_width = usize::from(inner.width);
+    // Keep 1 column of breathing room before the vertical divider `│`.
+    let text_max_cols = inner_width.saturating_sub(1);
     app.explorer.ensure_visible(visible_height);
 
     let mut lines = Vec::with_capacity(visible_height);
@@ -313,7 +340,15 @@ fn render_explorer(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
             ""
         };
         let safe_name = sanitize_for_terminal(&row.entry.name);
-        let text = format!("{indent}{icon}{safe_name}{suffix}");
+        let raw_text = format!("{indent}{icon}{safe_name}{suffix}");
+        let mut text = truncate_with_ellipsis(&raw_text, text_max_cols);
+        if idx == app.explorer.selected {
+            // Pad selected row cleanly to full sidebar width (still leaving 1 col before `│`)
+            let char_len = text.chars().count();
+            if char_len < text_max_cols {
+                text.push_str(&" ".repeat(text_max_cols - char_len));
+            }
+        }
 
         let style = if idx == app.explorer.selected {
             if focused {
@@ -512,6 +547,23 @@ fn render_status_bar(
         pane,
         sanitize_for_terminal(&app.status_message)
     );
+    let status = truncate_with_ellipsis(&status, usize::from(status_area.width));
     let bar = Paragraph::new(status).style(Style::default().fg(Color::Black).bg(Color::Gray));
     frame.render_widget(bar, status_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_with_ellipsis_respects_column_budget_and_utf8() {
+        assert_eq!(truncate_with_ellipsis("short.rs", 12), "short.rs");
+        assert_eq!(
+            truncate_with_ellipsis("  cuda-keyring_1.1-1_all.deb", 22),
+            "  cuda-keyring_1.1-1_…"
+        );
+        assert_eq!(truncate_with_ellipsis("abcdef", 1), "…");
+        assert_eq!(truncate_with_ellipsis("abcdef", 0), "");
+    }
 }

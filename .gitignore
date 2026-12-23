@@ -31,3 +31,11 @@ GEMINI.md
 .claude/
 .gemini/
 .superpowers/
+
+# Local promo / brag video renders (never commit)
+brag-output/
+brag-output-*/
+**/brag-output/
+**/brag-output-*/
+.brag/
+**/.brag/

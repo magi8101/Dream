@@ -87,6 +87,9 @@ actions!(
         TogglePreview,
         ToggleSplitPreview,
         CommandPalette,
+        OpenSettings,
+        ToggleWordWrap,
+        ShowProblems,
         ToggleTheme,
         ZoomIn,
         ZoomOut,
@@ -226,6 +229,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-alt-v", ToggleSplitPreview, None),
         KeyBinding::new("ctrl-shift-p", CommandPalette, None),
         KeyBinding::new("cmd-shift-p", CommandPalette, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("alt-z", ToggleWordWrap, None),
+        KeyBinding::new("ctrl-shift-m", ShowProblems, None),
+        KeyBinding::new("cmd-shift-m", ShowProblems, None),
         KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
         KeyBinding::new("cmd-alt-t", ToggleTheme, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
@@ -1553,7 +1561,23 @@ impl DreamApp {
 
     fn on_toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
         self.workbench.toggle_theme();
+        self.workbench.save_settings();
         self.shape_cache.clear();
+        cx.notify();
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.settings_open = !self.workbench.settings_open;
+        cx.notify();
+    }
+
+    fn on_toggle_word_wrap(&mut self, _: &ToggleWordWrap, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.toggle_word_wrap();
+        cx.notify();
+    }
+
+    fn on_show_problems(&mut self, _: &ShowProblems, _: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.show_panel_tab(PanelTab::Problems);
         cx.notify();
     }
 
@@ -1601,6 +1625,11 @@ impl DreamApp {
     }
 
     fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.settings_open {
+            self.workbench.settings_open = false;
+            cx.notify();
+            return;
+        }
         if self.explorer_prompt.take().is_some() {
             self.workbench.layout.focus = FocusTarget::Editor;
             cx.notify();
@@ -5220,12 +5249,183 @@ impl DreamApp {
             }
 
             container.into_any_element()
+        } else if active_tab == PanelTab::Problems {
+            let diags = self.workbench.all_diagnostics();
+            let lsp_status_label = match self.workbench.lsp.status() {
+                dream_workbench::lsp_host::LspStatus::Disabled => "LSP: Disabled".to_owned(),
+                dream_workbench::lsp_host::LspStatus::Untrusted => {
+                    "LSP: Workspace Untrusted".to_owned()
+                }
+                dream_workbench::lsp_host::LspStatus::Stopped => "LSP: Stopped".to_owned(),
+                dream_workbench::lsp_host::LspStatus::Running { server } => {
+                    format!("LSP: {server} (active)")
+                }
+                dream_workbench::lsp_host::LspStatus::Backoff { server, attempt } => {
+                    format!("LSP: {server} restarting (attempt {attempt}/5)")
+                }
+                dream_workbench::lsp_host::LspStatus::Crashed { server, reason } => {
+                    format!("LSP: {server} stopped ({reason})")
+                }
+            };
+            let is_running = matches!(
+                self.workbench.lsp.status(),
+                dream_workbench::lsp_host::LspStatus::Running { .. }
+            );
+            let mut list = div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .p_2()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(c(t.border))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(c(t.description_foreground))
+                                .child(lsp_status_label),
+                        )
+                        .child(
+                            div()
+                                .id("problems-lsp-toggle-btn")
+                                .role(Role::Button)
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_size(px(11.5))
+                                .cursor_pointer()
+                                .bg(c(if is_running {
+                                    t.list_hover_background
+                                } else {
+                                    t.button_background
+                                }))
+                                .text_color(c(if is_running {
+                                    t.editor_foreground
+                                } else {
+                                    t.button_foreground
+                                }))
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_running {
+                                        this.workbench.stop_lsp();
+                                    } else {
+                                        this.workbench.trust_and_start_lsp();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if is_running {
+                                    "Stop LSP"
+                                } else {
+                                    "Trust & Start LSP"
+                                }),
+                        ),
+                );
+            if diags.is_empty() {
+                list = list.child(
+                    div()
+                        .pt_2()
+                        .text_size(px(12.0))
+                        .text_color(c(t.description_foreground))
+                        .child("No problems have been detected in the workspace."),
+                );
+            } else {
+                for (idx, diag) in diags.into_iter().take(64).enumerate() {
+                    let (badge, badge_col) = match diag.severity {
+                        dream_workbench::lsp_host::DiagnosticSeverity::Error => (
+                            "⊗",
+                            dream_workbench::theme::RgbaColor::rgb(0xF14C4C),
+                        ),
+                        dream_workbench::lsp_host::DiagnosticSeverity::Warning => (
+                            "⚠",
+                            dream_workbench::theme::RgbaColor::rgb(0xCCA700),
+                        ),
+                        dream_workbench::lsp_host::DiagnosticSeverity::Info => (
+                            "ℹ",
+                            dream_workbench::theme::RgbaColor::rgb(0x3794FF),
+                        ),
+                    };
+                    let target_bid = diag.buffer_id;
+                    let target_off = diag.byte_range.start;
+                    let loc = format!(
+                        "{}  [Ln {}, Col {}]",
+                        diag.file_name,
+                        diag.line_0based + 1,
+                        diag.col_0based + 1
+                    );
+                    list = list.child(
+                        div()
+                            .id(("problem-row", idx))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(t.list_hover_background)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(tab_i) = this
+                                    .workbench
+                                    .tabs
+                                    .iter()
+                                    .position(|tab| tab.buffer_id == target_bid)
+                                {
+                                    this.workbench.active_tab = tab_i;
+                                    this.workbench.tabs[tab_i].view.set_caret(target_off);
+                                    this.workbench.ensure_caret_visible(24);
+                                    this.workbench.layout.focus = FocusTarget::Editor;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(c(badge_col))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(c(t.editor_foreground))
+                                            .child(diag.message),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .text_color(c(t.description_foreground))
+                                    .child(loc),
+                            ),
+                    );
+                }
+            }
+            list.into_any_element()
         } else {
             let body_text = match active_tab {
-                PanelTab::Problems => {
-                    "No LSP problems reported (marketplace syntax grammars & extensions arrive in v0.6.0 via .vsix)"
-                        .to_owned()
-                }
+                PanelTab::Problems => String::new(),
                 PanelTab::FindResults => self.workbench.find.status.clone().unwrap_or_else(|| {
                     "Press Ctrl+F / Ctrl+H to search or replace asynchronously".to_owned()
                 }),
@@ -5288,6 +5488,270 @@ impl DreamApp {
             .child(body_el)
     }
 
+    fn render_settings_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.workbench.theme;
+        let s = &self.workbench.settings;
+        let settings_path_disp = self.workbench.settings_path.display().to_string();
+
+        type ToggleCb = Box<dyn Fn(&mut DreamApp, &mut Context<DreamApp>)>;
+        let toggle_row = |id: &'static str,
+                          label: &'static str,
+                          desc: &'static str,
+                          checked: bool,
+                          on_toggle: ToggleCb| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(t.editor_foreground))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(c(t.description_foreground))
+                                .child(desc),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .role(Role::Button)
+                        .px_3()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .bg(c(if checked {
+                            t.button_background
+                        } else {
+                            t.list_hover_background
+                        }))
+                        .text_color(c(if checked {
+                            t.button_foreground
+                        } else {
+                            t.editor_foreground
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_toggle(this, cx);
+                            this.workbench.save_settings();
+                            cx.notify();
+                        }))
+                        .child(if checked { "ON" } else { "OFF" }),
+                )
+        };
+
+        let mut card = div()
+            .id("settings-card")
+            .w(px(540.0))
+            .max_w(px(640.0))
+            .p_4()
+            .rounded(px(8.0))
+            .bg(c(t.quick_input_background))
+            .border_1()
+            .border_color(c(t.border))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.editor_foreground))
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(c(t.description_foreground))
+                                    .child(settings_path_disp),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-close-btn")
+                            .role(Role::Button)
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .hover(|st| st.bg(c(t.list_hover_background)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workbench.settings_open = false;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("Close (Esc)"),
+                    ),
+            )
+            .child(toggle_row(
+                "set-theme",
+                "Dark Theme",
+                "Switch between VS Code Dark Modern and Light Modern",
+                self.workbench.theme.kind == dream_workbench::theme::ThemeKind::DarkModern,
+                Box::new(|this, _| {
+                    this.workbench.toggle_theme();
+                    this.shape_cache.clear();
+                }),
+            ))
+            .child(toggle_row(
+                "set-word-wrap",
+                "Word Wrap (Alt+Z)",
+                "Soft-wrap long lines (auto-disabled for >64 MiB paged files)",
+                s.word_wrap,
+                Box::new(|this, _| {
+                    this.workbench.settings.word_wrap = !this.workbench.settings.word_wrap;
+                }),
+            ))
+            .child(toggle_row(
+                "set-auto-close",
+                "Auto-Close Pairs",
+                "Automatically close (), [], {}, quotes (suppressed in strings/comments)",
+                s.auto_close_pairs,
+                Box::new(|this, _| {
+                    this.workbench.settings.auto_close_pairs =
+                        !this.workbench.settings.auto_close_pairs;
+                }),
+            ))
+            .child(toggle_row(
+                "set-overview-ruler",
+                "Scrollbar Overview Ruler",
+                "Show cached caret, Find match, and LSP diagnostic ticks in scrollbar",
+                s.show_overview_ruler,
+                Box::new(|this, _| {
+                    this.workbench.settings.show_overview_ruler =
+                        !this.workbench.settings.show_overview_ruler;
+                }),
+            ))
+            .child(toggle_row(
+                "set-lsp-enabled",
+                "Language Server (LSP)",
+                "Allow workspace-trusted LSP servers (rust-analyzer, pyright, tsserver)",
+                s.lsp_enabled,
+                Box::new(|this, _| {
+                    this.workbench.settings.lsp_enabled = !this.workbench.settings.lsp_enabled;
+                    if !this.workbench.settings.lsp_enabled {
+                        this.workbench.stop_lsp();
+                    }
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(t.editor_foreground))
+                            .child(format!(
+                                "Editor Font Size: {:.0}px",
+                                self.workbench.layout.editor_font_size
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("set-font-minus")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(c(t.list_hover_background))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workbench.layout.zoom_out();
+                                        this.workbench.save_settings();
+                                        this.shape_cache.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .id("set-font-plus")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(c(t.list_hover_background))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workbench.layout.zoom_in();
+                                        this.workbench.save_settings();
+                                        this.shape_cache.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("+"),
+                            ),
+                    ),
+            );
+
+        if !self.workbench.settings_warnings.is_empty() {
+            card = card.child(
+                div()
+                    .pt_2()
+                    .text_size(px(11.0))
+                    .text_color(c(dream_workbench::theme::RgbaColor::rgb(0xCCA700)))
+                    .child(format!(
+                        "Note: {}",
+                        self.workbench.settings_warnings.join(" · ")
+                    )),
+            );
+        }
+
+        div()
+            .id("settings-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(56.0))
+            .bg(c(t.overlay_scrim))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.workbench.settings_open = false;
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }))
+            .child(card)
+            .into_any_element()
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.workbench.theme;
         let items = self.workbench.visible_status_items();
@@ -5317,6 +5781,34 @@ impl DreamApp {
                     .child(format!("⎇ {branch}")),
             );
         }
+        let diag_counts = self.workbench.workspace_diagnostic_counts();
+        let diag_color = if diag_counts.errors > 0 {
+            dream_workbench::theme::RgbaColor::rgb(0xF14C4C)
+        } else if diag_counts.warnings > 0 {
+            dream_workbench::theme::RgbaColor::rgb(0xCCA700)
+        } else {
+            t.status_bar_foreground
+        };
+        left = left.child(
+            div()
+                .id("status-problems-btn")
+                .role(Role::Button)
+                .aria_label("Toggle Problems Panel (Ctrl+Shift+M)")
+                .flex_none()
+                .whitespace_nowrap()
+                .px(px(6.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_color(c(diag_color))
+                .hover(|s| s.bg(c(t.list_hover_background)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workbench.show_panel_tab(PanelTab::Problems);
+                    cx.notify();
+                }))
+                .child(format!("⊗ {}  ⚠ {}", diag_counts.errors, diag_counts.warnings)),
+        );
         for item in left_items {
             left = left.child(
                 div()
@@ -7024,6 +7516,9 @@ impl Render for DreamApp {
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_toggle_split_preview))
             .on_action(cx.listener(Self::on_command_palette))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_toggle_word_wrap))
+            .on_action(cx.listener(Self::on_show_problems))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
@@ -7078,6 +7573,9 @@ impl Render for DreamApp {
         }
         if let Some(overlay) = self.render_overlay(cx) {
             root = root.child(overlay);
+        }
+        if self.workbench.settings_open {
+            root = root.child(self.render_settings_overlay(cx));
         }
         root
     }

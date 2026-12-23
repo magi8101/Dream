@@ -2,6 +2,34 @@
 
 All notable changes to **Dream** are documented in this file.
 
+## [0.5.7] - 2026-12-23
+
+### Added — Pure-Rust Mermaid Diagrams, Upgraded GitHub Markdown, Settings UI, Workspace LSP & Problems Panel, Word Wrap & Overview Ruler
+- **Pure-Rust Mermaid Diagram Rendering (`dream-ui`):**
+  - Added `mermaid-rs-renderer 0.3` (`MIT`, pure Rust, `default-features = false`, zero Node.js / zero browser) rendered natively via GPUI's built-in SVG rasterizer (`Image::from_bytes(ImageFormat::Svg, ...)`).
+  - **Standalone `.mmd` / `.mermaid` files (`ReaderKind::Mermaid`):** Open in live Split Preview (`Diagram`) by default with zoom controls (`−`, `100%`, `+`, reset), `Copy SVG`, and live syntax-error reporting.
+  - **Inline ```` ```mermaid ```` blocks in Markdown:** Rendered directly inside Markdown Preview with `Copy Source` and `Copy SVG` actions, revision/hash-cached per theme (`Theme::dark()` / `Theme::modern()`).
+- **Upgraded GitHub-Flavored Markdown Reader (`comp-markdown`, `dream-workbench`, `dream-ui`):**
+  - Revision-keyed `MarkdownDocument` cache in `ReaderViewState` (zero re-parsing while scrolling or hovering).
+  - **13-language syntax-highlighted fenced code blocks** via `LanguageId::from_fence_tag()` + `tokenize_line()` with horizontal scrolling and 500-line cap indicator.
+  - **GitHub Alerts / Callouts** (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`) styled with colored accent bars and tinted backgrounds for Dark & Light themes.
+  - **Native Shields.io & GitHub Actions badge pills** (`Inline::Badge`), **HTML `<p align="center"><img .../></p>`** (`Block::HtmlImage`) with relative local image rendering, **`<details><summary>`** (`Block::Details`), **`<kbd>`** keycaps, **`***bold italic***`**, true **nested lists** with child blocks, **table column alignment**, and a toggleable **Outline / Table of Contents** bar.
+- **Strict-Subset `settings.toml` & Visual Settings Overlay (`dream-workbench`, `dream-ui`):**
+  - Added zero-dep `[editor]` / `[ui]` / `[lsp]` TOML subset parser and atomic writer (`DreamDirs::resolve().config_dir/settings.toml`) with graceful warnings on unknown keys or malformed values, plus an interactive **`Ctrl+,`** Settings overlay.
+- **Workspace-Scoped LSP Host & VS Code-Style Diagnostics (`dream-workbench`, `dream-ui`):**
+  - Added `LspHost` with explicit Workspace Trust gating, automatic `shutdown`/`exit`/`kill` on workspace switch or drop, and exponential crash-restart backoff (`1s → 2s → 4s → 8s → 16s`, max 5 restarts / 60 s).
+  - Added VS Code-style **Problems panel** (`Ctrl+Shift+M` / clickable bottom-left `⊗ N  ⚠ M` status bar pill) with `Trust & Start LSP` / `Stop LSP` controls, clickable `[Ln X, Col Y]` jump rows, and post-shape wavy squiggly underlines (`#F14C4C` / `#CCA700` / `#3794FF`) painted with zero `ShapeCacheKey` impact.
+- **Word Wrap (`Alt+Z`) & Cached Overview Ruler (`dream-ui`):**
+  - Added `Alt+Z` Word Wrap toggle (auto-disabled on `>64 MiB` disk-paged files to preserve `O(1)` scroll math) and a zero-scan Overview Ruler plotting cached caret, LSP diagnostic, and Find match markers.
+
+### Fixed & Hardened
+- **Security — PDF Stack Overflow Mitigation (`comp-pdf`, Dependabot #1/#2/#3):**
+  - Upgraded `lopdf` `0.42.0` → `0.48.0` (`default-features = false`, zero `cc` preserved) and added a linear-time $O(N)$ pre-parse nesting-depth guard (`MAX_PDF_NESTING_DEPTH = 128`, skipping binary `stream ... endstream` payloads and strings) with regression unit tests.
+- **TUI Explorer & Status Bar Overflow Fix (`dream-tui`):**
+  - Added `truncate_with_ellipsis()` with a 1-column right margin before the explorer separator `│` and full-width selected-row highlight so long filenames and status banners cleanly truncate with `…` instead of colliding with pane borders.
+- **Faster TUI Crash-Recovery Flush & Installer Tag Validation (`dream-tui`, `docs/public/install.{sh,ps1}`):**
+  - Tightened TUI journal flush debounce from `2 s` → `250 ms` and enforced strict `^v[0-9]+\.[0-9]+\.[0-9]+$` release tag validation in both shell and PowerShell installers.
+
 ## [0.5.6] - 2026-12-22
 
 ### Added — Cross-OS Desktop Integration ("Open with Dream"), Git Branch Pill & Multi-Caret Editing Polish

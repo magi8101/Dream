@@ -10,7 +10,7 @@ keywords = ["pdf", "reader", "parser", "dream"]
 categories = ["text-processing", "parsing"]
 
 [dependencies]
-lopdf = { version = "0.42", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 
 [lints]
 workspace = true

@@ -541,7 +541,7 @@ fn run_loop(
         // True 2-second post-edit debounce for crash-recovery snapshots
         if let Some(last_edit) = app.last_edit_at
             && app.recovery_dirty
-            && last_edit.elapsed() >= Duration::from_secs(2)
+            && last_edit.elapsed() >= Duration::from_millis(250)
         {
             app.flush_recovery_if_needed();
         }

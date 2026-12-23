@@ -193,16 +193,25 @@ impl Element for EditorCanvasElement {
         let bracket_pair: Option<(usize, usize)>;
         let target_buffer_id: Option<BufferId>;
         let hovered_line_idx: Option<usize>;
+        let buffer_diagnostics: Vec<dream_workbench::lsp_host::DiagnosticEntry>;
+        let cached_find_lines: Vec<usize>;
+        let show_overview_ruler: bool;
 
         {
             let app = self.app.read(cx);
             theme = app.workbench.theme;
             font_size_f32 = app.workbench.layout.editor_font_size;
             line_height_f32 = app.workbench.layout.line_height_px();
+            show_overview_ruler = app.workbench.settings.show_overview_ruler;
             hovered_line_idx = if self.secondary.is_none() {
                 app.hovered_editor_line
             } else {
                 None
+            };
+            cached_find_lines = if self.secondary.is_none() && app.workbench.find.visible {
+                app.workbench.find.cached_match_lines.clone()
+            } else {
+                Vec::new()
             };
             if let Some((sec_buf, sec_scroll)) = self.secondary {
                 target_buffer_id = Some(sec_buf);
@@ -351,6 +360,9 @@ impl Element for EditorCanvasElement {
                     bracket_pair = None;
                 }
             }
+            buffer_diagnostics = target_buffer_id
+                .map(|bid| app.workbench.diagnostics_for_buffer(bid))
+                .unwrap_or_default();
         }
 
         let font_size = px(font_size_f32);
@@ -800,6 +812,57 @@ impl Element for EditorCanvasElement {
                     }
                 }
 
+                // VS Code-style post-shape diagnostic squiggly underlines (zero shape-cache impact!)
+                for diag in &buffer_diagnostics {
+                    if diag.byte_range.end >= line_start && diag.byte_range.start <= content_end {
+                        let d_start = diag.byte_range.start.max(line_start + slice_offset);
+                        let d_end = diag
+                            .byte_range
+                            .end
+                            .min(content_end)
+                            .max(d_start.saturating_add(1).min(content_end));
+                        if d_start <= content_end {
+                            let x0 = text_origin_x + shaped_line.x_for_index(doc_to_visual(d_start));
+                            let raw_x1 =
+                                text_origin_x + shaped_line.x_for_index(doc_to_visual(d_end));
+                            let x1 = if raw_x1 > x0 + px(3.0) {
+                                raw_x1
+                            } else {
+                                x0 + px(7.0)
+                            };
+                            let squiggle_color = match diag.severity {
+                                dream_workbench::lsp_host::DiagnosticSeverity::Error => {
+                                    dream_workbench::theme::RgbaColor::rgb(0xF14C4C)
+                                }
+                                dream_workbench::lsp_host::DiagnosticSeverity::Warning => {
+                                    dream_workbench::theme::RgbaColor::rgb(0xCCA700)
+                                }
+                                dream_workbench::lsp_host::DiagnosticSeverity::Info => {
+                                    dream_workbench::theme::RgbaColor::rgb(0x3794FF)
+                                }
+                            };
+                            // Crisp alternating wave teeth along the baseline (O(span_px / 3))
+                            let base_y = row_y + line_height - px(2.5);
+                            let mut sx = f32::from(x0);
+                            let end_x = f32::from(x1).min(f32::from(bounds.right()));
+                            let mut tooth = 0usize;
+                            while sx < end_x {
+                                let seg_w = (end_x - sx).min(2.5);
+                                let y_off = if tooth.is_multiple_of(2) { 0.0 } else { 1.2 };
+                                caret_quads.push(fill(
+                                    Bounds::new(
+                                        point(px(sx), base_y + px(y_off)),
+                                        size(px(seg_w), px(1.3)),
+                                    ),
+                                    c(squiggle_color),
+                                ));
+                                sx += 2.5;
+                                tooth += 1;
+                            }
+                        }
+                    }
+                }
+
                 // Selection highlight quads
                 for sel in &selections {
                     if !sel.is_empty() && sel.end() > line_start && sel.start() <= line_end_raw {
@@ -912,6 +975,54 @@ impl Element for EditorCanvasElement {
                 ),
                 c(thumb_color),
             ));
+
+            // Cached Overview Ruler markers on the scrollbar track (zero scanning during paint)
+            if show_overview_ruler && total_line_count > 0 {
+                let track_h = f32::from(bounds.size.height).max(1.0);
+                let denom = total_line_count.max(1) as f32;
+                // 1. Active caret line marker
+                let caret_y = (active_line_idx as f32 / denom).clamp(0.0, 1.0) * (track_h - 2.0);
+                scrollbar_quads.push(fill(
+                    Bounds::new(
+                        point(track_left + px(2.0), bounds.top() + px(caret_y)),
+                        size(px(SCROLLBAR_WIDTH_PX - 4.0), px(2.0)),
+                    ),
+                    c(theme.focus_border),
+                ));
+                // 2. Cached Find match line markers
+                for &m_line in cached_find_lines.iter().take(256) {
+                    let my = (m_line as f32 / denom).clamp(0.0, 1.0) * (track_h - 2.0);
+                    scrollbar_quads.push(fill(
+                        Bounds::new(
+                            point(track_left + px(2.0), bounds.top() + px(my)),
+                            size(px(4.0), px(2.0)),
+                        ),
+                        c(dream_workbench::theme::RgbaColor::rgb(0xEA8C00)),
+                    ));
+                }
+                // 3. Cached LSP diagnostic markers (right half of track, VS Code style)
+                for diag in buffer_diagnostics.iter().take(256) {
+                    let dy = (diag.line_0based as f32 / denom).clamp(0.0, 1.0) * (track_h - 2.0);
+                    let col = match diag.severity {
+                        dream_workbench::lsp_host::DiagnosticSeverity::Error => {
+                            dream_workbench::theme::RgbaColor::rgb(0xF14C4C)
+                        }
+                        dream_workbench::lsp_host::DiagnosticSeverity::Warning => {
+                            dream_workbench::theme::RgbaColor::rgb(0xCCA700)
+                        }
+                        dream_workbench::lsp_host::DiagnosticSeverity::Info => {
+                            dream_workbench::theme::RgbaColor::rgb(0x3794FF)
+                        }
+                    };
+                    scrollbar_quads.push(fill(
+                        Bounds::new(
+                            point(track_left + px(SCROLLBAR_WIDTH_PX - 6.0), bounds.top() + px(dy)),
+                            size(px(4.0), px(2.5)),
+                        ),
+                        c(col),
+                    ));
+                }
+            }
         }
 
         let total_prepaint_ns = prepaint_start.elapsed().as_nanos();

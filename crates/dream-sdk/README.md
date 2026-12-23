@@ -48,14 +48,14 @@ assert_eq!(std::fs::read_to_string(&path)?, "hello Dream\n");
 
 ```toml
 [dependencies]
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.6", default-features = false, features = ["core", "workspace", "extensibility", "async", "readers"] }
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.7", default-features = false, features = ["core", "workspace", "extensibility", "async", "readers"] }
 ```
 
 For `wasm32-unknown-unknown`:
 
 ```toml
 [dependencies]
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.6", default-features = false, features = ["core", "workspace", "extensibility", "readers"] }
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.7", default-features = false, features = ["core", "workspace", "extensibility", "readers"] }
 ```
 
 ## License

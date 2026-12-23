@@ -10,6 +10,8 @@
 
 pub mod editor_state;
 pub mod layout;
+pub mod lsp_host;
+pub mod settings;
 pub mod syntax;
 pub mod theme;
 
@@ -324,6 +326,31 @@ pub const BUILTIN_COMMANDS: &[PaletteCommand] = &[
         shortcut: "Ctrl+Shift+\\",
     },
     PaletteCommand {
+        id: "workbench.openSettings",
+        title: "Preferences: Open Settings",
+        shortcut: "Ctrl+,",
+    },
+    PaletteCommand {
+        id: "view.toggleWordWrap",
+        title: "View: Toggle Word Wrap",
+        shortcut: "Alt+Z",
+    },
+    PaletteCommand {
+        id: "view.problems",
+        title: "View: Problems",
+        shortcut: "Ctrl+Shift+M",
+    },
+    PaletteCommand {
+        id: "lsp.start",
+        title: "LSP: Trust Workspace & Start Language Server",
+        shortcut: "",
+    },
+    PaletteCommand {
+        id: "lsp.stop",
+        title: "LSP: Stop Language Server",
+        shortcut: "",
+    },
+    PaletteCommand {
         id: "view.toggleTelemetry",
         title: "Developer: Toggle 120 Hz Frame Telemetry",
         shortcut: "F12",
@@ -344,6 +371,8 @@ pub struct FindState {
     pub replace_text: String,
     pub case_sensitive: bool,
     pub last_match_offset: Option<usize>,
+    /// Already-computed match line numbers (0-based) for the overview ruler (zero scan on paint).
+    pub cached_match_lines: Vec<usize>,
     pub searching: bool,
     pub status: Option<String>,
 }
@@ -357,6 +386,7 @@ impl Default for FindState {
             replace_text: String::new(),
             case_sensitive: true,
             last_match_offset: None,
+            cached_match_lines: Vec::new(),
             searching: false,
             status: None,
         }
@@ -396,6 +426,11 @@ pub struct Workbench {
     pub workspace_search_results: Vec<WorkspaceSearchMatch>,
     pub workspace_search_status: Option<String>,
     pub git_branch: Option<String>,
+    pub settings: settings::DreamSettings,
+    pub settings_path: PathBuf,
+    pub settings_warnings: Vec<String>,
+    pub settings_open: bool,
+    pub lsp: lsp_host::LspHost,
     pending_jump_on_open: Option<(PathBuf, usize)>,
     pub palette_query: String,
     pub palette_selected: usize,
@@ -429,11 +464,28 @@ impl Workbench {
         expanded_dirs.insert(workspace_root.clone());
         let initial_doc_id = format!("gui-{}-1", std::process::id());
 
+        let settings_path = settings::DreamSettings::default_path();
+        let loaded_settings = settings::DreamSettings::load_from_path(&settings_path);
+        let mut settings_warnings = Vec::new();
+        for key in loaded_settings.unknown_keys {
+            settings_warnings.push(format!("unknown setting key ignored: {key}"));
+        }
+        settings_warnings.extend(loaded_settings.parse_warnings);
+        let theme = if loaded_settings.settings.theme == "light" {
+            DreamTheme::light_modern()
+        } else {
+            DreamTheme::dark_modern()
+        };
+        let layout = WorkbenchLayout {
+            editor_font_size: loaded_settings.settings.font_size.clamp(10.0, 28.0),
+            ..Default::default()
+        };
+
         let mut wb = Self {
             kernel,
             runtime,
-            theme: DreamTheme::dark_modern(),
-            layout: WorkbenchLayout::default(),
+            theme,
+            layout,
             tabs: vec![EditorTab {
                 buffer_id: id,
                 view: EditorViewState::new(),
@@ -459,6 +511,11 @@ impl Workbench {
             workspace_search_results: Vec::new(),
             workspace_search_status: None,
             git_branch: resolve_git_branch(&workspace_root),
+            settings: loaded_settings.settings,
+            settings_path,
+            settings_warnings,
+            settings_open: false,
+            lsp: lsp_host::LspHost::new(),
             pending_jump_on_open: None,
             palette_query: String::new(),
             palette_selected: 0,
@@ -507,6 +564,9 @@ impl Workbench {
             doc_id,
         ) {
             self.pending_journal_flushes.push((id, task));
+        }
+        if let Some(path) = self.kernel.buffer_info(id).ok().and_then(|i| i.path) {
+            self.lsp.sync_buffer(&mut self.kernel, id, &path);
         }
     }
 
@@ -1561,6 +1621,10 @@ impl Workbench {
     /// - Skips over an existing matching closing delimiter when typing `)`, `]`, `}`, `"`, `'`.
     /// - Suppresses auto-close inside strings and comments (reusing the syntax tokenizer!).
     pub fn insert_text_smart_pairs(&mut self, text: &str) {
+        if !self.settings.auto_close_pairs {
+            self.insert_text(text, true);
+            return;
+        }
         let Some(tab_idx) = (self.active_tab < self.tabs.len()).then_some(self.active_tab) else {
             return;
         };
@@ -2611,6 +2675,7 @@ impl Workbench {
     /// Switches the open workspace folder, resetting the Explorer tree and scanning the new root.
     pub fn set_workspace_root(&mut self, root: PathBuf) {
         self.record_recent_folder(root.clone());
+        self.lsp.reset_for_workspace(&mut self.kernel);
         self.workspace_root = root.clone();
         self.git_branch = resolve_git_branch(&root);
         self.explorer_rows.clear();
@@ -3667,6 +3732,21 @@ impl Workbench {
             "view.zoomIn" => self.layout.zoom_in(),
             "view.zoomOut" => self.layout.zoom_out(),
             "view.zoomReset" => self.layout.zoom_reset(),
+            "workbench.openSettings" => {
+                self.settings_open = !self.settings_open;
+            }
+            "view.toggleWordWrap" => {
+                self.toggle_word_wrap();
+            }
+            "view.problems" => {
+                self.show_panel_tab(PanelTab::Problems);
+            }
+            "lsp.start" => {
+                self.trust_and_start_lsp();
+            }
+            "lsp.stop" => {
+                self.stop_lsp();
+            }
             "view.toggleTelemetry" => {
                 self.layout.show_frame_telemetry = !self.layout.show_frame_telemetry;
             }
@@ -4047,6 +4127,163 @@ impl Workbench {
         self.rebuild_explorer_rows();
     }
 
+    /// Saves `self.settings` atomically to `self.settings_path`.
+    pub fn save_settings(&mut self) {
+        self.settings.font_size = self.layout.editor_font_size.clamp(10.0, 28.0);
+        self.settings.theme = match self.theme.kind {
+            ThemeKind::DarkModern => "dark".to_owned(),
+            ThemeKind::LightModern => "light".to_owned(),
+        };
+        if let Err(err) = self.settings.save_to_path(&self.settings_path) {
+            self.status_message = err;
+        }
+    }
+
+    /// Toggles visual word wrap (`Alt+Z`) and persists to `settings.toml`.
+    /// Note: automatically disabled on `>64 MiB` disk-paged buffers to preserve `O(1)` scroll math.
+    pub fn toggle_word_wrap(&mut self) {
+        self.settings.word_wrap = !self.settings.word_wrap;
+        self.save_settings();
+        if self.settings.word_wrap && !self.is_word_wrap_active_for_current_tab() {
+            self.status_message =
+                "Word wrap enabled (auto-disabled for >64 MiB paged files)".to_owned();
+        } else {
+            self.status_message = if self.settings.word_wrap {
+                "Word wrap: ON".to_owned()
+            } else {
+                "Word wrap: OFF".to_owned()
+            };
+        }
+    }
+
+    /// Returns `true` if word wrap should be applied to the active tab (always `false` for `>64 MiB` paged files).
+    #[must_use]
+    pub fn is_word_wrap_active_for_current_tab(&self) -> bool {
+        if !self.settings.word_wrap {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        !self.kernel.is_file_backed(tab.buffer_id).unwrap_or(false)
+    }
+
+    /// Explicitly trusts the active workspace and starts the configured LSP server for the active file
+    /// (falling back to `settings.lsp_rust_server`).
+    pub fn trust_and_start_lsp(&mut self) {
+        if !self.settings.lsp_enabled {
+            self.status_message = "LSP is disabled in Settings (Ctrl+,)".to_owned();
+            return;
+        }
+        let ext = self
+            .active_buffer_info()
+            .and_then(|i| i.path)
+            .and_then(|p| p.extension().and_then(|e| e.to_str()).map(str::to_owned))
+            .unwrap_or_else(|| "rs".to_owned());
+        let cmd = self
+            .settings
+            .lsp_command_for_extension(&ext)
+            .unwrap_or(self.settings.lsp_rust_server.as_str())
+            .to_owned();
+        let root = self.workspace_root.clone();
+        match self.lsp.trust_and_start(&mut self.kernel, &root, &cmd) {
+            Ok(()) => {
+                self.status_message = format!("LSP started: {cmd}");
+                self.sync_all_open_buffers_to_lsp();
+            }
+            Err(err) => {
+                self.status_message = format!("LSP: {err}");
+            }
+        }
+    }
+
+    /// Stops any active workspace LSP server cleanly and revokes workspace trust.
+    pub fn stop_lsp(&mut self) {
+        self.lsp.stop(&mut self.kernel);
+        self.status_message = "LSP server stopped".to_owned();
+    }
+
+    /// Pushes all open file-backed tabs (<= 64 MiB) to the active LSP server.
+    pub fn sync_all_open_buffers_to_lsp(&mut self) {
+        let pairs: Vec<(BufferId, PathBuf)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let path = self.kernel.buffer_info(t.buffer_id).ok()?.path?;
+                Some((t.buffer_id, path))
+            })
+            .collect();
+        for (bid, path) in pairs {
+            self.lsp.sync_buffer(&mut self.kernel, bid, &path);
+        }
+    }
+
+    /// Pushes the active tab to the active LSP server if running.
+    pub fn sync_active_buffer_to_lsp(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let bid = tab.buffer_id;
+        if let Some(path) = self.kernel.buffer_info(bid).ok().and_then(|i| i.path) {
+            self.lsp.sync_buffer(&mut self.kernel, bid, &path);
+        }
+    }
+
+    /// Collects all diagnostic entries across all open tabs, sorted by file -> severity -> line.
+    #[must_use]
+    pub fn all_diagnostics(&self) -> Vec<lsp_host::DiagnosticEntry> {
+        let mut all = Vec::new();
+        for tab in &self.tabs {
+            let Ok(info) = self.kernel.buffer_info(tab.buffer_id) else {
+                continue;
+            };
+            all.extend(lsp_host::collect_buffer_diagnostics(
+                &self.kernel,
+                tab.buffer_id,
+                &info.name,
+                info.path,
+            ));
+        }
+        all
+    }
+
+    /// Returns workspace-wide error/warning/info totals for the VS Code status bar pill.
+    #[must_use]
+    pub fn workspace_diagnostic_counts(&self) -> lsp_host::DiagnosticCounts {
+        lsp_host::count_diagnostics(&self.all_diagnostics())
+    }
+
+    /// Returns diagnostics for a single buffer.
+    #[must_use]
+    pub fn diagnostics_for_buffer(&self, id: BufferId) -> Vec<lsp_host::DiagnosticEntry> {
+        let Ok(info) = self.kernel.buffer_info(id) else {
+            return Vec::new();
+        };
+        lsp_host::collect_buffer_diagnostics(&self.kernel, id, &info.name, info.path)
+    }
+
+    /// Returns diagnostic counts for a single buffer (for tab & Explorer badges).
+    #[must_use]
+    pub fn buffer_diagnostic_counts(&self, id: BufferId) -> lsp_host::DiagnosticCounts {
+        lsp_host::count_diagnostics(&self.diagnostics_for_buffer(id))
+    }
+
+    /// Returns diagnostics intersecting `offset` (or on the same line) for hover/caret tooltips.
+    #[must_use]
+    pub fn diagnostics_at_offset(
+        &self,
+        id: BufferId,
+        offset: usize,
+    ) -> Vec<lsp_host::DiagnosticEntry> {
+        self.diagnostics_for_buffer(id)
+            .into_iter()
+            .filter(|d| {
+                (offset >= d.byte_range.start && offset <= d.byte_range.end)
+                    || (d.byte_range.start == d.byte_range.end && offset == d.byte_range.start)
+            })
+            .collect()
+    }
+
     /// Formats a human-readable Find match status (`"3 of 14 · Ln X, Col Y"` or `"Ln X, Col Y"`),
     /// using a strict 12 ms wall-clock budget (and 10,000 match cap) so Find never stalls even on
     /// huge files.
@@ -4192,6 +4429,13 @@ fn fuzzy_subseq(needle: &str, haystack: &str) -> bool {
         }
     }
     false
+}
+
+impl Drop for Workbench {
+    fn drop(&mut self) {
+        // Ensure any spawned LSP server receives shutdown/exit/kill cleanly on exit.
+        self.lsp.stop(&mut self.kernel);
+    }
 }
 
 /// Zero-dependency Git branch reader supporting standard `.git/HEAD`, worktrees & submodules

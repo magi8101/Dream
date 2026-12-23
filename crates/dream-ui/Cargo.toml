@@ -2,7 +2,7 @@
 
 [package]
 name = "dream-ui"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -32,6 +32,7 @@ dream-sdk = { path = "../dream-sdk", default-features = false, features = ["core
 dream-workbench = { path = "../dream-workbench" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+mermaid-rs-renderer = { version = "0.3", default-features = false }
 portable-pty = "0.9"
 vt100 = "0.18"
 

@@ -78,6 +78,35 @@ impl LanguageId {
         }
     }
 
+    /// Detects language from a Markdown fenced code block info string (e.g. `"rust"`, `"ts"`, `"bash"`).
+    #[must_use]
+    pub fn from_fence_tag(tag: &str) -> Self {
+        let key = tag
+            .split([',', ' ', '\t'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match key.as_str() {
+            "rs" | "rust" => Self::Rust,
+            "js" | "mjs" | "cjs" | "jsx" | "javascript" => Self::JavaScript,
+            "ts" | "mts" | "cts" | "tsx" | "typescript" => Self::TypeScript,
+            "py" | "py3" | "python" | "python3" => Self::Python,
+            "json" | "jsonc" | "json5" => Self::Json,
+            "toml" => Self::Toml,
+            "md" | "mdx" | "markdown" => Self::Markdown,
+            "c" | "h" => Self::C,
+            "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hxx" => Self::Cpp,
+            "go" | "golang" => Self::Go,
+            "sh" | "bash" | "zsh" | "fish" | "shell" | "console" | "powershell" | "ps1" => {
+                Self::Shell
+            }
+            "html" | "htm" | "xml" | "svg" | "astro" | "vue" | "svelte" => Self::Html,
+            "css" | "scss" | "less" => Self::Css,
+            _ => Self::Plain,
+        }
+    }
+
     /// Returns whether this language supports nested `/* /* ... */ */` block comments.
     #[must_use]
     pub const fn supports_nested_block_comments(self) -> bool {

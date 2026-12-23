@@ -119,13 +119,12 @@ if [ -z "$VERSION" ]; then
   printf 'Resolving latest Dream release...\n'
   EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   VERSION="${EFFECTIVE_URL##*/}"
-  case "$VERSION" in
-    v[0-9]*.[0-9]*.[0-9]*) ;;
-    *)
-      printf 'dream installer: failed to resolve latest tag (got: %s)\n' "$VERSION" >&2
-      exit 1
-      ;;
-  esac
+fi
+
+# Strictly validate tag format (prevents path traversal or malformed release tags)
+if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  printf 'dream installer: invalid release tag (expected vX.Y.Z, got: %s)\n' "$VERSION" >&2
+  exit 2
 fi
 
 ASSET="dream-${VERSION}-${ARCH}-${OS}"

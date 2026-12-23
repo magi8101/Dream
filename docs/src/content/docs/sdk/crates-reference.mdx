@@ -32,12 +32,12 @@ These workspace crates power Dream's Desktop IDE and can be consumed directly fr
 ## Feature Matrix for `dream-sdk`
 
 ```toml
-# Full native SDK from GitHub v0.5.6 (core + workspace + extensibility + async + lsp + tui)
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.6" }
+# Full native SDK from GitHub v0.5.7 (core + workspace + extensibility + async + lsp + tui)
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.7" }
 
 # Slim native GUI + pure-Rust readers (no ratatui/crossterm)
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.6", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp", "readers"] }
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.7", default-features = false, features = ["core", "workspace", "extensibility", "async", "lsp", "readers"] }
 
 # WebAssembly (wasm32-unknown-unknown)
-dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.6", default-features = false, features = ["core", "workspace", "extensibility", "readers"] }
+dream-sdk = { git = "https://github.com/magi8101/Dream", tag = "v0.5.7", default-features = false, features = ["core", "workspace", "extensibility", "readers"] }
 ```
