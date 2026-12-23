@@ -10,9 +10,9 @@ export default defineConfig({
       description:
         'One unified pure-Rust binary: Native GPUI Desktop IDE + Embedded Terminal Editor + Embeddable SDK.',
       favicon: '/favicon.svg',
-      social: {
-        github: 'https://github.com/magi8101/Dream',
-      },
+      social: [
+        { icon: 'github', label: 'GitHub', href: 'https://github.com/magi8101/Dream' },
+      ],
       customCss: ['./src/styles/starlight-custom.css'],
       sidebar: [
         {
