@@ -178,10 +178,18 @@ fn test_sdk_search_coalescing_stale_suppression_and_queue_backpressure() {
         .unwrap();
     let snap = kernel.snapshot_buffer(id).unwrap();
 
-    // Single worker + small queue to test both search superseding and QueueFull cleanly
-    let runtime = DreamRuntime::with_capacity(1, 2, None);
+    // Single worker + small queue to test both search superseding and QueueFull cleanly.
+    // Occupy the single worker with a search on a separate buffer so `s1` is deterministically
+    // queued and superseded by `s2` even on fast CPUs (e.g. Apple Silicon).
+    let id_busy = kernel
+        .open_buffer(BufferSource::from_bytes("busy.txt", &big))
+        .unwrap();
+    let snap_busy = kernel.snapshot_buffer(id_busy).unwrap();
+    let runtime = DreamRuntime::with_capacity(1, 3, None);
 
-    // Launch slow search #1, immediately supersede with search #2 on same BufferId
+    let s_busy = runtime
+        .search_snapshot_async(id_busy, snap_busy, 0, b"NOT_FOUND_BUSY".to_vec(), false)
+        .unwrap();
     let s1 = runtime
         .search_snapshot_async(id, snap.clone(), 0, b"NOT_FOUND_ZZZZ".to_vec(), false)
         .unwrap();
@@ -191,6 +199,7 @@ fn test_sdk_search_coalescing_stale_suppression_and_queue_backpressure() {
 
     assert_eq!(block_on(s1), Err(SdkError::Cancelled));
     assert_eq!(block_on(s2), Ok(Some(7 * 1024 * 1024)));
+    assert_eq!(block_on(s_busy), Ok(None));
 
     // Verify QueueFull backpressure when submitting unkeyed jobs faster than 1 worker drains
     let dir = tempfile::tempdir().unwrap();
