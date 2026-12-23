@@ -1,5 +1,6 @@
 ---
 import fs from 'node:fs';
+import path from 'node:path';
 import '../styles/home.css';
 import BuildYourIde from '../components/BuildYourIde.astro';
 import BenchmarkRace from '../components/BenchmarkRace.astro';
@@ -7,7 +8,7 @@ import DreamWorkbenchDemo from '../components/DreamWorkbenchDemo.astro';
 import InstallBar from '../components/InstallBar.astro';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const version = fs.readFileSync(new URL('../../../VERSION', import.meta.url), 'utf8').trim();
+const version = fs.readFileSync(path.resolve(process.cwd(), '../VERSION'), 'utf8').trim();
 const tag = `v${version}`;
 ---
 
